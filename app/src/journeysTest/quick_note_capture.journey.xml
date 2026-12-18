@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<journey name="Quick Note Capture">
+    <description>
+        Opens Quick Note capture, switches to Note mode, enters title "Journey Smoke Note" and body "Automated verification note", taps the 04_Library folder chip, saves, and verifies confirmation feedback without crashing.
+    </description>
+    <actions>
+        <action>Open Quick Note capture</action>
+        <action>Switch to Note mode</action>
+        <action>Enter "Journey Smoke Note" into the title field</action>
+        <action>Enter "Automated verification note" into the body field</action>
+        <action>Tap the "04_Library" folder chip</action>
+        <action>Save the note</action>
+        <action>Verify that confirmation feedback is shown without crashing</action>
+    </actions>
+</journey>

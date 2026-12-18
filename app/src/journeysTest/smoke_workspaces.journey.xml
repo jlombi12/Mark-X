@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<journey name="Smoke Workspaces">
+    <description>
+        Launches Mark, verifies the Today screen loads without crashing, swipes across Kitchen, Health, and The Desk verifying each renders cleanly, and opens Library (Sky Vault).
+    </description>
+    <actions>
+        <action>Launch the Mark app</action>
+        <action>Verify that the Today screen loads and renders cleanly without crashing</action>
+        <action>Swipe to the Kitchen workspace</action>
+        <action>Verify that the Kitchen workspace renders cleanly without crashing</action>
+        <action>Swipe to the Health workspace</action>
+        <action>Verify that the Health workspace renders cleanly without crashing</action>
+        <action>Swipe to The Desk workspace</action>
+        <action>Verify that The Desk workspace renders cleanly without crashing</action>
+        <action>Open Library (Sky Vault)</action>
+        <action>Verify that Library (Sky Vault) renders cleanly without crashing</action>
+    </actions>
+</journey>
