@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<journey name="Onboarding Walkthrough Preview">
+    <description>
+        Opens Settings from the top bar, taps "Preview Onboarding Walkthrough", steps cleanly through all 4 onboarding screens in preview mode, and completes back to the Today dashboard without mutating existing vault items or crashing.
+    </description>
+    <actions>
+        <action>Open Settings by tapping the MK-IX badge in the top bar</action>
+        <action>Tap "Preview Onboarding Walkthrough"</action>
+        <action>Verify Step 1 ("Meet Your 5 Human Folders") is visible with PREVIEW MODE badge and tap "Next"</action>
+        <action>Verify Step 2 ("Schedule &amp; Off-Days") is visible and tap "Next"</action>
+        <action>Verify Step 3 ("Local Models &amp; Search Keys") is visible and tap "Next"</action>
+        <action>Verify Step 4 ("Quick Starting Seeds") is visible and tap "Finish Preview"</action>
+        <action>Verify the onboarding modal closes back to the Today dashboard cleanly without crashing</action>
+    </actions>
+</journey>
