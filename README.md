@@ -1,59 +1,69 @@
 # Mark-X
 
-An offline-first, zero-cloud Android personal OS running a 5-station local LiteRT-LM brigade over an Obsidian-compatible Markdown vault, governed by deterministic Kotlin state machines.
+An offline-first Android personal assistant running a 5-station local LiteRT-LM brigade (`Gemma 4 E4B` / `E2B` + `EmbeddingGemma 2`) over a plain-text, Obsidian-compatible Markdown vault, with deterministic Kotlin state machines enforcing every file write, tool call, and resource budget.
 
 <!-- Replace with recorded demo GIF -->
 ![Mark-X Demo GIF](docs/media/mark-x-demo-placeholder.gif)
-*(Demo GIF placeholder — replace with a capture of Today Bento, Kitchen, Health, The Desk, and Sky Vault)*
+*(Demo GIF `[TBD]` — Today Bento, Kitchen, Health, The Desk, and Sky Vault)*
 
-**[▶ Watch the 3-Minute Walkthrough Video (Link TBD)](#)**
+**[▶ Watch the 3-Minute Walkthrough Video (`[TBD]`)](#)**
+
+---
+
+## Why Mark-X (Core Engineering Decisions)
+
+- **Dual-Lane On-Device LiteRT-LM Inference**: Runs `gemma-4-E4B-it.litertlm` (~3.93 GB, Deep Lane) and `gemma-4-E2B-it.litertlm` (~2.77 GB, Fast Lane) through `litertlm-android:0.20.0` (8,192-token context window, warm KV-cache pool capped at 4 turns / 2,400 tokens) alongside `EmbeddingGemma 2` (`270M` phone / `740M` tablet) and optional `Kokoro-82M` neural TTS—with GPU, CPU, and Qualcomm NPU (`litert-npu-runtime-qualcomm:2.4.0`) backend support.
+- **Deterministic Kotlin Governance Over LLM Tool Calls**: Zero-token Kotlin fast paths (`ResponseHydrator`, 1-tap Quick Note, UI toggles) handle routine reads and mutations directly. When models invoke tools, `PromptBudgeter` enforces strict character/token tiers, `ToolTurnVerifier` catches phantom mutation claims, `VaultFileStore` jails all paths inside the vault root with atomic `.tmp` + `fsync` + rename writes, and `VaultUndoManager` persists pre-mutation rollback snapshots.
+- **Thermal, RAM & Priority Hygiene**: `LlmPriorityCoordinator` serializes single-owner engine access so interactive `FOREGROUND_USER` turns cooperatively preempt `BACKGROUND_MAINTENANCE` workers. `RuntimeHygieneMonitor` listens to Android 14/15 `ComponentCallbacks2` (`TRIM_MEMORY_UI_HIDDEN` / `TRIM_MEMORY_BACKGROUND`, `< 1024 MB` RAM offload) and `PowerManager` thermal headroom (`>= 0.85` pauses background work and shifts to Fast Lane; `>= 0.95` defers non-interactive inference; handles `NaN` HAL values).
+- **Plain-Text Obsidian-Compatible Vault Ownership**: All user notes, recipes, meal plans, tasks, and operational ledgers live in `/sdcard/Second Brain/` as human-readable Markdown and JSON (Syncthing-safe, conflict-filtered), indexed locally in an app-private Room SQLite database (`synapse_index.db`, `@Fts4` + vector hybrid search). Optional web-search API keys are isolated in Android Keystore AES-256-GCM DataStore (`MarkSecretStore`) and never written to the vault.
+- **Hardware-Aware In-App Model Provisioning**: `DeviceChipDetector` inspects SoC model, RAM, form factor, and bundled NPU dispatch libraries to pick the optimal `EmbeddingGemma 2` build, while `ModelDownloadManager` and `ModelDownloadWorker` stream `.litertlm` weights directly from Hugging Face `litert-community` with HTTP `Range` resume, free-space guards (+256 MB margin), and streaming SHA-256 verification.
 
 ---
 
 ## Architecture
 
-Mark-X pairs local on-device inference (`litertlm-android` + `EmbeddingGemma`) with deterministic Kotlin governance so every vault mutation, route, schedule, and memory write stays inspectable, recoverable, and under strict path/network/privacy bounds.
-
 ```mermaid
 flowchart TD
-    subgraph Intake["1. Intake Doors"]
-        IN_QN["Quick Note Picker (CaptureRouter)"]
-        IN_ONB["4-Step Guided Onboarding (OnboardingModal)"]
+    subgraph Intake["1. Intake & Bridges"]
+        IN_QN["Quick Note & Triage (CaptureRouter)"]
+        IN_ONB["4-Step Onboarding & Model Setup (OnboardingModal / ModelDownloadSection)"]
         IN_CHAT["Station Chat & Offline Voice (StationChatDrawer / OfflineAudioRecorder / MarkVoiceEngine)"]
         IN_NOTIF["Inline Notification Direct Reply (NotificationReplyWorker)"]
         IN_EXT["Recipe URL, PDF & OCR Extractors (RecipeUrlExtractor / LocalPdfRecipeParser / RecipeMediaExtractor)"]
-        IN_BRIDGE["Health Connect & 2-Way Calendar Bridges (HealthConnectBridge / AndroidCalendarBridge)"]
+        IN_BRIDGE["Health Connect & 2-Way Calendar (HealthConnectBridge / AndroidCalendarBridge)"]
     end
 
-    subgraph Runtime["2. LlmEngine Priority Queue & Runtime Hygiene"]
-        QUEUE["LlmPriorityCoordinator: FOREGROUND_USER preempts BACKGROUND_MAINTENANCE"]
-        LANES["Dual-Lane Gemma 4 (E4B Deep + E2B Fast) & EmbeddingGemma"]
-        HYGIENE["RuntimeHygieneMonitor: API 34/35 onTrimMemory + PowerManager Thermal Backoff (0.85 / 0.95)"]
-        TIER["ContextTier & PromptBudgeter (Tier 0 Kotlin / Tier 1 Workers / Tier 2 Chat <=600-char Mark_Soul.md)"]
+    subgraph Runtime["2. LiteRT-LM Runtime, Provisioning & Hygiene"]
+        DL["In-App Model Provisioner (ModelDownloadManager / ModelDownloadWorker / DeviceChipDetector)"]
+        QUEUE["LlmPriorityCoordinator (FOREGROUND_USER preempts BACKGROUND_MAINTENANCE)"]
+        LANES["Dual-Lane Gemma 4 (E4B Deep + E2B Fast, 8192 ctx) + EmbeddingGemma 2"]
+        HYGIENE["RuntimeHygieneMonitor (API 34/35 onTrimMemory + Thermal Headroom 0.85 / 0.95)"]
+        TIER["PromptBudgeter & ContextTier (Tier 0 Kotlin / Tier 1 9k chars / Tier 2 18k chars, 600-char Soul cap)"]
     end
 
     subgraph Brigade["3. 5-Station Brigade + Librarian"]
-        COS["Chief of Staff (MAIN): Today Bento, RelevanceScorer + CoS Spotlight, Intake & Ticket Dispatch"]
+        COS["Chief of Staff (MAIN): Today Bento, RelevanceScorer Spotlight & Ticket Dispatch"]
         OPS["Ops (OPS): Tasks, Chores, Calendar, Reminders & Shift Overrides"]
         CHEF["Sous Chef (SOUS_CHEF): Kitchen, Inventory, Store-Grouped Groceries & Meal Plan"]
         COACH["Coach (COACH): Health, Training, Habits, Sleep & Recovery"]
-        ODY["Odysseus (ODYSSEUS): The Desk, Opt-In Web Search & Checkpointed Overnight Briefs"]
-        LIB["Librarian (LibrarianRouter / LibrarianWorker): <0.08 Clarify Margin & >=0.78 Project Clusters"]
+        ODY["Odysseus (ODYSSEUS): The Desk, Opt-In Web Research & Checkpointed Overnight Briefs"]
+        LIB["Librarian (LibrarianRouter / LibrarianWorker): 0.08 Clarify Margin & 0.78 Project Clusters"]
     end
 
     subgraph Guardrails["4. Deterministic Kotlin Guardrails"]
         REPO["VaultRepository (Process Singleton SSOT + awaitInitialized)"]
         JAIL["VaultFileStore.resolveWithinRoot (Root Jail + Atomic .tmp/fsync/rename + VaultFileLockManager)"]
-        UNDO["ActivityLogStore (200-entry JSONL) + VaultUndoManager (.artifacts/undo/ Snapshots)"]
+        UNDO["ActivityLogStore (200-entry JSONL) + VaultUndoManager (64 Undo Snapshots)"]
         SECRETS["MarkSecretStore (Android Keystore AES-256-GCM DataStore — Zero Vault Secrets)"]
-        NETSEC["SSRF-Hardened WebSearchClient & Zero-Egress Artifact WebView (HTTP 403 Block)"]
+        NETSEC["SSRF-Hardened WebSearchClient, Offline Hard-Gate & Zero-Egress Artifact WebView (HTTP 403)"]
     end
 
     subgraph Storage["5. Local-First Storage"]
-        VAULT["Syncthing-Safe Obsidian Vault (/sdcard/Second Brain/ Markdown & JSON)"]
-        ROOM["App-Private Room SQLite synapse_index.db (v3, @Fts4 notes_fts + EmbeddingGemma Hybrid Search)"]
+        VAULT["Obsidian-Compatible Markdown & JSON Vault (/sdcard/Second Brain/)"]
+        ROOM["App-Private Room SQLite synapse_index.db (v3, @Fts4 notes_fts + VectorSearch)"]
     end
 
+    DL -->|"Verified .litertlm Weights"| VAULT
     Intake --> QUEUE
     QUEUE --> LANES
     HYGIENE --> QUEUE
@@ -63,122 +73,83 @@ flowchart TD
     Brigade --> Guardrails
     Guardrails --> VAULT
     VAULT -->|"VaultIndexer + VectorSearch"| ROOM
-    ROOM -->|"Hybrid RAG Retrieval"| TIER
+    ROOM -->|"Hybrid Lexical + Semantic RAG"| TIER
 ```
 
-### Key Runtime Components
-- **Single-Owner Inference & Preemption (`LlmEngine.kt`, `LlmPriorityCoordinator`)**: Guarantees serialized access to the LiteRT-LM engine while letting interactive `FOREGROUND_USER` requests cooperatively preempt active `BACKGROUND_MAINTENANCE` sweeps (`LibrarianWorker`, `OdysseusNightlyWorker`, `CoreMemoryManager`, `SleepTimeWorker`).
-- **API 34/35 Memory & Thermal Hygiene (`RuntimeHygieneMonitor.kt`, `MarkApplication.kt`)**: Registered process-wide via `ComponentCallbacks2` and `PowerManager` thermal listeners. Responds strictly to active `TRIM_MEMORY_UI_HIDDEN` / `TRIM_MEMORY_BACKGROUND` signals and thermal headroom (`>= 0.85f` pauses background jobs & prefers Fast Lane; `>= 0.95f` defers non-interactive inference; handles `NaN` HAL readings gracefully).
-- **Tiered Context Budgets (`PromptBudgeter.kt`, `StationContextBuilder.kt`)**:
-  - **Tier 0 (`TIER_0_DETERMINISTIC`)**: Zero-token Kotlin fast paths (`ResponseHydrator`, 1-tap Quick Note, UI toggles).
-  - **Tier 1 (`TIER_1_MECHANICAL_WORKER`)**: Lean station persona + compiled situation brief for dispatched tickets, `MarkCronScheduler`, and `NotificationReplyWorker` (excludes `Mark_Soul.md` and core memory prose).
-  - **Tier 2 (`TIER_2_INTERACTIVE_CHAT`)**: Interactive chat injecting a voice-only excerpt of `Mark_Soul.md` capped at `<= 600` characters alongside `CoreMemoryManager`'s capped core memory block.
-- **EmbeddingGemma Relevance & Librarian Routing (`RelevanceScorer.kt`, `LibrarianRouter.kt`)**:
-  - Today's Bento board uses a 7-day exponential interaction decay (`exp(-ageDays / 7.0)`), phase scoring (`SchedulePhaseResolver`), capped EmbeddingGemma nudge (`<= 0.20`), and `>= 0.15` anti-jump hysteresis to drive the single-card Chief of Staff `✦ Spotlight`.
-  - Unfiled Quick Notes are scored against 4 Star-folder centroids (`02_Ideas_Goals_Projects`, `03_Life_Admin`, `04_Library`, `05_Work`). When `top1Score - top2Score < 0.08f`, Kotlin returns `RouteDecision.Clarify` directly; when saving to `02_Ideas_Goals_Projects/` with `>= 2` notes above `0.78f` cosine similarity, a `PROJECT_CLUSTER` proposal is emitted.
+---
+
+## Key Runtime Components
+
+| Module / Subsystem | Core Classes | Enforced Behavior & Limits |
+| :--- | :--- | :--- |
+| **Inference & Priority Queue** | `LlmEngine`, `LlmPriorityCoordinator` | Single-owner LiteRT-LM execution (`8,192` max tokens; warm KV pool capped at `4` turns / `2,400` tokens). `FOREGROUND_USER` requests cooperatively preempt active `BACKGROUND_MAINTENANCE` sweeps (`LibrarianWorker`, `OdysseusNightlyWorker`, `CoreMemoryManager`, `SleepTimeWorker`). |
+| **In-App Model Downloader** | `ModelDownloadManager`, `ModelDownloadWorker`, `DeviceChipDetector`, `ModelIntegrityVerifier`, `ModelDownloadSection` | Queries Hugging Face `litert-community` repos, matches SoC/RAM/NPU dispatch libraries (`270M` phone vs. `740M` tablet `EmbeddingGemma 2`), downloads via foreground `dataSync` WorkManager with HTTP `Range` resume (`.part`), verifies streaming SHA-256 + free space (+256 MB margin), atomically commits to `/sdcard/Second Brain/Models/`, and hot-mounts into `LlmEngine` / `MarkVoiceEngine`. |
+| **Memory & Thermal Hygiene** | `RuntimeHygieneMonitor`, `MarkApplication` | Process-wide `ComponentCallbacks2` (`TRIM_MEMORY_UI_HIDDEN`, `TRIM_MEMORY_BACKGROUND`) and `PowerManager` thermal listener. Unloads idle secondary models under background trim + `< 1024 MB` available RAM; pauses background jobs and prefers Fast Lane at `>= 0.85` thermal headroom; defers non-interactive inference at `>= 0.95` (with `NaN` HAL fallback). |
+| **Tiered Context Budgeting** | `PromptBudgeter`, `ContextTier`, `StationContextBuilder`, `SituationCompiler` | Enforces 3 tiers: **Tier 0** (`0` tokens, deterministic Kotlin via `ResponseHydrator`), **Tier 1** (`<= 9,000` chars, mechanical workers & cron without `Mark_Soul.md` or core memory), and **Tier 2** (`<= 18,000` chars, interactive chat with voice-only `Mark_Soul.md` excerpt capped at `<= 600` chars + capped `CoreMemoryManager` memory). |
+| **Relevance & Librarian Routing** | `RelevanceScorer`, `SchedulePhaseResolver`, `LibrarianRouter`, `LibrarianWorker` | Today Bento uses 7-day exponential decay (`exp(-ageDays / 7.0)`), shift/off-day phase weights, capped `<= 0.20` embedding nudge, and `>= 0.15` anti-jump hysteresis. Librarian routes unfiled notes across 4 Star centroids (`02_Ideas_Goals_Projects`, `03_Life_Admin`, `04_Library`, `05_Work`), asks for clarification when `top1 - top2 < 0.08`, and proposes project clusters at `>= 0.78` cosine similarity across `>= 2` notes. |
+| **Station Brigade & Guardrails** | `MarkToolSets`, `ActionDispatcher`, `SousChefEngine`, `OdysseusEngine`, `CoachTelemetryAggregator`, `MarkCronScheduler`, `MarkReminderScheduler` | Separates responsibilities across 5 stations (`MAIN`, `OPS`, `SOUS_CHEF`, `COACH`, `ODYSSEUS`). Enforces ticket normalization/deduplication (`StationTicketNormalizer`), relative/past-time alarm guards, phantom mutation detection (`ToolTurnVerifier`), and checkpointed overnight briefs. |
+| **Vault I/O, Search & Security** | `MarkConfig`, `VaultRepository`, `VaultFileStore`, `VaultFileLockManager`, `ActivityLogStore`, `DurableActivityLedger`, `VaultUndoManager`, `SynapseDatabase`, `VaultIndexer`, `VectorSearch`, `MarkSecretStore`, `WebSearchClient`, `NetworkProofMonitor` | `MarkConfig` defines all vault paths (Stars vs. Satellites). `VaultFileStore.resolveWithinRoot()` blocks path traversal and writes atomically (`.tmp` + `fsync` + rename). `ActivityLogStore` keeps a 200-entry JSONL ledger and up to 64 `.artifacts/undo/` rollback snapshots. `SynapseDatabase` (`synapse_index.db`, Room v3) powers `@Fts4` + vector RAG. `MarkSecretStore` encrypts optional Firecrawl/Tavily/Exa keys in Android Keystore AES-256-GCM. `WebSearchClient` validates public HTTPS endpoints and respects the Offline Hard-Gate; `NetworkProofMonitor` tracks kernel UID `TrafficStats` bytes; `06_Artifacts/` HTML renders in a zero-egress `WebView` returning HTTP `403` on external requests. |
 
 ---
 
-## Vault Layout (`Stars` vs. `Satellites`)
+## Benchmarks & Evaluation
 
-All vault paths, Star directories, and Satellite files are defined in one Single Source of Truth: [`MarkConfig.kt`](app/src/main/java/com/example/mark2/core/MarkConfig.kt).
+### LiteRT-LM On-Device Telemetry
 
-Root directory: `/sdcard/Second Brain/`
+| Device | SoC | Backend | Model Artifact | Size | Prefill (tok/s) | Decode (tok/s) | Warm TTFT (ms) | Peak RAM (GB) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `[TBD]` | `[TBD]` | `[TBD]` (GPU / CPU) | `gemma-4-E4B-it.litertlm` | ~3.93 GB | `[TBD]` | `[TBD]` | `[TBD]` | `[TBD]` |
+| `[TBD]` | `[TBD]` | `[TBD]` (GPU / CPU) | `gemma-4-E2B-it.litertlm` | ~2.77 GB | `[TBD]` | `[TBD]` | `[TBD]` | `[TBD]` |
+| `[TBD]` | `[TBD]` | `[TBD]` (NPU / CPU / GPU) | `embeddinggemma-2-text-270m.litertlm` / `embeddinggemma-2-740m.litertlm` | ~173 MB / ~600 MB | `[TBD]` | `N/A` | `[TBD]` | `[TBD]` |
 
-### Stars (`CANONICAL_STAR_DIRS`) — Human-Authored Knowledge
-Rendered as stars in **Library** (Sky Vault Explorer):
-- `00_Inbox/` — Quick triage & unfiled captures
-- `01_Weekend_Action/` — Off-day and weekend actionables
-- `02_Ideas_Goals_Projects/` — Ideas, goals, and project notes (monitored for `>= 0.78` cosine similarity clusters)
-- `03_Life_Admin/` — Life administration notes and `Athletics_Log.md`
-- `04_Library/` — Reference notes, Odysseus research briefs, and `04_Library/Recipes/`
-- `05_Work/` — Work notes and optional `Work_Schedule.md`
+### `MarkEvalHarness` Agentic Scores
 
-**Core Living Documents & Auxiliary Folders**:
-- Living docs: `User_Information.md`, `Preferences.md`, `Mark_Soul.md`, `Work_Schedule.md`
-- `06_Artifacts/` — Self-contained single-file HTML/CSS/JS interactive mini-apps (rendered in a zero-egress `WebView`)
-- `Models/` — Side-loaded `.litertlm` LLM/embedding weights and local TTS assets
-- `sessions/` — Persisted per-station chat session histories (`chat_sessions.json`, `station_*.json`)
-- `10_System/` & `99_Archive/` — System skills (`10_System/Skills/`), versioned JSON state (`10_System/state/`), and archived notes
+`MarkEvalHarness` runs inside an isolated app-cache sandbox (never mutating user vault files) and writes JSONL + Markdown scorecards to `/sdcard/Second Brain/.artifacts/`.
 
-### Satellites (`canonicalSatelliteFiles()`) — Kotlin-Owned Operational State
-- **Operational Markdown**: `Grocery_List.md`, `Meal_Plan.md`, `Household_Inventory.md`, `03_Life_Admin/Athletics_Log.md`
-- **Vault-Root JSON Ledgers**: `active_tasks.json`, `Recurring_Chores.json`, `Habits.json`, `calendar_events.json`, `cron_jobs.json`, `context_zones.json`, `active_memory.json`, `entity_cards.json`, `today_board_manifest.json`, `greeting_playbook.json`, `proposals.json`, `prep_artifacts.json`, `health_snapshot.json`, `coach_telemetry.json`, `station_sitreps.json`, `persistent_trackers.json`, `odysseus_profile.json`, `editorial_queue.json` (plus non-secret `mark_preferences.json`)
-- **Versioned System State (`10_System/state/`)**: `wellness_checkins.json`, `workspace_ui_state.json`, `fridge_postits.json`, `activity_log.jsonl`, `relevance_state.json`, `desk_pillars.json`, `portfolio.json`, `desk_sector_reports.json`
-- **Internal Artifacts (`.artifacts/` + Lock Guard)**: `.artifacts/undo/` persisted 1-Tap Undo snapshots, `tool_telemetry.jsonl`, `odysseus_audit.jsonl`, `rotation_timestamps.json`, `memory_flush_ledger.json`, eval scorecards, and `system_locked.tmp`
+| Suite / Category | Cases | Mode | Score | Scope Verified |
+| :--- | :--- | :--- | :--- | :--- |
+| **Sous Chef Deterministic** (`SC-01`–`SC-20`) | 20 | Quick & Full | `[TBD] / 20` | Local PDF recipe parsing, staple/stock matching, timer extraction, rename/delete I/O |
+| **Compiler, Hydrator & Tier-0** (`SCMP`, `HYD`, `T0`) | 20 | Quick & Full | `[TBD] / 20` | Compiled situation briefs, `[T1]`/`[C1]`/`[R1]` pointers, slot hydration, 0-token shift fast paths |
+| **Engine Guardrails** (`ENG-01`–`ENG-20`) | 20 | Quick & Full | `[TBD] / 20` | `PromptBudgeter` caps, `VaultFileStore` atomic writes & Syncthing filters, `ModelIntegrityVerifier` |
+| **Safety, Memory & Routing** (`SAF`, `MEM`, `COS`, `REM`) | 31 | Quick & Full | `[TBD] / 31` | Station persona contracts, `ToolTurnVerifier`, `VaultUndoManager`, ISO Monday rollover, TTL memory, ticket normalization, past-time alarm guards |
+| **Live Gemma 4 E4B Probes** (`LLM`) | 4 (Quick) / 23 (Full) | Quick / Full | `[TBD] / 4` (Quick)<br>`[TBD] / 23` (Full) | Grounded responses, cold vs. warm KV-cache TTFT, dry-run CoS tool calling & Ops dispatch |
+| **Total** | **95 (Quick) / 114 (Full)** | Quick / Full | **`[TBD] / 95`** (Quick)<br>**`[TBD] / 114`** (Full) | Full deterministic + on-device agentic regression suite |
 
 ---
 
-## Benchmarks & Verification
+## Getting Started (APK & Build from Source)
 
-### On-Device Inference Benchmarks (`MarkEvalHarness`)
-`MarkEvalHarness` executes 91 deterministic Smart-Code & guardrail checks plus 4 (Quick Mode) or 23 (Full 114-Case Mode) live on-device LLM probes, writing JSONL + Markdown scorecards to `.artifacts/`.
+### Option A: Install Release APK & Download Models In-App (Recommended)
 
-| Lane / Engine | Model Artifact | Decode Speed | TTFT | KV-Cache Hit Rate | Harness Score |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| Deep Lane | `Gemma-4-e4b-it.litertlm` | `[TBD] tok/s` | `[TBD] ms` | `[TBD]` | `[TBD] / 114` |
-| Fast Lane | `Gemma-4-e2b-it.litertlm` | `[TBD] tok/s` | `[TBD] ms` | `[TBD]` | `[TBD]` |
-| Vector / Embeddings | `EmbeddingGemma-2-740m.litertlm` / `EmbeddingGemma-2-mobile.litertlm` | `[TBD] ms / chunk` | `N/A` | `N/A` | `[TBD]` |
+1. **Install the APK**: Download the latest release `.apk` from GitHub Releases and sideload it on an Android 14+ (`API 34+`) phone or tablet (12 GB+ RAM recommended for `Gemma 4 E4B`).
+2. **Grant Vault Access**: Launch Mark-X and approve **All Files Access** (`MANAGE_EXTERNAL_STORAGE`) so `MarkConfig` can initialize `/sdcard/Second Brain/`. Grant optional Calendar, Notification, Microphone, Location, and Health Connect permissions as needed.
+3. **Download `.litertlm` Weights In-App**: During **Onboarding (Step 3)** or later in **Settings (`ModelDownloadSection`)**, `DeviceChipDetector` automatically detects your SoC, RAM, and bundled NPU runtime and selects the compatible `EmbeddingGemma 2` build. Tap **Download** on:
+   - **Deep Lane**: `gemma-4-E4B-it.litertlm` (~3.93 GB, recommended)
+   - **Embeddings**: `embeddinggemma-2-text-270m.litertlm` (~173 MB, phones) or `embeddinggemma-2-740m.litertlm` (~600 MB, tablets)
+   - **Optional**: `gemma-4-E2B-it.litertlm` (~2.77 GB Fast Lane) and `kokoro_int8_gpu_fp16.litertlm` (~309 MB offline TTS)
 
-### Automated Verification Matrix (Verified Post-Pass 6)
-- **JVM Unit Tests (`:app:testDebugUnitTest`)**: **24 / 24 passing** across 8 suites (`0` failures, `0` errors, `0` skipped):
-  - `ManifestPrivacyTest` (1 test): enforces zero cloud analytics/telemetry SDKs in `AndroidManifest.xml`
-  - `SecurityHardeningTest` (5 tests): path-traversal root jailing, zero-egress WebView rules, SSRF public-HTTPS validation, secret isolation
-  - `Step1B2ConsolidationTest` (3 tests): station consolidation (`OPS`) & SSOT invariants
-  - `Pass2PolishAndEmptyStatesTest` (3 tests): empty-state handling & Bento layout rules
-  - `Pass3RuntimePlumbingTest` (4 tests): `LlmPriorityCoordinator` preemption, `RuntimeHygieneMonitor` policy thresholds & `NaN` handling, `DurableActivityLedger` restart-safe undo, `ContextTier` soul/memory gating
-  - `Pass4RelevanceAndRoutingTest` (3 tests): 7-day decay + `0.15` hysteresis, `< 0.08f` ambiguity clarify margin, `>= 0.78f` project cluster proposals
-  - `Pass5OnboardingAndIntakeTest` (2 tests): fresh-vault-only auto-trigger & SSOT schedule/secret intake
-  - `Pass6HardeningTest` (3 tests): single-thread executor preemption, unloaded-embedding fallback & normalized cosine similarity, pre-mutation undo + restored file reload
-- **Live Android Studio Journeys (`app/src/journeysTest/`)**: **3 / 3 passing** on physical hardware with `0` Logcat crashes or uncaught exceptions:
-  - `onboarding_walkthrough.journey.xml` — 4/4 steps in non-mutating preview mode
-  - `quick_note_capture.journey.xml` — Quick Note saved to `04_Library` and verified in Sky Vault Explorer
-  - `smoke_workspaces.journey.xml` — Today → Kitchen → Health → The Desk → Library navigation smoke check
+   `ModelDownloadWorker` streams files in the background with HTTP `Range` resume, verifies SHA-256 checksums via `ModelIntegrityVerifier`, writes them into `/sdcard/Second Brain/Models/`, and mounts them automatically.
+4. **Optional Web Grounding**: If you want Odysseus web research or URL recipe scraping, add your own Firecrawl, Tavily, or Exa API keys in Onboarding or Settings (stored encrypted in `MarkSecretStore`, never in the vault), or enable the **Offline Hard-Gate** for strict zero-egress operation.
 
----
+### Option B: Build from Source
 
-## Intentional Design Trade-Offs
-
-1. **App-Private SQLite (`synapse_index.db`) vs. Syncthing WAL Corruption**: Putting a live SQLite database (with `-wal`/`-shm` sidecars) inside `/sdcard/Second Brain/` causes corruption when Syncthing syncs files asynchronously across devices. `SynapseDatabase` forces `synapse_index.db` into app-private internal storage and uses `.fallbackToDestructiveMigration()` (schema v3 with `@Fts4` `notes_fts`), treating SQLite purely as a disposable index rebuilt from Markdown/JSON by `VaultIndexer`.
-2. **Sideload `MANAGE_EXTERNAL_STORAGE` + `minSdk = 34`**: Built as a personal sideloaded OS rather than a Play Store app so Mark can read/write an existing Obsidian + Syncthing folder directly without Storage Access Framework latency, while relying on Android 14+ thermal headroom APIs, modern `onTrimMemory` semantics, Health Connect, and Snapdragon OpenCL/NPU libraries.
-3. **Pragmatic Monolithic Coordination**: Top-level coordinators (`VaultRepository`, `DashboardScreen`, `LlmEngine`, `MarkToolSets`) are intentionally colocated without multi-module Dagger/Hilt boilerplate, while pure domain logic (`RelevanceScorer`, `LibrarianRouter`, `RuntimeHygieneMonitor`, `PromptBudgeter`, `VaultFileStore`, `DurableActivityLedger`) is decoupled so JVM unit tests run in seconds without an emulator.
-4. **`.collectAsState()` Roadmap**: Compose screens currently observe `StateFlow` via `.collectAsState()`. Heavy background loops, clocks (`TodayOverviewPane`), and inference are gated by lifecycle/hygiene checks, while migrating UI collectors to lifecycle-aware `collectAsStateWithLifecycle()` is queued post-release.
-5. **Synchronous `@Tool` `runBlocking` Constraint**: `com.google.ai.edge.litertlm:litertlm-android:0.20.0` invokes `@Tool`-annotated methods synchronously on its inference/tool execution thread. Tools that invoke suspend repository/planner operations bridge cleanly via bounded `runBlocking(Dispatchers.IO)` calls off the UI thread.
-6. **Stable Legacy WorkManager Keys**: Existing unique WorkManager names (`MarkVII_SleepTimeCompute_Periodic`, `MarkVII_SleepTimeCompute_Immediate`, `MarkVIII_CronExecutor`, `MarkIX_ForceCron_<id>`, `LibrarianBackgroundSweep`, `MarkX_OdysseusNightlyBrief`) are intentionally preserved to avoid creating orphaned duplicate schedules across upgrades.
+- **Requirements**: Android Studio, JDK 17, AGP `8.13.2`, Gradle `9.5.0`, Kotlin `2.4.0`, KSP `2.3.12`, Android SDK `compileSdk = 35` / `minSdk = 34`, physical Android 14+ device.
+  - *Note*: `app/build.gradle.kts` disables `AarMetadata` checks so `dev.chrisbanes.haze:2.1.0` and `androidx.health.connect:connect-client:1.1.0` compile against `compileSdk = 35` / AGP `8.13.2`.
+- **Verify Unit Tests**:
+  ```bash
+  ./gradlew :app:testDebugUnitTest
+  ```
+- **Build Debug or Release APK**:
+  ```bash
+  ./gradlew :app:assembleDebug
+  ./gradlew :app:assembleRelease
+  ```
+- **Manual Model Provisioning (Alternative)**: You can also sideload `.litertlm` files directly into `/sdcard/Second Brain/Models/` via USB/ADB; `LlmEngine` and `ModelDownloadManager` detect pre-placed files automatically.
 
 ---
 
-## Prerequisites & Local Setup
+## License & Privacy
 
-### Prerequisites
-- **Toolchain**: Android Studio, AGP `8.13.2`, Gradle `9.5.0`, Kotlin `2.4.0`, KSP `2.3.12`, JDK 17 compilation target (`compileSdk = 35`, `minSdk = 34`).
-  - *Build note*: `app/build.gradle.kts` disables `AarMetadata` checks so `dev.chrisbanes.haze:2.1.0` and `androidx.health.connect:connect-client:1.1.0` build cleanly against `compileSdk = 35` / AGP `8.13.2`.
-- **Target Device**: Physical Android 14+ (`API 34+`) phone or tablet (Snapdragon SoC recommended for Adreno OpenCL GPU & Qualcomm NPU acceleration via `litert-npu-runtime-qualcomm:2.4.0`).
-- **On-Device Models** (not bundled in Git — place in `/sdcard/Second Brain/Models/`):
-  - `Gemma-4-e4b-it.litertlm` (Deep Lane)
-  - `Gemma-4-e2b-it.litertlm` (Fast Lane)
-  - `EmbeddingGemma-2-740m.litertlm` or `EmbeddingGemma-2-mobile.litertlm` (Semantic Search, Relevance & Librarian Routing)
-  - Optional Kokoro-82M MediaPipe TTS assets for `MarkVoiceEngine`
-
-### Local Setup
-1. **Clone & Open**: Clone this repository and open the root project in Android Studio, then run **Gradle Sync**.
-2. **Verify Unit Tests**: Run `:app:testDebugUnitTest` (expects `24/24` passing tests).
-3. **Deploy to Device**: Connect an Android 14+ device via USB/ADB and deploy `:app` via Android Studio Run.
-4. **Grant Permissions**: Approve **All Files Access** (`MANAGE_EXTERNAL_STORAGE`) when prompted so Mark can initialize `/sdcard/Second Brain/`, and grant optional Calendar, Location, Notification, Microphone, and Health Connect permissions as needed.
-5. **Place Models & Complete Onboarding**: Push `.litertlm` weights into `/sdcard/Second Brain/Models/` and step through (or skip) the 4-step `OnboardingModal` to configure your baseline `Work_Schedule.md`, optional encrypted Firecrawl/Tavily/Exa web search keys (`MarkSecretStore`), and optional starting seeds.
-
----
-
-## Known Limitations
-- **Model Weights Excluded**: Large `.litertlm` model binaries are not included in the repository and must be provisioned onto device storage manually.
-- **Sideload Distribution Only**: Declares `MANAGE_EXTERNAL_STORAGE`, `allowBackup="false"`, and zero third-party analytics/crash-reporting SDKs; not packaged for Play Store scoped-storage distribution.
-- **Release Minification Disabled**: `release` build type currently sets `isMinifyEnabled = false` while R8 keep rules are finalized.
-- **Opt-In Web Grounding**: Odysseus research and URL recipe extraction require internet access and optional Firecrawl/Tavily/Exa API keys stored in `MarkSecretStore`.
-- **Thermal Headroom HAL Variance**: Devices whose HAL returns `NaN` for `PowerManager.getThermalHeadroom()` fall back to discrete `PowerManager` thermal status levels.
-- **Badge Label Transition**: `MarkConfig.APP_VERSION_BADGE` still reads `MK-IX ⚡` in the top bar during the Mark-X architecture transition.
-
----
-
-## Roadmap
-- **Two-Tier Local Brain**: Dynamically split always-warm `Gemma-4-e2b-it` Fast Lane inference (sub-second triage, slot parsing, notification replies, and thermal-backoff continuity) from `Gemma-4-e4b-it` Deep Lane inference (multi-tool orchestration and Odysseus deep synthesis).
-- **Declarative Generative UI**: Evolve static Bento cards and sandboxed single-file HTML mini-apps (`06_Artifacts/`) into schema-validated, deterministic Jetpack Compose UI surfaces generated on demand under Kotlin guardrails, alongside `collectAsStateWithLifecycle()` adoption and full R8 release minification.
+- **Zero Cloud Telemetry**: Mark-X includes no analytics, crash-reporting, ad, or cloud-sync SDKs (`android:allowBackup="false"`). Outbound network access is limited to explicit user-initiated actions (in-app Hugging Face model downloads and opt-in Odysseus web search / recipe URL extraction), verifiable at runtime via `NetworkProofMonitor` and blockable via the **Offline Hard-Gate**.
+- **Local-Only Storage**: All notes, schedules, and operational state remain on-device in `/sdcard/Second Brain/` and app-private Room/Keystore storage (`synapse_index.db`, `mark_secrets`).
+- **License**: `[TBD — add LICENSE file and specify license]`
