@@ -2,7 +2,6 @@ package com.example.mark2.data.synapse
 
 import android.util.Log
 import com.example.mark2.core.MarkConfig
-import com.example.mark2.llm.LlmEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -53,10 +52,11 @@ class VaultIndexer(private val db: SynapseDatabase) {
         val dao = db.synapseDao()
         val seenPaths = scanTargets.map { it.first.absolutePath }.toSet()
 
-        // Prune deleted or moved files from index
+        // Prune deleted or moved files from index and embedding cache
         dao.getAllNotes().forEach { existing ->
             if (existing.path !in seenPaths) {
                 dao.deleteNote(existing.path)
+                VectorSearch.evictCachedNote(existing.path)
                 removedCount++
             }
         }
@@ -76,7 +76,12 @@ class VaultIndexer(private val db: SynapseDatabase) {
                 if (content.isEmpty()) continue
 
                 val title = file.nameWithoutExtension.replace("_", " ")
-                val vectorList = LlmEngine.generateEmbedding("$title\n$content")
+                val vectorList = VectorSearch.getOrComputeNoteEmbedding(
+                    path = absolutePath,
+                    title = title,
+                    content = content,
+                    mtime = mtime
+                )
                 val vectorJson = JSONArray(vectorList).toString()
 
                 val entity = NoteIndexEntity(
@@ -91,7 +96,7 @@ class VaultIndexer(private val db: SynapseDatabase) {
                 dao.insertNote(entity)
                 indexedCount++
             } catch (e: Exception) {
-                Log.e(TAG, "Error indexing ${file.absolutePath}: ${e.message}")
+                Log.e(TAG, "Error indexing vault note (${e.javaClass.simpleName})")
             }
         }
 

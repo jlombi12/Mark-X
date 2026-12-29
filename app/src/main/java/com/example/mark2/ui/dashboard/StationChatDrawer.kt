@@ -5,40 +5,33 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.speech.RecognizerIntent
 import android.widget.Toast
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -47,17 +40,18 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.util.VelocityTracker
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -66,6 +60,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
@@ -74,1462 +69,126 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.example.mark2.core.MarkConfig
 import com.example.mark2.data.ChatSession
 import com.example.mark2.data.MarkPreferences
 import com.example.mark2.data.SessionTurn
+import com.example.mark2.data.VaultFileStore
 import com.example.mark2.data.VaultRepository
-import com.example.mark2.domain.DayPhase
 import com.example.mark2.domain.MarkStation
 import com.example.mark2.domain.NetworkProofMonitor
 import com.example.mark2.domain.OdysseusEngine
-import com.example.mark2.domain.SchedulePhaseResolver
 import com.example.mark2.llm.LlmEngine
 import com.example.mark2.llm.MarkVoiceEngine
 import com.example.mark2.llm.OfflineAudioRecorder
 import kotlinx.coroutines.delay
+import com.example.mark2.ui.components.MarkGlassCard
+import com.example.mark2.ui.components.MarkGlassSheet
+import com.example.mark2.ui.theme.LocalHazeState
 import com.example.mark2.ui.theme.LocalMarkColors
+import com.example.mark2.ui.theme.MarkBrandPalette
 import com.example.mark2.ui.theme.MarkColors
-import com.example.mark2.ui.theme.MarkLogoIcon
-import com.example.mark2.ui.theme.MarkMotionTokens
+import com.example.mark2.ui.theme.MarkGlyphIcon
+import com.example.mark2.ui.theme.MarkGlyphStyle
+import com.example.mark2.ui.theme.MarkHazeLayers
+import com.example.mark2.ui.theme.MarkHeroEmblem
+import com.example.mark2.ui.theme.MarkIcons
+import com.example.mark2.ui.theme.markBlur
+import com.example.mark2.ui.theme.markGlass
+import com.example.mark2.ui.theme.markMeniscusBorder
+import com.example.mark2.ui.theme.rememberReducedMotionEnabled
 import com.example.mark2.ui.theme.tactilePressScale
+import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
-import java.util.Calendar
-import kotlin.math.PI
-import kotlin.math.cos
-import kotlin.math.sin
+import java.time.Clock
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
-fun stationAccentColor(station: MarkStation, colors: MarkColors): Color = when (station) {
-    MarkStation.MAIN -> if (colors.isDark) colors.accentCyan else colors.accentPrimary
-    MarkStation.OPS, MarkStation.TASKER -> colors.accentViolet
-    MarkStation.SOUS_CHEF -> colors.accentEmerald
-    MarkStation.COACH -> colors.accentAmber
-    MarkStation.ODYSSEUS -> colors.accentCyan
+internal fun formatChatDayDividerLabel(
+    timestampMs: Long,
+    clock: Clock = Clock.systemDefaultZone()
+): String {
+    if (timestampMs <= 1000L) return ""
+    val zone = clock.zone
+    val msgDate = Instant.ofEpochMilli(timestampMs).atZone(zone).toLocalDate()
+    val today = LocalDate.now(clock)
+    return when {
+        msgDate == today -> "Today"
+        msgDate == today.minusDays(1) -> "Yesterday"
+        msgDate.year == today.year -> msgDate.format(DateTimeFormatter.ofPattern("MMM d", Locale.US))
+        else -> msgDate.format(DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.US))
+    }
 }
 
-private fun stationRoleShort(station: MarkStation): String = when (station) {
-    MarkStation.MAIN -> "Chief of Staff"
-    MarkStation.OPS, MarkStation.TASKER -> "Ops & Schedule"
-    MarkStation.SOUS_CHEF -> "Kitchen & Provisioning"
-    MarkStation.COACH -> "Training & Habits"
-    MarkStation.ODYSSEUS -> "Research & Second Brain"
+internal fun formatChatMessageTime(
+    timestampMs: Long,
+    is24Hour: Boolean = false,
+    zoneId: ZoneId = ZoneId.systemDefault()
+): String {
+    if (timestampMs <= 1000L) return ""
+    val pattern = if (is24Hour) "HH:mm" else "h:mm a"
+    return Instant.ofEpochMilli(timestampMs)
+        .atZone(zoneId)
+        .format(DateTimeFormatter.ofPattern(pattern, Locale.US))
+}
+
+internal fun shouldShowDayDividerBefore(
+    previousTimestampMs: Long?,
+    currentTimestampMs: Long,
+    zoneId: ZoneId = ZoneId.systemDefault()
+): Boolean {
+    if (currentTimestampMs <= 1000L) return false
+    if (previousTimestampMs == null || previousTimestampMs <= 1000L) return true
+    val prevDate = Instant.ofEpochMilli(previousTimestampMs).atZone(zoneId).toLocalDate()
+    val curDate = Instant.ofEpochMilli(currentTimestampMs).atZone(zoneId).toLocalDate()
+    return prevDate != curDate
 }
 
 @Composable
-fun StationChatTriggerPill(
+private fun ChatDayDivider(
     label: String,
-    accentColor: Color = LocalMarkColors.current.accentCyan,
-    onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    if (label.isBlank()) return
     val colors = LocalMarkColors.current
-    Surface(
-        color = colors.drawerSurface.copy(alpha = 0.88f),
-        shape = RoundedCornerShape(50),
-        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.65f)),
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
         modifier = modifier
-            .tactilePressScale()
-            .clickable { onClick() }
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp)
     ) {
-        Text(
-            text = label,
-            color = accentColor,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.ExtraBold,
-            maxLines = 1,
-            softWrap = false,
-            modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp)
+        HorizontalDivider(
+            modifier = Modifier.weight(1f),
+            color = colors.borderSubtle.copy(alpha = 0.55f),
+            thickness = 0.7.dp
         )
-    }
-}
-
-@Composable
-fun StationSlideOverDrawer(
-    visible: Boolean,
-    station: MarkStation,
-    repository: VaultRepository,
-    preferences: MarkPreferences,
-    backendStatus: String,
-    chatSessions: List<ChatSession>,
-    activeSessionId: String?,
-    recentSession: List<SessionTurn>,
-    resolvedProposalStates: Map<String, String> = emptyMap(),
-    initialShowHistory: Boolean = false,
-    initialDraft: String = "",
-    onDraftConsumed: () -> Unit = {},
-    onSelectStation: (MarkStation) -> Unit = {},
-    onOpenVaultFile: (String) -> Unit = {},
-    onDismiss: () -> Unit
-) {
-    val colors = LocalMarkColors.current
-    val scope = rememberCoroutineScope()
-
-    BackHandler(enabled = visible) {
-        onDismiss()
-    }
-
-    // Keep last active station rendered smoothly during exit transition
-    var renderedStation by remember { mutableStateOf(station) }
-    val dragOffsetPx = remember { Animatable(0f) }
-    var drawerWidthPx by remember { mutableFloatStateOf(1000f) }
-
-    LaunchedEffect(visible, station) {
-        if (visible) {
-            val effective = if (station == MarkStation.TASKER) MarkStation.OPS else station
-            renderedStation = effective
-            dragOffsetPx.snapTo(0f)
-            repository.selectStation(effective)
-        }
-    }
-
-    val dragProgress = if (drawerWidthPx > 0f) {
-        (dragOffsetPx.value / drawerWidthPx).coerceIn(0f, 1f)
-    } else 0f
-
-    Box(modifier = Modifier.fillMaxSize()) {
-        // Dim tap-to-dismiss scrim — completely unmounted when closed so it never steals scroll gestures
-        AnimatedVisibility(
-            visible = visible,
-            enter = fadeIn(animationSpec = tween(MarkMotionTokens.ENTER_MS, easing = FastOutSlowInEasing)),
-            exit = fadeOut(animationSpec = tween(MarkMotionTokens.EXIT_MS, easing = FastOutSlowInEasing))
+        Surface(
+            color = colors.glassRow.copy(alpha = if (colors.isDark) 0.72f else 0.82f),
+            shape = RoundedCornerShape(50),
+            border = BorderStroke(0.8.dp, colors.borderSubtle)
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer { alpha = (1f - dragProgress).coerceIn(0f, 1f) }
-                    .background(colors.scrim)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = onDismiss
-                    )
-            )
-        }
-
-        // Right-edge slide-over panel (~88% screen width) with 1:1 swipe-right-to-close
-        AnimatedVisibility(
-            visible = visible,
-            enter = slideInHorizontally(
-                animationSpec = tween(MarkMotionTokens.ENTER_MS, easing = FastOutSlowInEasing)
-            ) { fullWidth -> fullWidth },
-            exit = slideOutHorizontally(
-                animationSpec = tween(MarkMotionTokens.EXIT_MS, easing = FastOutSlowInEasing)
-            ) { fullWidth -> fullWidth },
-            modifier = Modifier.align(Alignment.CenterEnd)
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxHeight()
-                    .fillMaxWidth(0.88f)
-                    .onSizeChanged { size ->
-                        if (size.width > 0) drawerWidthPx = size.width.toFloat()
-                    }
-                    .graphicsLayer {
-                        translationX = dragOffsetPx.value
-                    }
-                    .pointerInput(Unit) {
-                        var velocityTracker = VelocityTracker()
-                        detectHorizontalDragGestures(
-                            onDragStart = {
-                                velocityTracker = VelocityTracker()
-                            },
-                            onHorizontalDrag = { change, dragAmount ->
-                                change.consume()
-                                velocityTracker.addPosition(change.uptimeMillis, change.position)
-                                val current = dragOffsetPx.value
-                                val next = if (current + dragAmount >= 0f) {
-                                    (current + dragAmount).coerceAtMost(drawerWidthPx)
-                                } else {
-                                    // Light rubber-band damping if pulled left past 0f
-                                    (current + dragAmount * 0.18f).coerceAtLeast(-42f)
-                                }
-                                scope.launch { dragOffsetPx.snapTo(next) }
-                            },
-                            onDragEnd = {
-                                val velocityX = velocityTracker.calculateVelocity().x
-                                val shouldDismiss = dragOffsetPx.value > drawerWidthPx * 0.28f || velocityX > 900f
-                                scope.launch {
-                                    if (shouldDismiss) {
-                                        dragOffsetPx.animateTo(
-                                            targetValue = drawerWidthPx,
-                                            animationSpec = tween(
-                                                durationMillis = MarkMotionTokens.EXIT_MS,
-                                                easing = FastOutSlowInEasing
-                                            )
-                                        )
-                                        onDismiss()
-                                    } else {
-                                        dragOffsetPx.animateTo(
-                                            targetValue = 0f,
-                                            animationSpec = MarkMotionTokens.DrawerSnapSpring
-                                        )
-                                    }
-                                }
-                            },
-                            onDragCancel = {
-                                scope.launch {
-                                    dragOffsetPx.animateTo(
-                                        targetValue = 0f,
-                                        animationSpec = MarkMotionTokens.DrawerSnapSpring
-                                    )
-                                }
-                            }
-                        )
-                    }
-            ) {
-                StationSlideOverContent(
-                    visible = visible,
-                    station = renderedStation,
-                    repository = repository,
-                    preferences = preferences,
-                    backendStatus = backendStatus,
-                    chatSessions = chatSessions,
-                    activeSessionId = activeSessionId,
-                    recentSession = recentSession,
-                    resolvedProposalStates = resolvedProposalStates,
-                    initialShowHistory = initialShowHistory,
-                    initialDraft = initialDraft,
-                    onDraftConsumed = onDraftConsumed,
-                    onSwitchStation = { next ->
-                        val effective = if (next == MarkStation.TASKER) MarkStation.OPS else next
-                        renderedStation = effective
-                        repository.selectStation(effective)
-                        onSelectStation(effective)
-                    },
-                    onOpenVaultFile = { path ->
-                        onDismiss()
-                        onOpenVaultFile(path)
-                    },
-                    onDismiss = onDismiss
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun StationSlideOverContent(
-    visible: Boolean,
-    station: MarkStation,
-    repository: VaultRepository,
-    preferences: MarkPreferences,
-    backendStatus: String,
-    chatSessions: List<ChatSession>,
-    activeSessionId: String?,
-    recentSession: List<SessionTurn>,
-    resolvedProposalStates: Map<String, String>,
-    initialShowHistory: Boolean,
-    initialDraft: String,
-    onDraftConsumed: () -> Unit,
-    onSwitchStation: (MarkStation) -> Unit,
-    onOpenVaultFile: (String) -> Unit,
-    onDismiss: () -> Unit
-) {
-    val colors = LocalMarkColors.current
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val listState = rememberLazyListState()
-
-    val effectiveStation = if (station == MarkStation.TASKER) MarkStation.OPS else station
-    val accentColor = stationAccentColor(effectiveStation, colors)
-    val stationSubtitle = stationRoleShort(effectiveStation)
-
-    val chatViewModel: ChatViewModel = androidx.lifecycle.viewmodel.compose.viewModel(
-        factory = ChatViewModel.Factory(context, repository)
-    )
-    val chatState by chatViewModel.uiState.collectAsState()
-    val researchStatus by OdysseusEngine.activeResearchStatus.collectAsState()
-    val isRecordingAudio by OfflineAudioRecorder.isRecording.collectAsState()
-    val audioElapsedSec by OfflineAudioRecorder.elapsedSeconds.collectAsState()
-    val audioAmp by OfflineAudioRecorder.amplitudeLevel.collectAsState()
-    val audioInputReady = remember(backendStatus) { LlmEngine.isAudioInputSupported }
-    val proposals by repository.proposals.collectAsState()
-    val workSchedule by repository.workSchedule.collectAsState()
-    val scheduleOverrides by repository.scheduleOverrides.collectAsState()
-    val liveProposalStates = remember(proposals, resolvedProposalStates) {
-        resolvedProposalStates + proposals.associate { it.id to it.status }
-    }
-
-    var messageText by remember { mutableStateOf("") }
-    var attachedFileRef by remember { mutableStateOf<File?>(null) }
-    var showStationSwitcher by remember { mutableStateOf(false) }
-    var showHistoryCatalog by remember { mutableStateOf(initialShowHistory) }
-    val followups by repository.followups.collectAsState()
-
-    LaunchedEffect(visible, initialShowHistory, initialDraft) {
-        if (visible) {
-            showHistoryCatalog = initialShowHistory
-            if (initialDraft.isNotBlank()) {
-                messageText = initialDraft
-                onDraftConsumed()
-            }
-        } else {
-            showHistoryCatalog = false
-        }
-    }
-
-    val toneGenerator = remember {
-        runCatching {
-            android.media.ToneGenerator(android.media.AudioManager.STREAM_NOTIFICATION, 35)
-        }.getOrNull()
-    }
-
-    LaunchedEffect(activeSessionId, recentSession) {
-        chatViewModel.syncFromSession(activeSessionId, recentSession)
-    }
-
-    LaunchedEffect(chatState.messages.size, chatState.messages.lastOrNull()?.visibleText?.length) {
-        if (chatState.messages.isNotEmpty()) {
-            runCatching { listState.animateScrollToItem(chatState.messages.size - 1) }
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            runCatching { toneGenerator?.release() }
-        }
-    }
-
-    fun dispatchAudioClip(clip: OfflineAudioRecorder.RecordedClip) {
-        scope.launch(Dispatchers.Main) {
-            val caption = messageText.trim()
-            messageText = ""
-            val fileToSend = attachedFileRef
-            attachedFileRef = null
-            runCatching { toneGenerator?.startTone(android.media.ToneGenerator.TONE_PROP_BEEP, 35) }
-
-            chatViewModel.sendMessage(
-                rawUserPrompt = caption,
-                activeStation = effectiveStation,
-                activeSessionId = activeSessionId,
-                recentSession = recentSession,
-                preferences = preferences,
-                attachedFile = fileToSend,
-                audioWavBytes = clip.wavBytes,
-                audioDurationSec = clip.durationSec,
-                onFinishedAck = {
-                    runCatching { toneGenerator?.startTone(android.media.ToneGenerator.TONE_PROP_ACK, 60) }
-                }
-            )
-        }
-    }
-
-    fun startOfflineCapture() {
-        MarkVoiceEngine.stopSpeaking()
-        val started = OfflineAudioRecorder.startRecording(
-            onMaxDurationReached = { clip -> dispatchAudioClip(clip) }
-        )
-        if (!started) {
-            Toast.makeText(context, "Unable to open microphone", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    val micPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) {
-            startOfflineCapture()
-        } else {
-            Toast.makeText(context, "Microphone permission required for offline voice", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    val sttLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode == android.app.Activity.RESULT_OK) {
-            val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-            if (!matches.isNullOrEmpty()) {
-                messageText = matches[0]
-            }
-        }
-    }
-
-    val attachLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
-    ) { uri ->
-        if (uri != null) {
-            attachedFileRef = repository.copyAttachmentToVault(context, uri, "chat_attachments")
-        }
-    }
-
-    val activeSession = chatSessions.find { it.id == activeSessionId }
-    val headerTitle = if (activeSession == null || activeSession.kind == "station") {
-        effectiveStation.title
-    } else {
-        activeSession.title
-    }
-
-    Surface(
-        color = colors.drawerBg,
-        shape = RoundedCornerShape(topStart = 24.dp, bottomStart = 24.dp),
-        border = BorderStroke(1.dp, accentColor.copy(alpha = if (colors.isDark) 0.45f else 0.35f)),
-        shadowElevation = if (colors.isDark) 0.dp else 12.dp,
-        modifier = Modifier
-            .fillMaxSize()
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = {}
-            )
-    ) {
-        Box(modifier = Modifier.fillMaxSize()) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .statusBarsPadding()
-                    .navigationBarsPadding()
-                    .imePadding()
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.SpaceBetween
-            ) {
-                // --- DRAWER HEADER WITH TAPPABLE AGENT SWITCHER ---
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(end = 8.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .tactilePressScale(pressedScale = 0.98f)
-                            .clickable { showStationSwitcher = !showStationSwitcher }
-                            .padding(horizontal = 4.dp, vertical = 2.dp)
-                    ) {
-                        Text(
-                            text = "✦ ${stationSubtitle.uppercase()}",
-                            color = accentColor,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            letterSpacing = 1.sp
-                        )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Text(
-                                text = headerTitle,
-                                color = colors.inkPrimary,
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false)
-                            )
-                            Text(
-                                text = if (showStationSwitcher) "▴" else "▾",
-                                color = accentColor,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Surface(
-                            color = if (showHistoryCatalog) colors.activePillBg else colors.drawerSurface,
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(
-                                1.dp,
-                                if (showHistoryCatalog) colors.activePillBg else colors.borderSubtle
-                            ),
-                            modifier = Modifier
-                                .tactilePressScale()
-                                .clickable {
-                                    showStationSwitcher = false
-                                    showHistoryCatalog = !showHistoryCatalog
-                                }
-                        ) {
-                            Text(
-                                text = if (showHistoryCatalog) "Chat" else "🕒 History",
-                                color = if (showHistoryCatalog) colors.activePillInk else colors.inkSecondary,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                softWrap = false,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
-                            )
-                        }
-
-                        Surface(
-                            color = colors.drawerSurface,
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, colors.borderSubtle),
-                            modifier = Modifier
-                                .tactilePressScale()
-                                .clickable {
-                                    showHistoryCatalog = false
-                                    if (effectiveStation == MarkStation.ODYSSEUS) {
-                                        repository.startNewOdysseusThread()
-                                    } else {
-                                        repository.resetStationContext(effectiveStation)
-                                        Toast.makeText(
-                                            context,
-                                            "Context cleared (archived) • ${effectiveStation.title}",
-                                            Toast.LENGTH_SHORT
-                                        ).show()
-                                    }
-                                }
-                        ) {
-                            Text(
-                                text = if (effectiveStation == MarkStation.ODYSSEUS) "+ New" else "Clear",
-                                color = if (effectiveStation == MarkStation.ODYSSEUS) accentColor else colors.inkSecondary,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                            )
-                        }
-
-                        Surface(
-                            color = colors.drawerSurface,
-                            shape = CircleShape,
-                            border = BorderStroke(1.dp, colors.borderSubtle),
-                            modifier = Modifier
-                                .size(30.dp)
-                                .tactilePressScale()
-                                .clickable { onDismiss() }
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Text(
-                                    text = "✕",
-                                    color = colors.inkPrimary,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-                    }
-                }
-
-                if (showHistoryCatalog) {
-                    Surface(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth(),
-                        shape = RoundedCornerShape(16.dp),
-                        color = colors.drawerSurface.copy(alpha = if (colors.isDark) 0.72f else 0.84f),
-                        border = BorderStroke(1.dp, colors.borderSubtle)
-                    ) {
-                        ChatCatalogScreen(
-                            sessions = chatSessions,
-                            followups = followups,
-                            repository = repository,
-                            onStepBack = { showHistoryCatalog = false },
-                            onSelect = { sessionId ->
-                                val matchedStation = MarkStation.activeStations.firstOrNull {
-                                    it.sessionFileName == sessionId
-                                }
-                                if (matchedStation != null) {
-                                    onSwitchStation(matchedStation)
-                                } else {
-                                    repository.selectChatSession(sessionId)
-                                }
-                                showHistoryCatalog = false
-                            },
-                            onTogglePin = { repository.togglePinChatSession(it) },
-                            onDelete = { repository.deleteChatSession(it) }
-                        )
-                    }
-                } else {
-
-                // --- LIVE STATUS PILL ---
-                AnimatedVisibility(
-                    visible = chatState.isGenerating || researchStatus != null,
-                    modifier = Modifier.padding(bottom = 8.dp)
-                ) {
-                    Surface(
-                        color = colors.drawerSurface,
-                        shape = RoundedCornerShape(50),
-                        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.55f)),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(13.dp),
-                                color = accentColor,
-                                strokeWidth = 2.dp
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = researchStatus ?: chatState.liveStatusText,
-                                color = accentColor,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
-
-                // --- MESSAGE STREAM OR DYNAMIC EMPTY-CHAT WELCOME ---
-                Surface(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp),
-                    color = colors.drawerSurface.copy(alpha = if (colors.isDark) 0.72f else 0.78f),
-                    border = BorderStroke(1.dp, colors.borderSubtle)
-                ) {
-                    if (chatState.messages.isEmpty() && !chatState.isGenerating && researchStatus == null) {
-                        EmptyStationWelcomeCanvas(
-                            station = effectiveStation,
-                            accentColor = accentColor,
-                            workSchedule = workSchedule,
-                            scheduleOverrides = scheduleOverrides
-                        )
-                    } else {
-                        LazyColumn(
-                            state = listState,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            items(chatState.messages, key = { it.id }) { msg ->
-                                GlassChatBubble(
-                                    msg = msg,
-                                    undoneSnapshotIds = chatState.undoneSnapshotIds,
-                                    onUndoAction = { snapId -> chatViewModel.undoAction(snapId) },
-                                    resolvedProposalStates = liveProposalStates,
-                                    onApproveProposal = { proposalId ->
-                                        chatViewModel.approveProposal(proposalId) { toastMsg ->
-                                            Toast.makeText(context, toastMsg, Toast.LENGTH_SHORT).show()
-                                        }
-                                    },
-                                    onDismissProposal = { proposalId ->
-                                        chatViewModel.dismissProposal(proposalId) { toastMsg ->
-                                            Toast.makeText(context, toastMsg, Toast.LENGTH_SHORT).show()
-                                        }
-                                    },
-                                    onOpenVaultFile = onOpenVaultFile
-                                )
-                            }
-
-                            if (chatState.isGenerating || researchStatus != null) {
-                                item {
-                                    TypingIndicatorRow(
-                                        statusText = if (chatState.isGenerating) chatState.liveStatusText else researchStatus ?: ""
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                // --- LIVE OFFLINE AUDIO CAPTURE BAR ---
-                AnimatedVisibility(visible = isRecordingAudio) {
-                    Surface(
-                        color = colors.accentCoral.copy(alpha = 0.16f),
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, colors.accentCoral),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 7.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size((8f + (audioAmp * 5f)).dp)
-                                        .clip(CircleShape)
-                                        .background(colors.accentCoral)
-                                )
-                                Column {
-                                    Text(
-                                        text = "🎙️ Offline Audio • ${audioElapsedSec}s / 30s",
-                                        color = colors.inkPrimary,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    LinearProgressIndicator(
-                                        progress = { audioAmp.coerceIn(0.08f, 1f) },
-                                        color = colors.accentCoral,
-                                        trackColor = colors.borderSubtle,
-                                        modifier = Modifier
-                                            .fillMaxWidth(0.85f)
-                                            .height(3.dp)
-                                            .padding(top = 2.dp)
-                                    )
-                                }
-                            }
-
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Surface(
-                                    color = colors.drawerSurface,
-                                    shape = RoundedCornerShape(50),
-                                    border = BorderStroke(1.dp, colors.borderSubtle),
-                                    modifier = Modifier
-                                        .tactilePressScale()
-                                        .clickable { OfflineAudioRecorder.cancelRecording() }
-                                ) {
-                                    Text(
-                                        text = "✕",
-                                        color = colors.inkSecondary,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                                    )
-                                }
-                                Surface(
-                                    color = colors.accentCoral,
-                                    shape = RoundedCornerShape(50),
-                                    modifier = Modifier
-                                        .tactilePressScale()
-                                        .clickable {
-                                            val clip = OfflineAudioRecorder.stopAndBuildWav()
-                                            if (clip != null) {
-                                                dispatchAudioClip(clip)
-                                            } else {
-                                                Toast.makeText(context, "Hold a little longer to capture voice", Toast.LENGTH_SHORT).show()
-                                            }
-                                        }
-                                ) {
-                                    Text(
-                                        text = "⏹ Send",
-                                        color = colors.heroInk,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // --- PENDING BACKGROUND TICKET PILL ---
-                AnimatedVisibility(visible = chatState.pendingBackgroundTickets > 0) {
-                    val extraCount = chatState.pendingBackgroundTickets - 1
-                    val pillLabel = buildString {
-                        append("⚡ ")
-                        append(chatState.activeTicketLabel.ifBlank { "Running station ticket..." })
-                        if (extraCount > 0) append("  +$extraCount")
-                    }
-                    Surface(
-                        color = colors.drawerSurface,
-                        shape = RoundedCornerShape(50),
-                        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.55f)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(12.dp),
-                                strokeWidth = 1.8.dp,
-                                color = accentColor
-                            )
-                            Text(
-                                text = pillLabel,
-                                color = colors.inkPrimary,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    }
-                }
-
-                // --- UNLOCKED TEXT / ATTACHMENT COMPOSER ---
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.Bottom
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        if (attachedFileRef != null) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(bottom = 4.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(accentColor.copy(alpha = 0.14f))
-                                    .border(1.dp, accentColor.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
-                                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = "📎 ${attachedFileRef?.name}",
-                                    color = accentColor,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Text(
-                                    text = "✕",
-                                    color = accentColor,
-                                    fontSize = 11.sp,
-                                    modifier = Modifier.clickable { attachedFileRef = null }
-                                )
-                            }
-                        }
-
-                        OutlinedTextField(
-                            value = messageText,
-                            onValueChange = { messageText = it },
-                            placeholder = {
-                                Text(
-                                    "Ask ${effectiveStation.title}...",
-                                    color = colors.inkMuted,
-                                    fontSize = 13.sp
-                                )
-                            },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .defaultMinSize(minHeight = 46.dp)
-                                .heightIn(min = 46.dp, max = 130.dp),
-                            shape = RoundedCornerShape(22.dp),
-                            singleLine = false,
-                            maxLines = 4,
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedTextColor = colors.inkPrimary,
-                                unfocusedTextColor = colors.inkPrimary,
-                                focusedContainerColor = colors.glassInput,
-                                unfocusedContainerColor = colors.glassInput,
-                                focusedBorderColor = accentColor.copy(alpha = 0.8f),
-                                unfocusedBorderColor = colors.borderSubtle,
-                                cursorColor = accentColor
-                            ),
-                            trailingIcon = {
-                                Box(
-                                    modifier = Modifier
-                                        .padding(end = 4.dp)
-                                        .size(30.dp)
-                                        .clip(CircleShape)
-                                        .background(colors.borderSubtle)
-                                        .tactilePressScale()
-                                        .clickable { attachLauncher.launch("*/*") },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text("+", color = colors.inkPrimary, fontSize = 17.sp)
-                                }
-                            }
-                        )
-                    }
-
-                    Surface(
-                        color = if (colors.isDark) accentColor.copy(alpha = 0.22f) else colors.activePillBg,
-                        shape = CircleShape,
-                        border = BorderStroke(
-                            1.dp,
-                            if (colors.isDark) accentColor.copy(alpha = 0.75f) else colors.activePillBg
-                        ),
-                        modifier = Modifier
-                            .height(46.dp)
-                            .clip(CircleShape)
-                            .tactilePressScale()
-                            .clickable(enabled = !chatState.isGenerating) {
-                                val rawUserPrompt = messageText.trim()
-                                if (rawUserPrompt.isNotEmpty() || attachedFileRef != null) {
-                                    messageText = ""
-                                    val fileToSend = attachedFileRef
-                                    attachedFileRef = null
-                                    runCatching {
-                                        toneGenerator?.startTone(android.media.ToneGenerator.TONE_PROP_BEEP, 35)
-                                    }
-
-                                    chatViewModel.sendMessage(
-                                        rawUserPrompt = rawUserPrompt,
-                                        activeStation = effectiveStation,
-                                        activeSessionId = activeSessionId,
-                                        recentSession = recentSession,
-                                        preferences = preferences,
-                                        attachedFile = fileToSend,
-                                        onFinishedAck = {
-                                            runCatching {
-                                                toneGenerator?.startTone(android.media.ToneGenerator.TONE_PROP_ACK, 60)
-                                            }
-                                        }
-                                    )
-                                }
-                            }
-                    ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .padding(horizontal = 14.dp)
-                        ) {
-                            Text(
-                                text = if (chatState.isGenerating) "..." else "Send",
-                                color = if (colors.isDark) colors.inkPrimary else colors.activePillInk,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp
-                            )
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                // --- ZERO-NETWORK PROOF PILL + VOICE & AUDIO CONTROLS ---
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    ZeroNetworkProofPill(
-                        repository = repository,
-                        preferences = preferences,
-                        compact = false
-                    )
-
-                    Row(
-                        horizontalArrangement = Arrangement.End,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                    Surface(
-                        color = when {
-                            isRecordingAudio -> colors.accentCoral
-                            audioInputReady -> colors.accentEmerald.copy(alpha = if (colors.isDark) 0.22f else 0.14f)
-                            else -> colors.drawerSurface
-                        },
-                        shape = RoundedCornerShape(50),
-                        border = BorderStroke(
-                            1.dp,
-                            when {
-                                isRecordingAudio -> colors.accentCoral
-                                audioInputReady -> colors.accentEmerald
-                                else -> colors.borderStrong
-                            }
-                        ),
-                        modifier = Modifier
-                            .height(34.dp)
-                            .tactilePressScale()
-                            .clickable(enabled = !chatState.isGenerating) {
-                                if (isRecordingAudio) {
-                                    val clip = OfflineAudioRecorder.stopAndBuildWav()
-                                    if (clip != null) {
-                                        dispatchAudioClip(clip)
-                                    } else {
-                                        Toast.makeText(context, "Hold a little longer to capture voice", Toast.LENGTH_SHORT).show()
-                                    }
-                                } else if (audioInputReady) {
-                                    val granted = ContextCompat.checkSelfPermission(
-                                        context,
-                                        Manifest.permission.RECORD_AUDIO
-                                    ) == PackageManager.PERMISSION_GRANTED
-                                    if (granted) {
-                                        startOfflineCapture()
-                                    } else {
-                                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                    }
-                                } else {
-                                    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                                        putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to ${effectiveStation.title}...")
-                                    }
-                                    try {
-                                        sttLauncher.launch(intent)
-                                    } catch (_: Exception) {
-                                        Toast.makeText(context, "Speech recognition unavailable", Toast.LENGTH_SHORT).show()
-                                    }
-                                }
-                            }
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            modifier = Modifier.padding(horizontal = 11.dp)
-                        ) {
-                            Text(
-                                text = when {
-                                    isRecordingAudio -> "⏹ Send"
-                                    audioInputReady -> "🎙️ Offline"
-                                    else -> "🎤"
-                                },
-                                color = if (isRecordingAudio) colors.heroInk else colors.inkPrimary,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.width(8.dp))
-
-                    Surface(
-                        color = if (preferences.voiceOutputEnabled) accentColor else colors.drawerSurface,
-                        shape = CircleShape,
-                        border = BorderStroke(1.dp, if (preferences.voiceOutputEnabled) accentColor else colors.borderStrong),
-                        modifier = Modifier
-                            .size(34.dp)
-                            .tactilePressScale()
-                            .clickable {
-                                val nextEnabled = !preferences.voiceOutputEnabled
-                                repository.setVoiceOutputEnabled(nextEnabled)
-                                if (!nextEnabled) MarkVoiceEngine.stopSpeaking()
-                            }
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Text(if (preferences.voiceOutputEnabled) "🔊" else "🔇", fontSize = 12.sp)
-                        }
-                    }
-                    } // Closes inner voice controls Row
-                }
-                } // Closes else (!showHistoryCatalog)
-            }
-
-            // --- ANCHORED GLASS AGENT SWITCHER DROPDOWN OVERLAY ---
-            if (showStationSwitcher) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = { showStationSwitcher = false }
-                        )
-                )
-            }
-
-            AnimatedVisibility(
-                visible = showStationSwitcher,
-                enter = MarkMotionTokens.anchoredMenuEnter(MarkMotionTokens.AnchoredMenuOriginTopLeft),
-                exit = MarkMotionTokens.anchoredMenuExit(MarkMotionTokens.AnchoredMenuOriginTopLeft),
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .statusBarsPadding()
-                    .padding(start = 14.dp, top = 62.dp, end = 24.dp)
-            ) {
-                Surface(
-                    color = colors.glassCardElevated.copy(alpha = if (colors.isDark) 0.96f else 0.96f),
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, colors.borderStrong),
-                    shadowElevation = 10.dp,
-                    modifier = Modifier.widthIn(min = 240.dp, max = 300.dp)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        Text(
-                            text = "SWITCH SPECIALIST",
-                            color = colors.inkMuted,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            letterSpacing = 1.sp,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                        )
-                        MarkStation.activeStations.forEach { candidate ->
-                            val isSelected = candidate == effectiveStation
-                            val candidateAccent = stationAccentColor(candidate, colors)
-                            Surface(
-                                color = if (isSelected) candidateAccent.copy(alpha = 0.14f) else Color.Transparent,
-                                shape = RoundedCornerShape(11.dp),
-                                border = if (isSelected) {
-                                    BorderStroke(1.dp, candidateAccent.copy(alpha = 0.45f))
-                                } else null,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .tactilePressScale(pressedScale = 0.98f)
-                                    .clickable {
-                                        showStationSwitcher = false
-                                        onSwitchStation(candidate)
-                                    }
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 10.dp, vertical = 9.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(9.dp)
-                                            .clip(CircleShape)
-                                            .background(candidateAccent)
-                                    )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = candidate.title,
-                                            color = colors.inkPrimary,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                        Text(
-                                            text = stationRoleShort(candidate),
-                                            color = colors.inkMuted,
-                                            fontSize = 11.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    if (isSelected) {
-                                        Text(
-                                            text = "✓",
-                                            color = candidateAccent,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.ExtraBold
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/**
- * Dynamic empty-chat welcome canvas rendered strictly inside the drawer surface
- * (outside any hazeSource capture subtree) so the 14-second ambient radial-gradient drift
- * remains GPU-cheap and never triggers Haze re-blurring.
- */
-@Composable
-private fun EmptyStationWelcomeCanvas(
-    station: MarkStation,
-    accentColor: Color,
-    workSchedule: Map<String, String>,
-    scheduleOverrides: Map<String, String>
-) {
-    val colors = LocalMarkColors.current
-    val now = remember { Calendar.getInstance() }
-    val resolvedPhase = remember(workSchedule, scheduleOverrides) {
-        SchedulePhaseResolver.resolveCurrentPhase(
-            workSchedule = workSchedule,
-            now = now,
-            scheduleOverrides = scheduleOverrides
-        )
-    }
-    val dayOfYear = remember { now.get(Calendar.DAY_OF_YEAR) }
-    val greetingPair = remember(station, resolvedPhase.phase, dayOfYear) {
-        pickCuratedStationGreeting(
-            station = station,
-            phase = resolvedPhase.phase,
-            daySeed = dayOfYear
-        )
-    }
-
-    val infiniteTransition = rememberInfiniteTransition(label = "empty_chat_ambient")
-    val driftPhase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2.0 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 14_000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "ambient_radial_drift"
-    )
-
-    Box(
-        modifier = Modifier.fillMaxSize(),
-        contentAlignment = Alignment.Center
-    ) {
-        // Calm drifting ambient radial gradients inside drawer surface
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val w = size.width
-            val h = size.height
-            val primaryCenter = Offset(
-                x = w * (0.50f + 0.16f * cos(driftPhase)),
-                y = h * (0.42f + 0.10f * sin(driftPhase))
-            )
-            val secondaryCenter = Offset(
-                x = w * (0.50f - 0.18f * sin(driftPhase * 0.8f)),
-                y = h * (0.58f - 0.10f * cos(driftPhase * 0.8f))
-            )
-
-            drawRect(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        accentColor.copy(alpha = if (colors.isDark) 0.22f else 0.16f),
-                        Color.Transparent
-                    ),
-                    center = primaryCenter,
-                    radius = minOf(w, h) * 0.68f
-                )
-            )
-            drawRect(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        colors.accentPrimary.copy(alpha = if (colors.isDark) 0.12f else 0.10f),
-                        Color.Transparent
-                    ),
-                    center = secondaryCenter,
-                    radius = minOf(w, h) * 0.56f
-                )
-            )
-        }
-
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 28.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Surface(
-                color = accentColor.copy(alpha = if (colors.isDark) 0.16f else 0.12f),
-                shape = CircleShape,
-                border = BorderStroke(1.dp, accentColor.copy(alpha = 0.42f)),
-                modifier = Modifier.size(54.dp)
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    MarkLogoIcon(
-                        tint = accentColor,
-                        modifier = Modifier.size(28.dp)
-                    )
-                }
-            }
-
-            Surface(
-                color = colors.drawerBg.copy(alpha = if (colors.isDark) 0.7f else 0.85f),
-                shape = RoundedCornerShape(50),
-                border = BorderStroke(1.dp, colors.borderSubtle)
-            ) {
-                Text(
-                    text = "${resolvedPhase.phaseBadgeLabel} • ${station.title.uppercase()}",
-                    color = accentColor,
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = 1.sp,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                )
-            }
-
             Text(
-                text = greetingPair.first,
-                color = colors.inkPrimary,
-                fontSize = 19.sp,
-                lineHeight = 25.sp,
-                fontWeight = FontWeight.ExtraBold,
-                textAlign = TextAlign.Center
-            )
-
-            Text(
-                text = greetingPair.second,
-                color = colors.inkSecondary,
-                fontSize = 13.sp,
-                lineHeight = 19.sp,
-                textAlign = TextAlign.Center
+                text = label,
+                color = colors.inkMuted,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.4.sp,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
             )
         }
+        HorizontalDivider(
+            modifier = Modifier.weight(1f),
+            color = colors.borderSubtle.copy(alpha = 0.55f),
+            thickness = 0.7.dp
+        )
     }
-}
-
-private fun pickCuratedStationGreeting(
-    station: MarkStation,
-    phase: DayPhase,
-    daySeed: Int
-): Pair<String, String> {
-    val effective = if (station == MarkStation.TASKER) MarkStation.OPS else station
-    val variants: List<Pair<String, String>> = when (effective) {
-        MarkStation.MAIN -> when (phase) {
-            DayPhase.SLEEP_WINDOW -> listOf(
-                "Still awake? Drop the thought." to "Tell me what's looping in your head and I'll park it cleanly for tomorrow.",
-                "Late-night capture ready." to "One line is enough — I'll route tasks, reminders, or notes while you rest.",
-                "Quiet hours on deck." to "Hand off anything you don't want to carry into sleep."
-            )
-            DayPhase.MORNING_WINDOW -> listOf(
-                "Morning briefing is open." to "What's the single priority that makes today feel won?",
-                "Fresh slate this morning." to "Ask for your shift outlook, quick captures, or a tightened top-three.",
-                "Ready when you are." to "We can clear friction before the day picks up speed."
-            )
-            DayPhase.PRE_SHIFT_RAMP -> listOf(
-                "Pre-shift runway is tight." to "Let's lock what matters before you clock in and defer the rest.",
-                "Shift starts soon." to "Need a quick check on logistics, errands, or anything waiting after work?",
-                "Cleared for launch." to "Drop any last-minute reminder before your shift begins."
-            )
-            DayPhase.ACTIVE_SHIFT -> listOf(
-                "On shift — keeping it crisp." to "Give me a quick voice note or one-liner and I'll file it cleanly.",
-                "Short-form mode active." to "Capture anything mid-shift without losing momentum.",
-                "Holding down the desk." to "Send whatever pops up — I'll triage it for your wind-down."
-            )
-            DayPhase.POST_SHIFT_WIND_DOWN -> listOf(
-                "Shift's in the books." to "Want to offload loose ends or set up tomorrow before you unplug?",
-                "Time to decompress." to "Drop anything lingering from today so it doesn't follow you to bed.",
-                "Evening wrap-up ready." to "Let's sweep today's leftovers and keep tomorrow light."
-            )
-            DayPhase.OFF_DAY_MORNING -> listOf(
-                "Unrushed off-day morning." to "Want a light plan for today or just tackle one high-leverage item?",
-                "No shift on the board." to "Pick your pace — errands, rest, or resetting the week ahead.",
-                "Open runway today." to "Tell me what you'd love finished by tonight and we'll shape the day."
-            )
-            DayPhase.OFF_DAY_AFTERNOON -> listOf(
-                "Midday check-in." to "How's the off-day flowing? We can rebalance tasks or leave space open.",
-                "Afternoon reset available." to "Need a quick status sweep across home, errands, and tonight's plan?",
-                "Halfway through the day off." to "Say the word if you want to knock out one clean win."
-            )
-            DayPhase.OFF_DAY_EVENING -> listOf(
-                "Off-day evening check-in." to "Want to stage tomorrow's essentials so the next shift feels effortless?",
-                "Winding down your day off." to "Let's lock any reminders or prep notes before tomorrow morning.",
-                "Quiet evening desk." to "Capture what's next and enjoy the rest of your night."
-            )
-        }
-
-        MarkStation.OPS, MarkStation.TASKER -> when (phase) {
-            DayPhase.SLEEP_WINDOW -> listOf(
-                "Park the schedule thought." to "Tell me what needs moving or reminding and I'll file it for morning.",
-                "Overnight ops queue." to "Drop any deadline, shift change, or chore — zero friction.",
-                "Night-desk intake open." to "Capture the errand now so you don't have to remember it at 8 AM."
-            )
-            DayPhase.MORNING_WINDOW, DayPhase.PRE_SHIFT_RAMP -> listOf(
-                "Schedule & tasks aligned." to "Need to move a task, check calendar gaps, or log a shift override?",
-                "Ops board is live." to "Tell me what's shifting today and I'll rebalance the week around it.",
-                "Tightening today's queue." to "Ask to defer non-essentials or set a timed reminder before shift."
-            )
-            DayPhase.ACTIVE_SHIFT -> listOf(
-                "Fast ops capture." to "Log a task, reminder, or shift tweak in one sentence.",
-                "Mid-shift queue ready." to "Send it over — I'll assign the right day and protect your bandwidth.",
-                "Zero-clutter triage." to "Tell me what just came up and where it should land."
-            )
-            DayPhase.POST_SHIFT_WIND_DOWN -> listOf(
-                "Close out today's board." to "Want to roll unfinished tasks to your next off-day or check tomorrow's calendar?",
-                "Post-shift sweep." to "Mark off wins and stage tomorrow's alarms or reminders.",
-                "Clean slate for tomorrow." to "Let's tidy the task roster in thirty seconds."
-            )
-            DayPhase.OFF_DAY_MORNING -> listOf(
-                "Off-day logistics ready." to "Want to batch errands, knock out weekly chores, or rebalance the week?",
-                "Full calendar clarity." to "Ask what's due today or pull benched tasks back into play.",
-                "Ops sprint or light day?" to "Tell me how much energy you have and I'll sequence the chores."
-            )
-            DayPhase.OFF_DAY_AFTERNOON, DayPhase.OFF_DAY_EVENING -> listOf(
-                "Week-ahead checkpoint." to "Ready to inspect upcoming shifts, chores, or calendar events?",
-                "Ops tune-up." to "Move anything that slipped today so Monday doesn't ambush you.",
-                "Locking the next few days." to "Ask for a quick audit of open tasks and due chores."
-            )
-        }
-
-        MarkStation.SOUS_CHEF -> when (phase) {
-            DayPhase.SLEEP_WINDOW -> listOf(
-                "Midnight kitchen note." to "Remembered something you're out of? I'll add it to the right store list.",
-                "Pantry log is open." to "Drop a grocery item or meal idea now for tomorrow's run.",
-                "Quiet kitchen desk." to "Jot down what's running low before you forget."
-            )
-            DayPhase.MORNING_WINDOW, DayPhase.PRE_SHIFT_RAMP -> listOf(
-                "Morning mise en place." to "Need a fast breakfast idea from inventory or a shift-friendly prep plan?",
-                "Kitchen inventory ready." to "Check what's thawed, log a quick grocery item, or plan tonight's plate.",
-                "Fuel before the shift." to "Tell me what you're craving and I'll match it to what's on hand."
-            )
-            DayPhase.ACTIVE_SHIFT -> listOf(
-                "Quick grocery capture." to "Running low on something? Name it and I'll route it to the right store.",
-                "Thinking about dinner?" to "Ask what's fastest to pull together once you get home.",
-                "Pantry desk on standby." to "Drop any ingredient note mid-shift."
-            )
-            DayPhase.POST_SHIFT_WIND_DOWN -> listOf(
-                "Post-shift dinner ideas." to "Want the lowest-effort meal from what's already in the fridge?",
-                "Late-night kitchen check." to "Mark what you cooked so I can decrement inventory automatically.",
-                "Easy landing in the kitchen." to "Ask for a 15-minute plate or log leftovers."
-            )
-            DayPhase.OFF_DAY_MORNING -> listOf(
-                "Off-day provisioning." to "Ready to lock this week's 5 dinners and build your store-grouped grocery run?",
-                "Fresh prep window." to "Let's audit fridge inventory first so nothing goes to waste.",
-                "Sous Chef on the line." to "Want recipe ideas from what you have or a clean meal plan draft?"
-            )
-            DayPhase.OFF_DAY_AFTERNOON, DayPhase.OFF_DAY_EVENING -> listOf(
-                "Dinner & prep station." to "Ready to cook a step-by-step recipe or finalize tomorrow's meal prep?",
-                "Evening kitchen check." to "Log groceries you just unpacked or check what's next on the meal plan.",
-                "Batch-prep ready." to "Ask how to stretch tonight's cooking into easy shift lunches."
-            )
-        }
-
-        MarkStation.COACH -> when (phase) {
-            DayPhase.SLEEP_WINDOW -> listOf(
-                "Recovery starts with sleep." to "Log a quick check-in or note how the body feels before lights out.",
-                "Late-night recovery note." to "Want to dial tomorrow's session back if sleep is short?",
-                "Rest is training too." to "Drop any soreness note and we'll adjust tomorrow's load."
-            )
-            DayPhase.MORNING_WINDOW, DayPhase.PRE_SHIFT_RAMP -> listOf(
-                "Morning readiness check." to "How's energy and soreness? Let's scale today's habits or session to fit your shift.",
-                "Protect the streak." to "Even a 15-minute mobility or zone-2 hit counts on a shift day.",
-                "Coach is on deck." to "Log morning habits or tune your warm-up before work."
-            )
-            DayPhase.ACTIVE_SHIFT -> listOf(
-                "Hydration & posture check." to "Drop a quick habit log or note how energy is holding up on shift.",
-                "Micro-win mode." to "Tell me what habit you just knocked out and I'll update your streak.",
-                "Steady pacing." to "Track water, steps, or recovery cues in one line."
-            )
-            DayPhase.POST_SHIFT_WIND_DOWN -> listOf(
-                "Post-shift recovery." to "Want a 5-minute decompression stretch or to log today's habits?",
-                "Log the day's effort." to "Check off your streaks and note sleep readiness for tonight.",
-                "Downshift cleanly." to "Tell me how your legs and focus feel after the shift."
-            )
-            DayPhase.OFF_DAY_MORNING -> listOf(
-                "Prime training window." to "No shift today — want to push a quality workout or lock in deep recovery?",
-                "Off-day energy check." to "Let's check your weekly habit streaks and set today's target.",
-                "Green light for movement." to "Tell me what you're training today and I'll track the progress."
-            )
-            DayPhase.OFF_DAY_AFTERNOON, DayPhase.OFF_DAY_EVENING -> listOf(
-                "Afternoon movement & habits." to "Still time to close out today's streaks or hit a light recovery session.",
-                "Weekly momentum check." to "Want a snapshot of your habit consistency so far this week?",
-                "Evening stretch & review." to "Log today's training and set up strong recovery before tomorrow."
-            )
-        }
-
-        MarkStation.ODYSSEUS -> when (phase) {
-            DayPhase.SLEEP_WINDOW -> listOf(
-                "Late-night curiosity." to "Drop a topic or link — I'll research it and file a clean Vault note.",
-                "Quiet lab bench." to "Park a rabbit hole now and read the synthesis with fresh eyes tomorrow.",
-                "Vault archive ready." to "Ask a question across your notes or queue a deep dive."
-            )
-            DayPhase.MORNING_WINDOW, DayPhase.PRE_SHIFT_RAMP -> listOf(
-                "Research desk is live." to "Need a sharp comparison, web lookup, or synthesis from your Vault?",
-                "Morning deep-dive." to "Queue a topic for tonight's brief, update a project, or ask anything.",
-                "Second brain online." to "Surface past notes or kick off a clean research brief."
-            )
-            DayPhase.ACTIVE_SHIFT -> listOf(
-                "Fast research capture." to "Drop a question mid-shift and I'll synthesize a crisp brief.",
-                "On-demand lookup." to "Need a quick fact, comparison, or Vault reference? Fire away.",
-                "Odysseus standing by." to "Send a URL or topic to explore without breaking focus."
-            )
-            DayPhase.POST_SHIFT_WIND_DOWN -> listOf(
-                "Evening exploration." to "Unwind with a deep dive or connect dots across your recent Vault notes.",
-                "Synthesis window." to "Ask me to summarize a topic or turn rough notes into a clean doc.",
-                "Calm research bench." to "What's been sparking your curiosity today?"
-            )
-            DayPhase.OFF_DAY_MORNING -> listOf(
-                "Deep-work runway." to "Great morning for a focused research brief, project milestone, or interactive mini-app.",
-                "Open lab session." to "Let's dig into a big question and save structured findings to your Vault.",
-                "Odysseus ready to sail." to "Point me at a topic, project, or Vault folder to investigate."
-            )
-            DayPhase.OFF_DAY_AFTERNOON, DayPhase.OFF_DAY_EVENING -> listOf(
-                "Afternoon research sprint." to "Compare options, dig into source material, or map connections in your Vault.",
-                "Second-brain synthesis." to "Ask what your Vault already knows or launch a fresh web sweep.",
-                "Lab bench open." to "Drop a question and I'll bring back signal, not noise."
-            )
-        }
-    }
-
-    val index = ((daySeed + effective.ordinal * 7 + phase.ordinal * 3) and 0x7FFFFFFF) % variants.size
-    return variants[index]
 }
 
 internal data class ParsedChatContent(
@@ -1722,16 +381,21 @@ internal fun ZeroNetworkProofPill(
     }
 
     val isSearchingWeb = !activeProvider.isNullOrBlank()
-    val pulseTransition = rememberInfiniteTransition(label = "net_proof_pulse")
-    val pulseAlpha by pulseTransition.animateFloat(
-        initialValue = 0.45f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 650, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "net_proof_dot_alpha"
-    )
+    val reducedMotion = rememberReducedMotionEnabled()
+    val pulseAlpha = if (reducedMotion) {
+        0.85f
+    } else {
+        val pulseTransition = rememberInfiniteTransition(label = "net_proof_pulse")
+        pulseTransition.animateFloat(
+            initialValue = 0.45f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 650, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "net_proof_dot_alpha"
+        ).value
+    }
 
     val txFormatted = NetworkProofMonitor.formatBytes(sessionTx)
     val dotColor = when {
@@ -1836,11 +500,11 @@ private fun ZeroNetworkProofPopoverDialog(
     val embedModel by LlmEngine.activeEmbedModelName.collectAsState()
 
     val statusHeadline = when {
-        !activeProvider.isNullOrBlank() -> "Outbound Web Search Active ($activeProvider)"
-        preferences.offlineHardGate -> "Offline Hard-Gate Engaged (Local-Only Lock)"
-        airGapped -> "Device Air-Gapped • Zero Active Network"
-        sessionTxBytes == 0L -> "Verified Local-Only Session • 0 B Sent"
-        else -> "Local Inference • User-Initiated Web Used"
+        !activeProvider.isNullOrBlank() -> "Web Lookup Active ($activeProvider)"
+        preferences.offlineHardGate -> "Local-Only Lock Enabled"
+        airGapped -> "Offline • No Active Network"
+        sessionTxBytes == 0L -> "100% On-Device • 0 B Sent"
+        else -> "On-Device • Web Used When Requested"
     }
 
     AlertDialog(
@@ -1862,7 +526,7 @@ private fun ZeroNetworkProofPopoverDialog(
                         )
                 )
                 Text(
-                    text = "Zero-Network Proof",
+                    text = "Local Privacy Status",
                     fontSize = 16.sp,
                     fontWeight = FontWeight.ExtraBold
                 )
@@ -1888,14 +552,14 @@ private fun ZeroNetworkProofPopoverDialog(
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Text(
-                            text = "KERNEL TRAFFICSTATS (THIS SESSION)",
+                            text = "SESSION NETWORK ACTIVITY",
                             color = colors.inkMuted,
                             fontSize = 9.sp,
                             fontWeight = FontWeight.ExtraBold,
                             letterSpacing = 0.8.sp
                         )
                         Text(
-                            text = "Tx: ${NetworkProofMonitor.formatBytes(sessionTxBytes)}  •  Rx: ${NetworkProofMonitor.formatBytes(sessionRxBytes)}",
+                            text = "Sent: ${NetworkProofMonitor.formatBytes(sessionTxBytes)}  •  Received: ${NetworkProofMonitor.formatBytes(sessionRxBytes)}",
                             color = colors.inkPrimary,
                             fontSize = 13.sp,
                             fontFamily = FontFamily.Monospace,
@@ -1915,19 +579,19 @@ private fun ZeroNetworkProofPopoverDialog(
                         verticalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
                         Text(
-                            text = "ACTIVE LOCAL ON-DEVICE MODELS",
+                            text = "ON-DEVICE MODELS",
                             color = colors.inkMuted,
                             fontSize = 9.sp,
                             fontWeight = FontWeight.ExtraBold,
                             letterSpacing = 0.8.sp
                         )
                         Text(
-                            text = "• Chat: Gemma 4 E4B ($chatModel)",
+                            text = "• Chat: $chatModel",
                             color = colors.inkPrimary,
                             fontSize = 11.sp
                         )
                         Text(
-                            text = "• Embeddings: EmbeddingGemma 2 ($embedModel)",
+                            text = "• Smart Links: $embedModel",
                             color = colors.inkPrimary,
                             fontSize = 11.sp
                         )
@@ -1943,13 +607,13 @@ private fun ZeroNetworkProofPopoverDialog(
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                         Text(
-                            text = "Offline Hard-Gate",
+                            text = "Local-Only Lock",
                             color = colors.inkPrimary,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "Blocks every HttpURLConnection inside WebSearchClient before opening a socket.",
+                            text = "Blocks all outgoing web requests and downloads on this phone.",
                             color = colors.inkMuted,
                             fontSize = 10.sp
                         )
@@ -1970,7 +634,7 @@ private fun ZeroNetworkProofPopoverDialog(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "Outbound allowlist: WebSearchClient only — 0 analytics, 0 crash reporters, 0 cloud LLM SDKs.",
+                        text = "100% private — zero analytics, zero crash reporters, zero cloud AI.",
                         color = colors.inkSecondary,
                         fontSize = 10.sp,
                         modifier = Modifier.padding(9.dp)
@@ -1985,5 +649,1762 @@ private fun ZeroNetworkProofPopoverDialog(
         }
     )
 }
+
+// =============================================================================
+// FIRST-CLASS ASK MARK TAB & "WHAT MARK REMEMBERS" EDITOR
+// =============================================================================
+
+internal enum class RememberedFactSource {
+    PROFILE,
+    PREFERENCE,
+    RECENT_MEMORY
+}
+
+internal data class RememberedFactItem(
+    val id: String,
+    val text: String,
+    val categoryLabel: String,
+    val source: RememberedFactSource,
+    val lineIndex: Int = -1,
+    val activeMemoryId: String? = null
+)
+
+internal object MarkMemoryEditor {
+    private val TIMESTAMP_PREFIX_REGEX = Regex("""^\[\d{4}-\d{2}-\d{2}]\s*""")
+    private val PLACEHOLDER_FRAGMENTS = listOf(
+        "(add your",
+        "(summarize your",
+        "(add long-term",
+        "(add ongoing",
+        "add recurring workflow, kitchen, scheduling, or communication preferences here."
+    )
+
+    fun parseBulletFacts(
+        markdown: String,
+        source: RememberedFactSource,
+        categoryLabel: String
+    ): List<RememberedFactItem> {
+        if (markdown.isBlank()) return emptyList()
+        val lines = markdown.replace("\r\n", "\n").split("\n")
+        return buildList {
+            lines.forEachIndexed { idx, rawLine ->
+                val trimmed = rawLine.trim()
+                if (!trimmed.startsWith("- ")) return@forEachIndexed
+                if (trimmed.startsWith("<!--")) return@forEachIndexed
+                val withoutDash = trimmed.removePrefix("- ").trim()
+                if (withoutDash.isBlank()) return@forEachIndexed
+                val lower = withoutDash.lowercase()
+                if (PLACEHOLDER_FRAGMENTS.any { lower.contains(it) }) return@forEachIndexed
+                val displayText = withoutDash.replaceFirst(TIMESTAMP_PREFIX_REGEX, "").trim()
+                if (displayText.isBlank()) return@forEachIndexed
+                add(
+                    RememberedFactItem(
+                        id = "${source.name}_$idx",
+                        text = displayText,
+                        categoryLabel = categoryLabel,
+                        source = source,
+                        lineIndex = idx
+                    )
+                )
+            }
+        }
+    }
+
+    fun appendBulletFact(
+        markdown: String,
+        newFact: String,
+        defaultHeader: String
+    ): String {
+        val clean = newFact.trim().removePrefix("- ").trim()
+        if (clean.isBlank()) return markdown
+        val normalized = markdown.replace("\r\n", "\n").trimEnd()
+        val base = normalized.ifBlank { defaultHeader.trimEnd() }
+        return "$base\n- $clean\n"
+    }
+
+    fun updateBulletFactAtLine(
+        markdown: String,
+        lineIndex: Int,
+        updatedFact: String
+    ): String {
+        val clean = updatedFact.trim().removePrefix("- ").trim()
+        if (clean.isBlank()) return markdown
+        val lines = markdown.replace("\r\n", "\n").split("\n").toMutableList()
+        if (lineIndex !in lines.indices) return markdown
+        val existingTrimmed = lines[lineIndex].trim().removePrefix("- ").trim()
+        val prefix = TIMESTAMP_PREFIX_REGEX.find(existingTrimmed)?.value.orEmpty()
+        lines[lineIndex] = "- $prefix$clean"
+        return lines.joinToString("\n").trimEnd() + "\n"
+    }
+
+    fun deleteBulletFactAtLine(
+        markdown: String,
+        lineIndex: Int
+    ): String {
+        val lines = markdown.replace("\r\n", "\n").split("\n").toMutableList()
+        if (lineIndex !in lines.indices) return markdown
+        lines.removeAt(lineIndex)
+        return lines.joinToString("\n").trimEnd() + "\n"
+    }
+
+    suspend fun loadAllFacts(repository: VaultRepository): List<RememberedFactItem> =
+        withContext(Dispatchers.IO) {
+            val profileFile = MarkConfig.USER_INFO_FILE
+            val prefsFile = MarkConfig.PREFERENCES_FILE
+            val profileFacts = if (profileFile.exists()) {
+                parseBulletFacts(
+                    markdown = VaultFileStore.readTextSafe(profileFile),
+                    source = RememberedFactSource.PROFILE,
+                    categoryLabel = "About you"
+                )
+            } else emptyList()
+            val prefFacts = if (prefsFile.exists()) {
+                parseBulletFacts(
+                    markdown = VaultFileStore.readTextSafe(prefsFile),
+                    source = RememberedFactSource.PREFERENCE,
+                    categoryLabel = "Your preferences"
+                )
+            } else emptyList()
+            val recentFacts = repository.activeMemories.value.map { item ->
+                RememberedFactItem(
+                    id = "RECENT_${item.id}",
+                    text = item.fact,
+                    categoryLabel = "Recent context",
+                    source = RememberedFactSource.RECENT_MEMORY,
+                    activeMemoryId = item.id
+                )
+            }
+            profileFacts + prefFacts + recentFacts
+        }
+
+    suspend fun addFact(repository: VaultRepository, fact: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val clean = fact.trim()
+            if (clean.isBlank()) return@withContext false
+            val targetFile = MarkConfig.PREFERENCES_FILE
+            val existing = if (targetFile.exists()) VaultFileStore.readTextSafe(targetFile) else ""
+            val updated = appendBulletFact(
+                markdown = existing,
+                newFact = clean,
+                defaultHeader = "# Preferences"
+            )
+            val saved = VaultFileStore.atomicWriteText(targetFile, updated, allowShrinkToEmpty = true)
+            if (saved) {
+                repository.reloadRestoredFiles(listOf(targetFile))
+                repository.recordFileMutation(targetFile.name)
+            }
+            saved
+        }
+
+    suspend fun editFact(
+        repository: VaultRepository,
+        item: RememberedFactItem,
+        updatedText: String
+    ): Boolean = withContext(Dispatchers.IO) {
+        val clean = updatedText.trim()
+        if (clean.isBlank()) return@withContext false
+        when (item.source) {
+            RememberedFactSource.PROFILE,
+            RememberedFactSource.PREFERENCE -> {
+                val targetFile = if (item.source == RememberedFactSource.PROFILE) {
+                    MarkConfig.USER_INFO_FILE
+                } else {
+                    MarkConfig.PREFERENCES_FILE
+                }
+                val existing = VaultFileStore.readTextSafe(targetFile)
+                val updated = updateBulletFactAtLine(existing, item.lineIndex, clean)
+                val saved = VaultFileStore.atomicWriteText(targetFile, updated, allowShrinkToEmpty = true)
+                if (saved) {
+                    repository.reloadRestoredFiles(listOf(targetFile))
+                    repository.recordFileMutation(targetFile.name)
+                }
+                saved
+            }
+
+            RememberedFactSource.RECENT_MEMORY -> {
+                val memId = item.activeMemoryId ?: return@withContext false
+                val updatedList = repository.activeMemories.value.map { mem ->
+                    if (mem.id == memId) mem.copy(fact = clean) else mem
+                }
+                repository.saveActiveMemories(updatedList)
+                true
+            }
+        }
+    }
+
+    suspend fun deleteFact(
+        repository: VaultRepository,
+        item: RememberedFactItem
+    ): Boolean = withContext(Dispatchers.IO) {
+        when (item.source) {
+            RememberedFactSource.PROFILE,
+            RememberedFactSource.PREFERENCE -> {
+                val targetFile = if (item.source == RememberedFactSource.PROFILE) {
+                    MarkConfig.USER_INFO_FILE
+                } else {
+                    MarkConfig.PREFERENCES_FILE
+                }
+                val existing = VaultFileStore.readTextSafe(targetFile)
+                val updated = deleteBulletFactAtLine(existing, item.lineIndex)
+                val saved = VaultFileStore.atomicWriteText(targetFile, updated, allowShrinkToEmpty = true)
+                if (saved) {
+                    repository.reloadRestoredFiles(listOf(targetFile))
+                    repository.recordFileMutation(targetFile.name)
+                }
+                saved
+            }
+
+            RememberedFactSource.RECENT_MEMORY -> {
+                val memId = item.activeMemoryId ?: item.text
+                repository.removeActiveMemory(memId)
+            }
+        }
+    }
+}
+
+internal val ASK_MARK_STARTER_CHIPS: List<Pair<String, Boolean>> = listOf(
+    "Plan my day from a brain dump" to true,
+    "What did I save about...?" to false,
+    "Turn this into a checklist" to true
+)
+
+@Composable
+private fun WhatMarkRemembersSheet(
+    repository: VaultRepository,
+    onFactSaved: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = LocalMarkColors.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val activeMemories by repository.activeMemories.collectAsState()
+
+    var facts by remember { mutableStateOf<List<RememberedFactItem>>(emptyList()) }
+    var isLoading by remember { mutableStateOf(true) }
+    var newFactText by remember { mutableStateOf("") }
+    var editingId by remember { mutableStateOf<String?>(null) }
+    var editingDraft by remember { mutableStateOf("") }
+
+    suspend fun refreshFacts() {
+        isLoading = true
+        facts = MarkMemoryEditor.loadAllFacts(repository)
+        isLoading = false
+    }
+
+    LaunchedEffect(activeMemories) {
+        refreshFacts()
+    }
+
+    MarkGlassSheet(
+        onDismissRequest = onDismiss,
+        title = "What Mark Remembers",
+        subtitle = "Private & stored on this phone"
+    ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Everything Mark keeps in mind to personalize your day. Edit or remove any item anytime.",
+                    color = colors.inkSecondary,
+                    fontSize = 12.5.sp,
+                    lineHeight = 17.sp
+                )
+
+                // Add a new remembered fact
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    OutlinedTextField(
+                        value = newFactText,
+                        onValueChange = { newFactText = it },
+                        placeholder = {
+                            Text(
+                                text = "Remember something new...",
+                                color = colors.inkMuted,
+                                fontSize = 12.5.sp
+                            )
+                        },
+                        singleLine = true,
+                        textStyle = LocalTextStyle.current.copy(
+                            color = colors.inkPrimary,
+                            fontSize = 13.sp
+                        ),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = MarkBrandPalette.BrandOrange,
+                            unfocusedBorderColor = colors.borderSubtle,
+                            focusedContainerColor = colors.glassInput,
+                            unfocusedContainerColor = colors.glassInput,
+                            cursorColor = MarkBrandPalette.BrandOrange
+                        ),
+                        modifier = Modifier.weight(1f)
+                    )
+                    val canAdd = newFactText.isNotBlank()
+                    Surface(
+                        color = if (canAdd) MarkBrandPalette.BrandOrange else colors.glassRow,
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, if (canAdd) MarkBrandPalette.BrandOrange else colors.borderSubtle),
+                        modifier = Modifier
+                            .size(42.dp)
+                            .tactilePressScale()
+                            .semantics {
+                                contentDescription = "Save remembered fact"
+                                role = Role.Button
+                            }
+                            .clip(CircleShape)
+                            .clickable(enabled = canAdd) {
+                                val toSave = newFactText.trim()
+                                newFactText = ""
+                                scope.launch {
+                                    if (MarkMemoryEditor.addFact(repository, toSave)) {
+                                        refreshFacts()
+                                        onFactSaved()
+                                        Toast.makeText(context, "Saved to memory", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = MarkIcons.Plus,
+                                contentDescription = null,
+                                tint = if (canAdd) Color.White else colors.inkMuted,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+
+                when {
+                    isLoading -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 24.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator(
+                                color = MarkBrandPalette.BrandOrange,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+
+                    facts.isEmpty() -> {
+                        Surface(
+                            color = colors.glassRow,
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, colors.borderSubtle),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Nothing saved yet. Add a preference or personal detail above so Mark can tailor plans to you.",
+                                color = colors.inkMuted,
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp,
+                                modifier = Modifier.padding(14.dp)
+                            )
+                        }
+                    }
+
+                    else -> {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f, fill = false),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(facts, key = { it.id }) { item ->
+                                val isEditing = editingId == item.id
+                                Surface(
+                                    color = colors.glassRow,
+                                    shape = RoundedCornerShape(14.dp),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isEditing) MarkBrandPalette.BrandOrange.copy(alpha = 0.65f)
+                                        else colors.borderSubtle
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    if (isEditing) {
+                                        Column(
+                                            modifier = Modifier.padding(10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            OutlinedTextField(
+                                                value = editingDraft,
+                                                onValueChange = { editingDraft = it },
+                                                textStyle = LocalTextStyle.current.copy(
+                                                    color = colors.inkPrimary,
+                                                    fontSize = 12.5.sp
+                                                ),
+                                                shape = RoundedCornerShape(10.dp),
+                                                colors = OutlinedTextFieldDefaults.colors(
+                                                    focusedBorderColor = MarkBrandPalette.BrandOrange,
+                                                    unfocusedBorderColor = colors.borderSubtle,
+                                                    cursorColor = MarkBrandPalette.BrandOrange
+                                                ),
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.End,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                TextButton(
+                                                    onClick = {
+                                                        editingId = null
+                                                        editingDraft = ""
+                                                    }
+                                                ) {
+                                                    Text("Cancel", color = colors.inkMuted, fontSize = 12.sp)
+                                                }
+                                                Surface(
+                                                    color = MarkBrandPalette.BrandOrange,
+                                                    shape = RoundedCornerShape(50),
+                                                    modifier = Modifier
+                                                        .tactilePressScale()
+                                                        .clickable(enabled = editingDraft.isNotBlank()) {
+                                                            val nextText = editingDraft.trim()
+                                                            scope.launch {
+                                                                if (MarkMemoryEditor.editFact(repository, item, nextText)) {
+                                                                    editingId = null
+                                                                    editingDraft = ""
+                                                                    refreshFacts()
+                                                                    onFactSaved()
+                                                                }
+                                                            }
+                                                        }
+                                                ) {
+                                                    Text(
+                                                        text = "Save",
+                                                        color = Color.White,
+                                                        fontSize = 12.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.weight(1f),
+                                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                                            ) {
+                                                Text(
+                                                    text = item.categoryLabel.uppercase(),
+                                                    color = MarkBrandPalette.BrandOrange,
+                                                    fontSize = 9.sp,
+                                                    fontWeight = FontWeight.ExtraBold,
+                                                    letterSpacing = 0.8.sp
+                                                )
+                                                Text(
+                                                    text = item.text,
+                                                    color = colors.inkPrimary,
+                                                    fontSize = 12.5.sp,
+                                                    lineHeight = 17.sp
+                                                )
+                                            }
+                                            Icon(
+                                                imageVector = MarkIcons.Edit,
+                                                contentDescription = "Edit fact",
+                                                tint = colors.inkSecondary,
+                                                modifier = Modifier
+                                                    .size(30.dp)
+                                                    .clip(CircleShape)
+                                                    .tactilePressScale()
+                                                    .clickable {
+                                                        editingId = item.id
+                                                        editingDraft = item.text
+                                                    }
+                                                    .padding(6.dp)
+                                            )
+                                            Icon(
+                                                imageVector = MarkIcons.Trash,
+                                                contentDescription = "Delete fact",
+                                                tint = colors.accentCoral,
+                                                modifier = Modifier
+                                                    .size(30.dp)
+                                                    .clip(CircleShape)
+                                                    .tactilePressScale()
+                                                    .clickable {
+                                                        scope.launch {
+                                                            if (MarkMemoryEditor.deleteFact(repository, item)) {
+                                                                refreshFacts()
+                                                                Toast.makeText(
+                                                                    context,
+                                                                    "Removed from memory",
+                                                                    Toast.LENGTH_SHORT
+                                                                ).show()
+                                                            }
+                                                        }
+                                                    }
+                                                    .padding(6.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                TextButton(onClick = onDismiss) {
+                    Text("Done", color = MarkBrandPalette.BrandOrange, fontWeight = FontWeight.Bold)
+                }
+            }
+    }
+}
+
+internal const val ASK_MARK_GREETING_KEY = "ask_mark_greeting_anchor"
+
+internal data class FlowingHistoryEntry(
+    val bubble: ChatBubbleItem,
+    val isFromArchivedHistory: Boolean
+)
+
+internal fun buildFlowingHistoryEntries(
+    chatSessions: List<ChatSession>,
+    activeSessionId: String?,
+    activeMessages: List<ChatBubbleItem>,
+    showGreetingLanding: Boolean,
+    maxHistoryBubbles: Int = 10
+): List<FlowingHistoryEntry> {
+    if (maxHistoryBubbles <= 0) return emptyList()
+    val isMainMarkChat = activeSessionId == null || activeSessionId == MarkStation.MAIN.sessionFileName
+    if (!isMainMarkChat) return emptyList()
+
+    val archivedSessions = chatSessions
+        .filter { it.kind == "mark_history" && it.turns.isNotEmpty() }
+        .sortedBy { it.updatedAt }
+
+    val archivedEntries = buildList {
+        archivedSessions.forEachIndexed { sessionIdx, session ->
+            session.turns.forEachIndexed { turnIdx, turn ->
+                val isUser = turn.role.equals("user", ignoreCase = true) ||
+                    turn.role.equals("you", ignoreCase = true)
+                val (thought, visible) = if (!isUser) {
+                    LlmEngine.splitThoughtAndReply(turn.text)
+                } else {
+                    "" to turn.text
+                }
+                val cleanVisible = visible.ifEmpty { turn.text }
+                if (cleanVisible.isNotBlank()) {
+                    add(
+                        FlowingHistoryEntry(
+                            bubble = ChatBubbleItem(
+                                id = -(1_000_000L + sessionIdx * 10_000L + turnIdx),
+                                sender = if (isUser) "You" else "Mark",
+                                visibleText = cleanVisible,
+                                thoughtText = thought,
+                                toolTraceSummary = turn.toolTraceSummary,
+                                mutatedFiles = turn.mutatedFiles,
+                                injectedCards = turn.injectedCards,
+                                timestamp = turn.timestamp
+                            ),
+                            isFromArchivedHistory = true
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    if (!showGreetingLanding) {
+        return archivedEntries.takeLast(maxHistoryBubbles)
+    }
+
+    val isSyntheticPlaceholder = activeMessages.size == 1 &&
+        activeMessages.first().id == 1L &&
+        activeMessages.first().sender == "Mark"
+    val realActiveEntries = if (isSyntheticPlaceholder) {
+        emptyList()
+    } else {
+        activeMessages
+            .filter { it.visibleText.isNotBlank() }
+            .map { FlowingHistoryEntry(bubble = it, isFromArchivedHistory = false) }
+    }
+
+    val combined = mutableListOf<FlowingHistoryEntry>()
+    (archivedEntries + realActiveEntries).forEach { entry ->
+        val prev = combined.lastOrNull()
+        val isAdjacentDuplicate = prev != null &&
+            prev.bubble.sender == entry.bubble.sender &&
+            prev.bubble.visibleText.trim() == entry.bubble.visibleText.trim()
+        if (!isAdjacentDuplicate) {
+            combined.add(entry)
+        }
+    }
+    return combined.takeLast(maxHistoryBubbles)
+}
+
+internal fun computeHistoryFadeAlpha(
+    itemOffsetPx: Int,
+    itemSizePx: Int,
+    viewportStartPx: Int,
+    @Suppress("UNUSED_PARAMETER") viewportEndPx: Int,
+    greetingOffsetPx: Int?
+): Float {
+    val revealRamp = when {
+        greetingOffsetPx == null -> 1f
+        greetingOffsetPx <= 4 -> 0f
+        else -> {
+            val rampSpan = minOf(120f, (itemSizePx.toFloat() * 0.75f).coerceAtLeast(56f))
+            (greetingOffsetPx.toFloat() / rampSpan).coerceIn(0f, 1f)
+        }
+    }
+    val enteredPx = (itemOffsetPx + itemSizePx - viewportStartPx).toFloat()
+    val bandPx = (itemSizePx.toFloat() * 0.85f).coerceIn(48f, 160f)
+    val topEntryFactor = (enteredPx / bandPx).coerceIn(0f, 1f)
+    val raw = (revealRamp * topEntryFactor).coerceIn(0f, 1f)
+    return raw * raw * (3f - 2f * raw)
+}
+
+@Composable
+private fun EmptyAskMarkCanvas(
+    confirmNodTrigger: Int,
+    onStarterChipClick: (label: String, sendImmediately: Boolean) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = LocalMarkColors.current
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 22.dp, vertical = 18.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        MarkHeroEmblem(
+            modifier = Modifier.size(76.dp),
+            confirmNodTrigger = confirmNodTrigger,
+            enableOpticalFocus = true,
+            contentDescription = "Mark emblem"
+        )
+        Spacer(modifier = Modifier.height(14.dp))
+        Text(
+            text = "What can I help sort out?",
+            color = colors.inkPrimary,
+            fontSize = 21.sp,
+            fontWeight = FontWeight.ExtraBold,
+            textAlign = TextAlign.Center
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = "Ask a question, plan your day, or paste a messy note.",
+            color = colors.inkSecondary,
+            fontSize = 13.sp,
+            lineHeight = 18.sp,
+            textAlign = TextAlign.Center
+        )
+        Spacer(modifier = Modifier.height(20.dp))
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            ASK_MARK_STARTER_CHIPS.forEach { (label, sendImmediately) ->
+                MarkGlassCard(
+                    cornerRadius = 16.dp,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                    onClick = { onStarterChipClick(label, sendImmediately) },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = label,
+                            color = colors.inkPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Icon(
+                            imageVector = MarkIcons.ChevronRight,
+                            contentDescription = null,
+                            tint = MarkBrandPalette.BrandOrange,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * First-class Ask Mark tab promoted out of the slide-over drawer.
+ * Features Mark's planted solid astromech emblem, 3 tappable starter chips when empty,
+ * and the "What Mark Remembers" plain-English memory sheet.
+ */
+@Composable
+fun AskMarkTabScreen(
+    repository: VaultRepository,
+    preferences: MarkPreferences,
+    backendStatus: String,
+    chatSessions: List<ChatSession>,
+    activeSessionId: String?,
+    recentSession: List<SessionTurn>,
+    resolvedProposalStates: Map<String, String>,
+    station: MarkStation = MarkStation.MAIN,
+    initialDraft: String = "",
+    onDraftConsumed: () -> Unit = {},
+    initialAttachedFile: File? = null,
+    onAttachedFileConsumed: () -> Unit = {},
+    initialShowHistory: Boolean = false,
+    onHistoryConsumed: () -> Unit = {},
+    initialScopedContext: String = "",
+    initialScopedContextLabel: String = "",
+    onScopedContextConsumed: () -> Unit = {},
+    onOpenVaultFile: (String) -> Unit = {},
+    onOpenMarksBrain: () -> Unit = {},
+    modifier: Modifier = Modifier
+) {
+    val colors = LocalMarkColors.current
+    val hazeState = LocalHazeState.current
+    val reducedMotion = rememberReducedMotionEnabled()
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val effectiveStation = if (station == MarkStation.TASKER) MarkStation.OPS else station
+    val accentColor = MarkBrandPalette.BrandOrange
+
+    val chatViewModel: ChatViewModel = androidx.lifecycle.viewmodel.compose.viewModel(
+        factory = ChatViewModel.Factory(context, repository)
+    )
+    val chatState by chatViewModel.uiState.collectAsState()
+    val researchStatus by OdysseusEngine.activeResearchStatus.collectAsState()
+    val isRecordingAudio by OfflineAudioRecorder.isRecording.collectAsState()
+    val audioElapsedSec by OfflineAudioRecorder.elapsedSeconds.collectAsState()
+    val audioInputReady = remember(backendStatus) { LlmEngine.isAudioInputSupported }
+    val proposals by repository.proposals.collectAsState()
+    val followups by repository.followups.collectAsState()
+    val liveProposalStates = remember(proposals, resolvedProposalStates) {
+        resolvedProposalStates + proposals.associate { it.id to it.status }
+    }
+
+    var messageText by remember { mutableStateOf("") }
+    var attachedFileRef by remember { mutableStateOf<File?>(null) }
+    var activeScopedContext by remember { mutableStateOf("") }
+    var activeScopedContextLabel by remember { mutableStateOf("") }
+    var showHistoryCatalog by remember { mutableStateOf(false) }
+    var showRemembersSheet by remember { mutableStateOf(false) }
+    var emblemNodCount by remember { mutableIntStateOf(0) }
+    var showGreetingLanding by rememberSaveable { mutableStateOf(true) }
+    var greetingAnchorTrigger by remember { mutableIntStateOf(0) }
+    var hasUserScrolledHistory by remember { mutableStateOf(false) }
+
+    LaunchedEffect(initialDraft) {
+        if (initialDraft.isNotBlank()) {
+            messageText = initialDraft
+            onDraftConsumed()
+        }
+    }
+    LaunchedEffect(initialAttachedFile) {
+        if (initialAttachedFile != null) {
+            attachedFileRef = initialAttachedFile
+            onAttachedFileConsumed()
+        }
+    }
+    LaunchedEffect(initialScopedContext, initialScopedContextLabel) {
+        if (initialScopedContext.isNotBlank()) {
+            activeScopedContext = initialScopedContext
+            activeScopedContextLabel = initialScopedContextLabel.ifBlank { "Project Context" }
+            showGreetingLanding = false
+            showHistoryCatalog = false
+            onScopedContextConsumed()
+        }
+    }
+    LaunchedEffect(initialShowHistory) {
+        if (initialShowHistory) {
+            showHistoryCatalog = true
+            onHistoryConsumed()
+        }
+    }
+
+    LaunchedEffect(activeSessionId, recentSession) {
+        chatViewModel.syncFromSession(activeSessionId, recentSession)
+    }
+
+    LaunchedEffect(chatState.undoToastMessage) {
+        val msg = chatState.undoToastMessage
+        if (!msg.isNullOrBlank()) {
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            chatViewModel.clearUndoToast()
+        }
+    }
+
+    val isMainMarkSession = activeSessionId == null || activeSessionId == MarkStation.MAIN.sessionFileName
+    val effectiveShowGreeting = showGreetingLanding &&
+        isMainMarkSession &&
+        !chatState.isGenerating &&
+        researchStatus == null
+
+    val flowingHistory = remember(chatSessions, activeSessionId, chatState.messages, effectiveShowGreeting) {
+        buildFlowingHistoryEntries(
+            chatSessions = chatSessions,
+            activeSessionId = activeSessionId,
+            activeMessages = chatState.messages,
+            showGreetingLanding = effectiveShowGreeting,
+            maxHistoryBubbles = 10
+        )
+    }
+
+    val activeDisplayMessages = remember(chatState.messages, effectiveShowGreeting) {
+        if (effectiveShowGreeting) {
+            emptyList()
+        } else {
+            val isSyntheticPlaceholder = chatState.messages.size == 1 &&
+                chatState.messages.first().id == 1L &&
+                chatState.messages.first().sender == "Mark"
+            if (isSyntheticPlaceholder) emptyList() else chatState.messages
+        }
+    }
+
+    val greetingItemIndex = if (flowingHistory.isNotEmpty()) flowingHistory.size + 2 else 0
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = if (effectiveShowGreeting) greetingItemIndex else 0
+    )
+    val isUserDraggingList by listState.interactionSource.collectIsDraggedAsState()
+    LaunchedEffect(isUserDraggingList) {
+        if (isUserDraggingList) hasUserScrolledHistory = true
+    }
+
+    LaunchedEffect(effectiveShowGreeting, greetingAnchorTrigger, greetingItemIndex, showHistoryCatalog) {
+        if (!showHistoryCatalog && effectiveShowGreeting && !hasUserScrolledHistory) {
+            if (greetingAnchorTrigger > 0 && !reducedMotion) {
+                runCatching { listState.animateScrollToItem(greetingItemIndex, 0) }
+            } else {
+                runCatching { listState.scrollToItem(greetingItemIndex, 0) }
+            }
+        }
+    }
+
+    LaunchedEffect(
+        effectiveShowGreeting,
+        showHistoryCatalog,
+        activeDisplayMessages.size,
+        activeDisplayMessages.lastOrNull()?.visibleText?.length
+    ) {
+        if (!showHistoryCatalog && !effectiveShowGreeting && activeDisplayMessages.isNotEmpty()) {
+            val historyOffset = if (flowingHistory.isNotEmpty()) flowingHistory.size + 2 else 0
+            val indicatorOffset = if (chatState.isGenerating || researchStatus != null) 1 else 0
+            val targetIdx = (historyOffset + activeDisplayMessages.size + indicatorOffset - 1).coerceAtLeast(0)
+            runCatching { listState.animateScrollToItem(targetIdx) }
+        }
+    }
+
+    fun sendPrompt(prompt: String) {
+        val clean = prompt.trim()
+        if ((clean.isEmpty() && attachedFileRef == null) || chatState.isGenerating) return
+        val fileToSend = attachedFileRef
+        attachedFileRef = null
+        messageText = ""
+        showHistoryCatalog = false
+        showGreetingLanding = false
+        emblemNodCount++
+        chatViewModel.sendMessage(
+            rawUserPrompt = clean,
+            activeStation = effectiveStation,
+            activeSessionId = activeSessionId,
+            recentSession = recentSession,
+            preferences = preferences,
+            attachedFile = fileToSend,
+            scopedContext = activeScopedContext
+        )
+    }
+
+    fun dispatchAudioClip(clip: OfflineAudioRecorder.RecordedClip) {
+        val fileToSend = attachedFileRef
+        attachedFileRef = null
+        showHistoryCatalog = false
+        showGreetingLanding = false
+        emblemNodCount++
+        val caption = messageText.trim()
+        messageText = ""
+        chatViewModel.sendMessage(
+            rawUserPrompt = caption,
+            activeStation = effectiveStation,
+            activeSessionId = activeSessionId,
+            recentSession = recentSession,
+            preferences = preferences,
+            attachedFile = fileToSend,
+            audioWavBytes = clip.wavBytes,
+            audioDurationSec = clip.durationSec,
+            scopedContext = activeScopedContext
+        )
+    }
+
+    fun startOfflineCapture() {
+        MarkVoiceEngine.stopSpeaking()
+        val started = OfflineAudioRecorder.startRecording(
+            onMaxDurationReached = { clip -> dispatchAudioClip(clip) }
+        )
+        if (!started) {
+            Toast.makeText(context, "Unable to open microphone", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            startOfflineCapture()
+        } else {
+            Toast.makeText(context, "Microphone permission is needed for offline voice", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val sttLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == android.app.Activity.RESULT_OK) {
+            val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            if (!matches.isNullOrEmpty()) {
+                messageText = matches[0]
+            }
+        }
+    }
+
+    val attachLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            attachedFileRef = repository.copyAttachmentToVault(context, uri, "chat_attachments")
+        }
+    }
+
+    val imeOpen = WindowInsets.ime.getBottom(density) > 0
+    val navBarBottomDp = with(density) { WindowInsets.navigationBars.getBottom(density).toDp() }
+    val activeSession = chatSessions.find { it.id == activeSessionId }
+    val subtitleText = if (activeSession == null || activeSession.kind == "station") {
+        "Private & on-device"
+    } else {
+        activeSession.title
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .imePadding()
+            .padding(horizontal = 14.dp)
+            .padding(top = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        // Header with planted solid Mark emblem + What Mark Remembers / History / New
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                MarkHeroEmblem(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .tactilePressScale()
+                        .semantics {
+                            contentDescription = "Mark's Brain"
+                            role = Role.Button
+                        }
+                        .clickable { onOpenMarksBrain() },
+                    confirmNodTrigger = emblemNodCount,
+                    isThinking = chatState.isGenerating || researchStatus != null,
+                    enableOpticalFocus = true,
+                    contentDescription = "Mark's Brain"
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text(
+                        text = "Ask Mark",
+                        color = colors.inkPrimary,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = subtitleText,
+                        color = colors.inkMuted,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    color = Color.Transparent,
+                    shape = RoundedCornerShape(50),
+                    border = BorderStroke(1.dp, colors.borderGlass),
+                    modifier = Modifier
+                        .markBlur(
+                            tintColor = colors.glassCard,
+                            blurRadiusDp = 16.dp,
+                            tintAlpha = if (colors.isDark) 0.56f else 0.78f,
+                            cornerRadius = 50.dp
+                        )
+                        .tactilePressScale()
+                        .semantics {
+                            contentDescription = "What Mark Remembers"
+                            role = Role.Button
+                        }
+                        .clickable { showRemembersSheet = true }
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                    ) {
+                        Icon(
+                            imageVector = MarkIcons.Memory,
+                            contentDescription = null,
+                            tint = accentColor,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = "Remembers",
+                            color = colors.inkPrimary,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+
+                Surface(
+                    color = if (showHistoryCatalog) colors.activePillBg else colors.glassRow,
+                    shape = CircleShape,
+                    border = BorderStroke(
+                        1.dp,
+                        if (showHistoryCatalog) colors.activePillBg else colors.borderSubtle
+                    ),
+                    modifier = Modifier
+                        .size(32.dp)
+                        .tactilePressScale()
+                        .semantics {
+                            contentDescription = if (showHistoryCatalog) "Back to chat" else "History"
+                            role = Role.Button
+                        }
+                        .clip(CircleShape)
+                        .clickable { showHistoryCatalog = !showHistoryCatalog }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (showHistoryCatalog) MarkIcons.Close else MarkIcons.Clock,
+                            contentDescription = null,
+                            tint = if (showHistoryCatalog) colors.activePillInk else colors.inkPrimary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
+
+                Surface(
+                    color = colors.glassRow,
+                    shape = CircleShape,
+                    border = BorderStroke(1.dp, colors.borderSubtle),
+                    modifier = Modifier
+                        .size(32.dp)
+                        .tactilePressScale()
+                        .semantics {
+                            contentDescription = "Start new chat"
+                            role = Role.Button
+                        }
+                        .clip(CircleShape)
+                        .clickable {
+                            showHistoryCatalog = false
+                            hasUserScrolledHistory = false
+                            if (effectiveStation == MarkStation.ODYSSEUS) {
+                                repository.startNewOdysseusThread()
+                                showGreetingLanding = false
+                            } else {
+                                repository.startFreshMarkChat()
+                                showGreetingLanding = true
+                                greetingAnchorTrigger++
+                                Toast.makeText(context, "Started a fresh chat", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = MarkIcons.Refresh,
+                            contentDescription = null,
+                            tint = colors.inkPrimary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Scrollable conversation layer behind floating composer & bottom nav (no parent blur recursion)
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+        ) {
+            if (showHistoryCatalog) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .then(
+                            if (hazeState != null) {
+                                Modifier.hazeSource(
+                                    state = hazeState,
+                                    zIndex = MarkHazeLayers.SCROLL_CONTENT_Z,
+                                    key = "ask_mark_scroll"
+                                )
+                            } else {
+                                Modifier
+                            }
+                        )
+                        .padding(bottom = if (imeOpen) 80.dp else navBarBottomDp + 162.dp)
+                ) {
+                    ChatCatalogScreen(
+                        sessions = chatSessions,
+                        followups = followups,
+                        repository = repository,
+                        activeSessionId = activeSessionId,
+                        onStepBack = {
+                            showHistoryCatalog = false
+                            if (repository.activeSessionId.value == MarkStation.MAIN.sessionFileName &&
+                                repository.recentSession.value.isEmpty()
+                            ) {
+                                showGreetingLanding = true
+                                hasUserScrolledHistory = false
+                                greetingAnchorTrigger++
+                            }
+                        },
+                        onSelect = { sessionId ->
+                            repository.selectChatSession(sessionId)
+                            showHistoryCatalog = false
+                            val selectedTurns = repository.chatSessions.value.find { it.id == sessionId }?.turns
+                            showGreetingLanding = sessionId == MarkStation.MAIN.sessionFileName &&
+                                selectedTurns.isNullOrEmpty()
+                            hasUserScrolledHistory = false
+                            greetingAnchorTrigger++
+                        },
+                        onTogglePin = { repository.togglePinChatSession(it) },
+                        onDelete = { repository.deleteChatSession(it) }
+                    )
+                }
+            } else {
+                val bottomContentPad = if (imeOpen) 92.dp else navBarBottomDp + 168.dp
+                BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                    val availableGreetingHeight = (maxHeight - bottomContentPad - 12.dp).coerceAtLeast(300.dp)
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .then(
+                                if (hazeState != null) {
+                                    Modifier.hazeSource(
+                                        state = hazeState,
+                                        zIndex = MarkHazeLayers.SCROLL_CONTENT_Z,
+                                        key = "ask_mark_scroll"
+                                    )
+                                } else {
+                                    Modifier
+                                }
+                            ),
+                        contentPadding = PaddingValues(
+                            start = 4.dp,
+                            end = 4.dp,
+                            top = 8.dp,
+                            bottom = bottomContentPad
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (flowingHistory.isNotEmpty()) {
+                            item(key = "history_top_label") {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 6.dp, bottom = 2.dp)
+                                        .graphicsLayer {
+                                            val layoutInfo = listState.layoutInfo
+                                            val itemInfo = layoutInfo.visibleItemsInfo.firstOrNull {
+                                                it.key == "history_top_label"
+                                            }
+                                            val greetingInfo = layoutInfo.visibleItemsInfo.firstOrNull {
+                                                it.key == ASK_MARK_GREETING_KEY
+                                            }
+                                            val fade = if (itemInfo != null) {
+                                                computeHistoryFadeAlpha(
+                                                    itemOffsetPx = itemInfo.offset,
+                                                    itemSizePx = itemInfo.size,
+                                                    viewportStartPx = layoutInfo.viewportStartOffset,
+                                                    viewportEndPx = layoutInfo.viewportEndOffset,
+                                                    greetingOffsetPx = greetingInfo?.offset
+                                                )
+                                            } else {
+                                                0f
+                                            }
+                                            alpha = fade
+                                            translationY = if (reducedMotion) 0f else -(1f - fade) * 14.dp.toPx()
+                                        }
+                                ) {
+                                    Text(
+                                        text = "RECENT CONVERSATION",
+                                        color = colors.inkMuted,
+                                        fontSize = 9.5.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        letterSpacing = 1.1.sp
+                                    )
+                                }
+                            }
+
+                            itemsIndexed(flowingHistory, key = { _, it -> "hist_${it.bubble.id}" }) { idx, entry ->
+                                val itemKey = "hist_${entry.bubble.id}"
+                                val prevTs = if (idx == 0) null else flowingHistory[idx - 1].bubble.timestamp
+                                val showDivider = shouldShowDayDividerBefore(prevTs, entry.bubble.timestamp)
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .graphicsLayer {
+                                            val layoutInfo = listState.layoutInfo
+                                            val itemInfo = layoutInfo.visibleItemsInfo.firstOrNull {
+                                                it.key == itemKey
+                                            }
+                                            val greetingInfo = layoutInfo.visibleItemsInfo.firstOrNull {
+                                                it.key == ASK_MARK_GREETING_KEY
+                                            }
+                                            val fade = if (itemInfo != null) {
+                                                computeHistoryFadeAlpha(
+                                                    itemOffsetPx = itemInfo.offset,
+                                                    itemSizePx = itemInfo.size,
+                                                    viewportStartPx = layoutInfo.viewportStartOffset,
+                                                    viewportEndPx = layoutInfo.viewportEndOffset,
+                                                    greetingOffsetPx = greetingInfo?.offset
+                                                )
+                                            } else {
+                                                0f
+                                            }
+                                            alpha = fade
+                                            translationY = if (reducedMotion) 0f else -(1f - fade) * 14.dp.toPx()
+                                        }
+                                ) {
+                                    if (showDivider) {
+                                        ChatDayDivider(label = formatChatDayDividerLabel(entry.bubble.timestamp))
+                                    }
+                                    GlassChatBubble(
+                                        msg = entry.bubble,
+                                        undoneSnapshotIds = chatState.undoneSnapshotIds,
+                                        onUndoAction = { snapId -> chatViewModel.undoAction(snapId) },
+                                        resolvedProposalStates = liveProposalStates,
+                                        onApproveProposal = { proposalId ->
+                                            chatViewModel.approveProposal(proposalId) { toastMsg ->
+                                                Toast.makeText(context, toastMsg, Toast.LENGTH_SHORT).show()
+                                            }
+                                        },
+                                        onDismissProposal = { proposalId ->
+                                            chatViewModel.dismissProposal(proposalId) { toastMsg ->
+                                                Toast.makeText(context, toastMsg, Toast.LENGTH_SHORT).show()
+                                            }
+                                        },
+                                        onOpenVaultFile = onOpenVaultFile
+                                    )
+                                }
+                            }
+
+                            item(key = "history_divider") {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                                        .graphicsLayer {
+                                            val layoutInfo = listState.layoutInfo
+                                            val itemInfo = layoutInfo.visibleItemsInfo.firstOrNull {
+                                                it.key == "history_divider"
+                                            }
+                                            val greetingInfo = layoutInfo.visibleItemsInfo.firstOrNull {
+                                                it.key == ASK_MARK_GREETING_KEY
+                                            }
+                                            val fade = if (itemInfo != null) {
+                                                computeHistoryFadeAlpha(
+                                                    itemOffsetPx = itemInfo.offset,
+                                                    itemSizePx = itemInfo.size,
+                                                    viewportStartPx = layoutInfo.viewportStartOffset,
+                                                    viewportEndPx = layoutInfo.viewportEndOffset,
+                                                    greetingOffsetPx = greetingInfo?.offset
+                                                )
+                                            } else {
+                                                0f
+                                            }
+                                            alpha = fade
+                                        }
+                                ) {
+                                    HorizontalDivider(
+                                        modifier = Modifier.weight(1f),
+                                        color = colors.borderSubtle.copy(alpha = 0.65f),
+                                        thickness = 0.75.dp
+                                    )
+                                    if (!effectiveShowGreeting) {
+                                        Text(
+                                            text = "Earlier",
+                                            color = colors.inkMuted,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        HorizontalDivider(
+                                            modifier = Modifier.weight(1f),
+                                            color = colors.borderSubtle.copy(alpha = 0.65f),
+                                            thickness = 0.75.dp
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (effectiveShowGreeting) {
+                            item(key = ASK_MARK_GREETING_KEY) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = availableGreetingHeight)
+                                ) {
+                                    if (flowingHistory.isNotEmpty()) {
+                                        Text(
+                                            text = "↑ Scroll up for recent conversation",
+                                            color = colors.inkMuted,
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier
+                                                .align(Alignment.TopCenter)
+                                                .padding(top = 4.dp)
+                                                .graphicsLayer {
+                                                    val greetingOffset = listState.layoutInfo.visibleItemsInfo
+                                                        .firstOrNull { it.key == ASK_MARK_GREETING_KEY }
+                                                        ?.offset ?: 0
+                                                    val progress = (greetingOffset.coerceAtLeast(0).toFloat() / 60f)
+                                                        .coerceIn(0f, 1f)
+                                                    alpha = 0.72f * (1f - progress)
+                                                }
+                                        )
+                                    }
+                                    EmptyAskMarkCanvas(
+                                        confirmNodTrigger = emblemNodCount,
+                                        onStarterChipClick = { label, sendNow ->
+                                            if (sendNow) {
+                                                sendPrompt(label)
+                                            } else {
+                                                messageText = "What did I save about "
+                                            }
+                                        },
+                                        modifier = Modifier.align(Alignment.Center)
+                                    )
+                                }
+                            }
+                        } else {
+                            itemsIndexed(activeDisplayMessages, key = { _, it -> it.id }) { idx, msg ->
+                                val prevTs = if (idx == 0) {
+                                    flowingHistory.lastOrNull()?.bubble?.timestamp
+                                } else {
+                                    activeDisplayMessages[idx - 1].timestamp
+                                }
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    if (shouldShowDayDividerBefore(prevTs, msg.timestamp)) {
+                                        ChatDayDivider(label = formatChatDayDividerLabel(msg.timestamp))
+                                    }
+                                    GlassChatBubble(
+                                        msg = msg,
+                                        undoneSnapshotIds = chatState.undoneSnapshotIds,
+                                        onUndoAction = { snapId -> chatViewModel.undoAction(snapId) },
+                                        resolvedProposalStates = liveProposalStates,
+                                        onApproveProposal = { proposalId ->
+                                            chatViewModel.approveProposal(proposalId) { toastMsg ->
+                                                Toast.makeText(context, toastMsg, Toast.LENGTH_SHORT).show()
+                                            }
+                                        },
+                                        onDismissProposal = { proposalId ->
+                                            chatViewModel.dismissProposal(proposalId) { toastMsg ->
+                                                Toast.makeText(context, toastMsg, Toast.LENGTH_SHORT).show()
+                                            }
+                                        },
+                                        onOpenVaultFile = onOpenVaultFile
+                                    )
+                                }
+                            }
+
+                            if (chatState.isGenerating || researchStatus != null) {
+                                item(key = "typing_indicator") {
+                                    TypingIndicatorRow(
+                                        statusText = if (chatState.isGenerating) {
+                                            chatState.liveStatusText
+                                        } else {
+                                            researchStatus.orEmpty()
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .then(if (imeOpen) Modifier else Modifier.navigationBarsPadding())
+                    .padding(bottom = if (imeOpen) 8.dp else 88.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+
+        // Scoped project context chip preview
+        AnimatedVisibility(visible = activeScopedContext.isNotBlank()) {
+            Surface(
+                color = accentColor.copy(alpha = if (colors.isDark) 0.18f else 0.12f),
+                shape = RoundedCornerShape(50),
+                border = BorderStroke(1.dp, accentColor.copy(alpha = 0.55f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = MarkIcons.Spark,
+                        contentDescription = null,
+                        tint = accentColor,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = "Scoped: $activeScopedContextLabel",
+                        color = colors.inkPrimary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 220.dp)
+                    )
+                    Icon(
+                        imageVector = MarkIcons.Close,
+                        contentDescription = "Clear project context",
+                        tint = colors.inkMuted,
+                        modifier = Modifier
+                            .size(14.dp)
+                            .clickable {
+                                activeScopedContext = ""
+                                activeScopedContextLabel = ""
+                            }
+                    )
+                }
+            }
+        }
+
+        // Attached file chip preview
+        AnimatedVisibility(visible = attachedFileRef != null) {
+            val file = attachedFileRef
+            if (file != null) {
+                Surface(
+                    color = colors.glassRow,
+                    shape = RoundedCornerShape(50),
+                    border = BorderStroke(1.dp, colors.borderStrong)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = MarkIcons.Paperclip,
+                            contentDescription = null,
+                            tint = accentColor,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = file.name,
+                            color = colors.inkPrimary,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 220.dp)
+                        )
+                        Icon(
+                            imageVector = MarkIcons.Close,
+                            contentDescription = "Remove attachment",
+                            tint = colors.inkMuted,
+                            modifier = Modifier
+                                .size(14.dp)
+                                .clickable { attachedFileRef = null }
+                        )
+                    }
+                }
+            }
+        }
+
+        // Recording banner
+        AnimatedVisibility(visible = isRecordingAudio) {
+            Surface(
+                color = colors.accentCoral.copy(alpha = if (colors.isDark) 0.24f else 0.16f),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, colors.accentCoral.copy(alpha = 0.65f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Recording voice... ${audioElapsedSec}s",
+                        color = colors.inkPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Cancel",
+                            color = colors.inkSecondary,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clickable { OfflineAudioRecorder.cancelRecording() }
+                                .padding(horizontal = 6.dp, vertical = 4.dp)
+                        )
+                        Surface(
+                            color = colors.accentCoral,
+                            shape = RoundedCornerShape(50),
+                            modifier = Modifier
+                                .tactilePressScale()
+                                .clickable {
+                                    val clip = OfflineAudioRecorder.stopAndBuildWav()
+                                    if (clip != null) dispatchAudioClip(clip)
+                                }
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = MarkIcons.Stop,
+                                    contentDescription = "Stop recording",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Text(
+                                    text = "Send",
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Unified Liquid Glass composer bar with vector Camera, Mic, Speaker, and burnt-orange Send
+        Surface(
+            color = Color.Transparent,
+            shape = RoundedCornerShape(22.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .markGlass(
+                    tintColor = colors.glassInput,
+                    cornerRadius = 22.dp,
+                    glassAlpha = if (colors.isDark) 0.32f else 0.56f
+                )
+                .markMeniscusBorder(shape = RoundedCornerShape(22.dp))
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(
+                    imageVector = MarkIcons.Camera,
+                    contentDescription = "Attach photo or file",
+                    tint = colors.inkSecondary,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .tactilePressScale()
+                        .clickable { attachLauncher.launch("*/*") }
+                        .padding(8.dp)
+                )
+
+                OutlinedTextField(
+                    value = messageText,
+                    onValueChange = { messageText = it },
+                    placeholder = {
+                        Text(
+                            text = "Ask Mark anything...",
+                            color = colors.inkMuted,
+                            fontSize = 13.5.sp
+                        )
+                    },
+                    textStyle = LocalTextStyle.current.copy(
+                        color = colors.inkPrimary,
+                        fontSize = 13.5.sp
+                    ),
+                    maxLines = 4,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(onSend = { sendPrompt(messageText) }),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = Color.Transparent,
+                        unfocusedBorderColor = Color.Transparent,
+                        focusedContainerColor = Color.Transparent,
+                        unfocusedContainerColor = Color.Transparent,
+                        cursorColor = accentColor
+                    ),
+                    modifier = Modifier.weight(1f)
+                )
+
+                Icon(
+                    imageVector = if (preferences.voiceOutputEnabled) MarkIcons.SpeakerOn else MarkIcons.SpeakerOff,
+                    contentDescription = "Toggle voice readout",
+                    tint = if (preferences.voiceOutputEnabled) accentColor else colors.inkSecondary,
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .tactilePressScale()
+                        .clickable {
+                            val nextEnabled = !preferences.voiceOutputEnabled
+                            repository.setVoiceOutputEnabled(nextEnabled)
+                            if (!nextEnabled) MarkVoiceEngine.stopSpeaking()
+                        }
+                        .padding(7.dp)
+                )
+
+                Surface(
+                    color = if (isRecordingAudio) colors.accentCoral else colors.glassRow,
+                    shape = CircleShape,
+                    border = BorderStroke(1.dp, if (isRecordingAudio) colors.accentCoral else colors.borderSubtle),
+                    modifier = Modifier
+                        .size(34.dp)
+                        .tactilePressScale()
+                        .semantics {
+                            contentDescription = if (isRecordingAudio) "Stop recording" else "Voice input"
+                            role = Role.Button
+                        }
+                        .clip(CircleShape)
+                        .clickable(enabled = !chatState.isGenerating) {
+                            if (isRecordingAudio) {
+                                val clip = OfflineAudioRecorder.stopAndBuildWav()
+                                if (clip != null) dispatchAudioClip(clip)
+                            } else if (audioInputReady) {
+                                val granted = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.RECORD_AUDIO
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (granted) startOfflineCapture()
+                                else micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            } else {
+                                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                                    putExtra(RecognizerIntent.EXTRA_PROMPT, "Ask Mark...")
+                                }
+                                runCatching { sttLauncher.launch(intent) }
+                                    .onFailure {
+                                        Toast.makeText(context, "Speech input unavailable", Toast.LENGTH_SHORT).show()
+                                    }
+                            }
+                        }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (isRecordingAudio) MarkIcons.Stop else MarkIcons.Mic,
+                            contentDescription = null,
+                            tint = if (isRecordingAudio) Color.White else colors.inkPrimary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
+
+                val canSend = (messageText.isNotBlank() || attachedFileRef != null) && !chatState.isGenerating
+                val isMarkReplying = chatState.isGenerating
+                Surface(
+                    color = when {
+                        isMarkReplying -> colors.opticalNavy
+                        canSend -> accentColor
+                        else -> colors.glassRow
+                    },
+                    shape = CircleShape,
+                    border = BorderStroke(
+                        1.dp,
+                        when {
+                            isMarkReplying -> colors.opticalCyan.copy(alpha = 0.72f)
+                            canSend -> accentColor
+                            else -> colors.borderSubtle
+                        }
+                    ),
+                    modifier = Modifier
+                        .size(36.dp)
+                        .tactilePressScale(enabled = !isMarkReplying)
+                        .semantics {
+                            contentDescription = if (isMarkReplying) "Mark is replying" else "Send message"
+                            role = Role.Button
+                        }
+                        .clip(CircleShape)
+                        .clickable(enabled = canSend) { sendPrompt(messageText) }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        if (isMarkReplying) {
+                            MarkGlyphIcon(
+                                tint = MarkBrandPalette.BrandOrangeBright,
+                                style = MarkGlyphStyle.ILLUMINATED,
+                                isActive = true,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = MarkIcons.Send,
+                                contentDescription = null,
+                                tint = if (canSend) Color.White else colors.inkMuted,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+            } // Closes floating composer Column
+        } // Closes conversation + floating composer Box
+    } // Closes outer AskMarkTabScreen Column
+
+    if (showRemembersSheet) {
+        WhatMarkRemembersSheet(
+            repository = repository,
+            onFactSaved = { emblemNodCount++ },
+            onDismiss = { showRemembersSheet = false }
+        )
+    }
+}
+
 
 

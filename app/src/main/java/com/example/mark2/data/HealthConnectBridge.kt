@@ -24,7 +24,7 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * 100% local read-only bridge to Samsung Health via Android Health Connect.
+ * 100% local read-only bridge to Android Health Connect.
  * Reads the trailing 7 days of Exercise, Distance, Sleep, Steps, Active Calories,
  * plus latest Height and Weight with per-record-type isolation so partial permissions
  * never block core telemetry sync.
@@ -299,10 +299,10 @@ object HealthConnectBridge {
 
     fun formatCompactContext(snapshot: HealthSnapshot): String {
         if (snapshot.lastSyncedAt <= 0L && !snapshot.permissionsGranted) {
-            return "Samsung Health (Health Connect): Not connected yet."
+            return "Health Connect: Not connected yet."
         }
         return buildString {
-            append("Samsung Health (7d): ")
+            append("Health Connect (7d): ")
             append("${snapshot.sevenDayRunCount} run(s), ${snapshot.sevenDayWorkoutCount} total workout(s), ")
             append(String.format(Locale.US, "%.1f mi", snapshot.totalDistanceMiles))
             if (snapshot.totalSteps7d > 0L) {
@@ -328,7 +328,7 @@ object HealthConnectBridge {
                     val dist = if (s.distanceMiles > 0.05) " ${String.format(Locale.US, "%.1fmi", s.distanceMiles)}" else ""
                     "${s.dateIso} ${s.title} (${s.durationMinutes}m$dist)"
                 }
-                append("\nRecent Samsung Health Sessions: $recentStr")
+                append("\nRecent Health Connect Sessions: $recentStr")
             }
         }
     }

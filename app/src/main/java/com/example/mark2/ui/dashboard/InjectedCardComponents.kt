@@ -8,7 +8,14 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DateRange
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -21,6 +28,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.mark2.data.InjectedCard
 import com.example.mark2.ui.theme.LocalMarkColors
+import com.example.mark2.ui.theme.MarkIcons
 import kotlinx.coroutines.delay
 import java.util.Locale
 
@@ -63,13 +71,13 @@ private fun ProposalInjectedCard(
     val isResolved = isApproved || isDismissed
 
     val typeBadge = when (card.type.uppercase(Locale.US)) {
-        "CRON_JOB" -> "⏱️ CRON PROPOSAL"
-        "REBALANCE_DAY", "REBALANCE_BENCH" -> "⚖️ REBALANCE"
-        "CALENDAR_EVENT" -> "📅 CALENDAR"
-        "PREFERENCE_RULE" -> "🧠 MEMORY RULE"
-        "ODYSSEUS_RESEARCH" -> "🔎 RESEARCH"
-        "MEAL_PLAN_NUDGE" -> "👨‍🍳 SOUS CHEF"
-        else -> "💡 PROPOSAL"
+        "CRON_JOB" -> "SCHEDULED"
+        "REBALANCE_DAY", "REBALANCE_BENCH" -> "REBALANCE"
+        "CALENDAR_EVENT" -> "CALENDAR"
+        "PREFERENCE_RULE" -> "PREFERENCE"
+        "ODYSSEUS_RESEARCH" -> "RESEARCH"
+        "MEAL_PLAN_NUDGE" -> "KITCHEN"
+        else -> "SUGGESTION"
     }
 
     val accent = when {
@@ -109,7 +117,7 @@ private fun ProposalInjectedCard(
 
                 if (isResolved) {
                     Text(
-                        text = if (isApproved) "✓ Approved" else "✕ Snoozed 14d",
+                        text = if (isApproved) "Approved" else "Snoozed 14d",
                         color = if (isApproved) colors.accentEmerald else colors.inkMuted,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.ExtraBold
@@ -165,12 +173,20 @@ private fun ProposalInjectedCard(
                             .weight(1f)
                             .clickable { onApprove() }
                     ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
+                        Row(
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.padding(vertical = 7.dp)
                         ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = null,
+                                tint = colors.accentEmerald,
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Spacer(modifier = Modifier.width(3.dp))
                             Text(
-                                text = "✓ ${card.actionLabel.ifBlank { "Approve" }}",
+                                text = card.actionLabel.ifBlank { "Approve" },
                                 color = colors.accentEmerald,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.ExtraBold
@@ -184,12 +200,20 @@ private fun ProposalInjectedCard(
                         border = BorderStroke(1.dp, colors.accentCoral.copy(alpha = 0.65f)),
                         modifier = Modifier.clickable { onDismiss() }
                     ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
+                        Row(
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
                         ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = null,
+                                tint = colors.accentCoral,
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Spacer(modifier = Modifier.width(3.dp))
                             Text(
-                                text = "✕ Dismiss",
+                                text = "Dismiss",
                                 color = colors.accentCoral,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold
@@ -228,7 +252,7 @@ private fun RecipeStepInjectedCard(card: InjectedCard.RecipeStep) {
                 }
                 Toast.makeText(
                     context,
-                    "⏱️ Timer done: ${card.recipeTitle} (Step ${card.stepNumber})",
+                    "Timer done: ${card.recipeTitle} (Step ${card.stepNumber})",
                     Toast.LENGTH_LONG
                 ).show()
             }
@@ -250,13 +274,24 @@ private fun RecipeStepInjectedCard(card: InjectedCard.RecipeStep) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "📖 ${card.recipeTitle}",
-                    color = colors.accentCyan,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.ExtraBold,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier.weight(1f).padding(end = 8.dp)
-                )
+                ) {
+                    Icon(
+                        imageVector = MarkIcons.Library,
+                        contentDescription = null,
+                        tint = colors.accentCyan,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = card.recipeTitle,
+                        color = colors.accentCyan,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
                 Surface(
                     color = colors.accentViolet.copy(alpha = if (colors.isDark) 0.20f else 0.12f),
                     shape = RoundedCornerShape(6.dp),
@@ -310,18 +345,29 @@ private fun RecipeStepInjectedCard(card: InjectedCard.RecipeStep) {
                         }
                     ) {
                         val timerLabel = when {
-                            isFinished -> "✓ Timer Done • ↺ Restart"
-                            isRunning -> "⏱️ $formatted • Pause"
-                            remainingSeconds < initialSeconds -> "▶ $formatted • Resume"
-                            else -> "⏱️ Start ${card.detectedTimerMinutes}m Timer"
+                            isFinished -> "Timer Done • Restart"
+                            isRunning -> "$formatted • Pause"
+                            remainingSeconds < initialSeconds -> "$formatted • Resume"
+                            else -> "Start ${card.detectedTimerMinutes}m Timer"
                         }
-                        Text(
-                            text = timerLabel,
-                            color = timerAccent,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                        )
+                        ) {
+                            Icon(
+                                imageVector = if (isFinished) Icons.Rounded.Refresh else Icons.Rounded.PlayArrow,
+                                contentDescription = null,
+                                tint = timerAccent,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = timerLabel,
+                                color = timerAccent,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
 
                     if (isRunning || remainingSeconds < initialSeconds) {
@@ -353,7 +399,10 @@ private fun RecipeStepInjectedCard(card: InjectedCard.RecipeStep) {
 @Composable
 private fun DailyBriefInjectedCard(card: InjectedCard.DailyBrief) {
     val colors = LocalMarkColors.current
-    val isOff = card.shiftText.equals("Off", ignoreCase = true)
+    val isOff = card.shiftText.isBlank() ||
+        card.shiftText.equals("Off", ignoreCase = true) ||
+        card.shiftText.equals("Open", ignoreCase = true) ||
+        card.shiftText.equals("Flexible", ignoreCase = true)
 
     Surface(
         color = colors.glassCardElevated,
@@ -370,12 +419,23 @@ private fun DailyBriefInjectedCard(card: InjectedCard.DailyBrief) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "📅 VERIFIED BRIEF • ${card.dateLabel}",
-                    color = colors.inkPrimary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.ExtraBold
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DateRange,
+                        contentDescription = null,
+                        tint = colors.inkPrimary,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = "DAILY BRIEF • ${card.dateLabel}",
+                        color = colors.inkPrimary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
                 if (card.isOverride) {
                     Surface(
                         color = colors.accentAmber.copy(alpha = if (colors.isDark) 0.22f else 0.14f),
@@ -383,7 +443,7 @@ private fun DailyBriefInjectedCard(card: InjectedCard.DailyBrief) {
                         border = BorderStroke(1.dp, colors.accentAmber)
                     ) {
                         Text(
-                            text = "★ OVERRIDE",
+                            text = "UPDATED",
                             color = colors.accentAmber,
                             fontSize = 9.sp,
                             fontWeight = FontWeight.ExtraBold,
@@ -402,10 +462,17 @@ private fun DailyBriefInjectedCard(card: InjectedCard.DailyBrief) {
                         RoundedCornerShape(8.dp)
                     )
                     .padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
+                Icon(
+                    imageVector = if (isOff) MarkIcons.Sun else MarkIcons.Clock,
+                    contentDescription = null,
+                    tint = shiftAccent,
+                    modifier = Modifier.size(13.dp)
+                )
                 Text(
-                    text = if (isOff) "🌱 Shift: Off" else "⚡ Shift: ${card.shiftText}",
+                    text = if (isOff) "Open Day" else "Schedule: ${card.shiftText}",
                     color = shiftAccent,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold
@@ -435,7 +502,7 @@ private fun DailyBriefInjectedCard(card: InjectedCard.DailyBrief) {
                         fontWeight = FontWeight.ExtraBold
                     )
                     card.chores.forEach { c ->
-                        Text(text = "🔁 $c", color = colors.inkSecondary, fontSize = 12.sp)
+                        Text(text = c, color = colors.inkSecondary, fontSize = 12.sp)
                     }
                 }
             }
@@ -458,36 +525,52 @@ private fun ActionReceiptInjectedCard(
     onUndoAction: (String) -> Unit
 ) {
     val colors = LocalMarkColors.current
+    val borderColor = if (isUndone) colors.borderSubtle else colors.accentEmerald.copy(alpha = 0.55f)
+    val chipBg = if (isUndone) {
+        colors.drawerBg
+    } else {
+        colors.accentEmerald.copy(alpha = if (colors.isDark) 0.14f else 0.09f)
+    }
+
     Surface(
-        color = colors.glassCardElevated,
-        shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(
-            1.dp,
-            if (isUndone) colors.borderSubtle else colors.accentEmerald.copy(alpha = 0.50f)
-        ),
+        color = chipBg,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, borderColor),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
-            modifier = Modifier.padding(11.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = if (isUndone) "↺ Undone: ${card.summary}" else "⚡ ${card.summary}",
-                    color = if (isUndone) colors.inkMuted else colors.accentEmerald,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.ExtraBold,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.weight(1f).padding(end = 8.dp)
-                )
+                ) {
+                    Icon(
+                        imageVector = if (isUndone) MarkIcons.Undo else MarkIcons.Check,
+                        contentDescription = null,
+                        tint = if (isUndone) colors.inkMuted else colors.accentEmerald,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = if (isUndone) "Undone: ${card.summary}" else card.summary,
+                        color = if (isUndone) colors.inkMuted else colors.accentEmerald,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2
+                    )
+                }
 
                 if (card.undoSnapshotId.isNotBlank()) {
                     Surface(
-                        color = if (isUndone) colors.drawerBg else colors.accentCoral.copy(alpha = if (colors.isDark) 0.18f else 0.12f),
-                        shape = RoundedCornerShape(6.dp),
+                        color = if (isUndone) colors.glassCardElevated else colors.accentCoral.copy(alpha = if (colors.isDark) 0.20f else 0.13f),
+                        shape = RoundedCornerShape(50),
                         border = BorderStroke(
                             1.dp,
                             if (isUndone) colors.borderSubtle else colors.accentCoral.copy(alpha = 0.65f)
@@ -496,22 +579,32 @@ private fun ActionReceiptInjectedCard(
                             onUndoAction(card.undoSnapshotId)
                         }
                     ) {
-                        Text(
-                            text = if (isUndone) "✓ Undone" else "↺ Undo",
-                            color = if (isUndone) colors.inkMuted else colors.accentCoral,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isUndone) Icons.Rounded.Check else MarkIcons.Undo,
+                                contentDescription = if (isUndone) "Undone" else "Undo action",
+                                tint = if (isUndone) colors.inkMuted else colors.accentCoral,
+                                modifier = Modifier.size(11.dp)
+                            )
+                            Text(
+                                text = if (isUndone) "Undone" else "Undo",
+                                color = if (isUndone) colors.inkMuted else colors.accentCoral,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
                     }
                 }
             }
 
-            if (card.diffLines.isNotEmpty()) {
+            if (card.diffLines.isNotEmpty() && !isUndone) {
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     card.diffLines.forEach { line ->
                         val lineColor = when {
-                            isUndone -> colors.inkMuted
                             line.startsWith("⚠️") -> colors.accentAmber
                             line.startsWith("−") || line.startsWith("-") -> colors.accentCoral
                             line.startsWith("+") || line.startsWith("✓") -> colors.accentEmerald
@@ -520,7 +613,7 @@ private fun ActionReceiptInjectedCard(
                         Text(
                             text = line,
                             color = lineColor,
-                            fontSize = 11.sp,
+                            fontSize = 10.5.sp,
                             fontFamily = FontFamily.Monospace
                         )
                     }

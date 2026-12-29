@@ -1,100 +1,255 @@
 package com.example.mark2.ui.dashboard
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.DateRange
+import androidx.compose.material.icons.rounded.ShoppingCart
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.runtime.*
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import com.example.mark2.core.ScheduleTimeFormatter
 import com.example.mark2.data.CalendarEventItem
 import com.example.mark2.data.ChoreItem
 import com.example.mark2.data.HabitItem
 import com.example.mark2.data.HorizonRadarItem
-import com.example.mark2.data.MarkdownListItem
-import com.example.mark2.data.PersistentTrackerItem
 import com.example.mark2.data.PrepArtifact
-import com.example.mark2.data.StoreGroupedGroceryItem
 import com.example.mark2.data.TaskItem
 import com.example.mark2.data.VaultRepository
-import com.example.mark2.domain.BoardLiveSignals
+import com.example.mark2.data.VaultStorageManager
+import com.example.mark2.data.normalizeHabitName
+import com.example.mark2.domain.CachedAiDailyBrief
 import com.example.mark2.domain.CaptureRouter
+import com.example.mark2.domain.DailyBriefEngine
+import com.example.mark2.domain.DailyBriefFormatter
+import com.example.mark2.domain.DailyBriefPillKind
 import com.example.mark2.domain.DayPhase
 import com.example.mark2.domain.MarkStation
 import com.example.mark2.domain.Planner
-import com.example.mark2.domain.RelevanceScorer
-import com.example.mark2.domain.RelevanceStateData
 import com.example.mark2.domain.SchedulePhaseResolver
 import com.example.mark2.domain.SituationCompiler
 import com.example.mark2.domain.TemporalCompass
-import com.example.mark2.domain.TodayCardId
+import com.example.mark2.llm.LlmEngine
+import com.example.mark2.llm.ModelEngineState
+import com.example.mark2.ui.components.MarkGlassCard
+import com.example.mark2.ui.components.MarkTactileButton
+import com.example.mark2.ui.components.MarkTactileButtonVariant
+import com.example.mark2.ui.theme.LocalHazeState
 import com.example.mark2.ui.theme.LocalMarkColors
+import com.example.mark2.ui.theme.MarkBrandPalette
+import com.example.mark2.ui.theme.MarkGlyphIcon
+import com.example.mark2.ui.theme.MarkHazeLayers
+import com.example.mark2.ui.theme.MarkIcons
 import com.example.mark2.ui.theme.MarkMotionTokens
 import com.example.mark2.ui.theme.markBlur
+import com.example.mark2.ui.theme.markMeniscusBorder
+import com.example.mark2.ui.theme.rememberReducedMotionEnabled
 import com.example.mark2.ui.theme.tactilePressScale
+import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.time.Instant
 import java.time.LocalDate
-import java.time.ZoneId
 import java.time.format.TextStyle
-import java.time.temporal.ChronoUnit
-import java.util.*
+import java.util.Calendar
+import java.util.Locale
 
-private enum class TodayBentoPopup {
-    SCHEDULE,
-    ACTIONS,
-    RADAR,
-    MEALS,
-    GROCERIES,
-    COUNTDOWNS
+internal const val CLEAN_OFFLINE_TODAY_NOTE = "No local model yet · Set up in Settings"
+
+internal fun isRawOfflineModelMessage(raw: String): Boolean {
+    val text = raw.trim()
+    if (text.isEmpty()) return false
+    return text.startsWith("Model offline", ignoreCase = true) ||
+        text.contains("/Android/data/", ignoreCase = true) ||
+        text.contains("/storage/emulated/", ignoreCase = true) ||
+        text.contains(".litertlm", ignoreCase = true)
 }
 
-private val GROCERY_DAY_KEYWORDS = Regex(
-    """\b(grocer\w*|shopping|market|trader\s*joe'?s?|whole\s*foods|costco|99\s*ranch|safeway|target)\b""",
-    RegexOption.IGNORE_CASE
+internal fun sanitizeTodayBriefingSubtitle(raw: String, isCalmEmptyState: Boolean): String {
+    if (isRawOfflineModelMessage(raw)) return CLEAN_OFFLINE_TODAY_NOTE
+    if (isCalmEmptyState) return "Everything is clear for now."
+    return raw.trim().ifBlank { "Everything is clear for now." }
+}
+
+internal fun sanitizeTomorrowBriefingSubtitle(raw: String): String? {
+    if (isRawOfflineModelMessage(raw)) return null
+    return raw.trim().takeIf { it.isNotBlank() }
+}
+
+internal fun sanitizeWeekAheadSummary(
+    raw: String,
+    upcomingEventCount: Int,
+    upcomingMilestoneCount: Int,
+    upcomingTaskCount: Int,
+    nextHighlightLabel: String?
+): String {
+    val trimmed = raw.trim()
+    if (trimmed.isNotEmpty() && !isRawOfflineModelMessage(trimmed)) {
+        return trimmed
+    }
+
+    val totalBig = upcomingEventCount + upcomingMilestoneCount + upcomingTaskCount
+    if (totalBig == 0) {
+        return "Next 7 days look wide open — tap to browse your week."
+    }
+
+    val highlight = nextHighlightLabel?.trim().orEmpty()
+    if (highlight.isNotEmpty()) {
+        return if (totalBig == 1) {
+            "Coming up: $highlight."
+        } else {
+            val remaining = totalBig - 1
+            "Next up: $highlight, plus $remaining more item${if (remaining == 1) "" else "s"} over the next 7 days."
+        }
+    }
+
+    val parts = buildList {
+        if (upcomingEventCount > 0) {
+            add("$upcomingEventCount event${if (upcomingEventCount == 1) "" else "s"}")
+        }
+        if (upcomingMilestoneCount > 0) {
+            add("$upcomingMilestoneCount milestone${if (upcomingMilestoneCount == 1) "" else "s"}")
+        }
+        if (upcomingTaskCount > 0) {
+            add("$upcomingTaskCount task${if (upcomingTaskCount == 1) "" else "s"}")
+        }
+    }
+    val joined = when (parts.size) {
+        0 -> ""
+        1 -> parts[0]
+        2 -> "${parts[0]} and ${parts[1]}"
+        else -> "${parts.dropLast(1).joinToString(", ")}, and ${parts.last()}"
+    }
+    return "$joined coming up over the next 7 days."
+}
+
+internal data class NextEventPreviewItem(
+    val event: CalendarEventItem,
+    val dayLabel: String,
+    val timeLabel: String,
+    val isToday: Boolean
 )
+
+internal fun selectTopNextEvents(
+    todayDate: LocalDate,
+    nowMinutesOfDay: Int,
+    eventsByDate: Map<String, List<CalendarEventItem>>,
+    is24Hour: Boolean,
+    maxItems: Int = 3,
+    horizonDays: Int = 7
+): List<NextEventPreviewItem> {
+    if (maxItems <= 0 || horizonDays <= 0) return emptyList()
+    val results = mutableListOf<NextEventPreviewItem>()
+    for (offset in 0L until horizonDays.toLong()) {
+        val date = todayDate.plusDays(offset)
+        val dateIso = date.toString()
+        val dayEvents = eventsByDate[dateIso].orEmpty()
+        if (dayEvents.isEmpty()) continue
+
+        val isToday = offset == 0L
+        val dayLabel = when (offset) {
+            0L -> "Today"
+            1L -> "Tomorrow"
+            else -> {
+                val dow = date.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.US)
+                val month = date.month.getDisplayName(TextStyle.SHORT, Locale.US)
+                "$dow, $month ${date.dayOfMonth}"
+            }
+        }
+
+        for (ev in dayEvents) {
+            val isAllDay = ev.allDay || ev.startTime.equals("All-day", ignoreCase = true)
+            if (isToday && !isAllDay) {
+                val endParsed = ScheduleTimeFormatter.parseTimeString(ev.endTime)
+                val startParsed = ScheduleTimeFormatter.parseTimeString(ev.startTime)
+                val keepEvent = when {
+                    endParsed != null -> (endParsed.first * 60 + endParsed.second) >= nowMinutesOfDay
+                    startParsed != null -> (startParsed.first * 60 + startParsed.second + 60) >= nowMinutesOfDay
+                    else -> true
+                }
+                if (!keepEvent) continue
+            }
+
+            val timeLabel = when {
+                isAllDay -> "All-day"
+                ev.startTime.isBlank() -> "All-day"
+                else -> ScheduleTimeFormatter.formatTimeStringForDisplay(ev.startTime, is24Hour)
+            }
+            results.add(
+                NextEventPreviewItem(
+                    event = ev,
+                    dayLabel = dayLabel,
+                    timeLabel = timeLabel,
+                    isToday = isToday
+                )
+            )
+            if (results.size >= maxItems) return results
+        }
+    }
+    return results
+}
 
 /**
  * Strictly determines if a Chore is due on `dayShort` / `dateIso`.
@@ -116,49 +271,118 @@ fun isChoreActiveForDay(
     offDays = listOf(firstOffDayShort)
 )
 
+internal data class TodayOverviewVisibility(
+    val showBriefingsSection: Boolean,
+    val showHabitsSection: Boolean,
+    val showActionsSection: Boolean,
+    val showScheduleTile: Boolean,
+    val showMealsTile: Boolean,
+    val showRadarTile: Boolean,
+    val showGroceriesTile: Boolean,
+    val showTomorrowCard: Boolean,
+    val showCalmEmptyState: Boolean
+)
+
+internal fun computeTodayOverviewVisibility(
+    briefingsEnabledInSettings: Boolean,
+    twoWayCalendarLinked: Boolean,
+    activeBriefingOrCountdownCount: Int,
+    habitCount: Int,
+    actionItemCount: Int,
+    todayEventCount: Int,
+    isTodayOffDay: Boolean,
+    openMealCount: Int,
+    upcomingRadarCount: Int,
+    showGroceriesTile: Boolean,
+    tomorrowEventCount: Int,
+    tomorrowTaskCount: Int,
+    tomorrowChoreCount: Int,
+    isTomorrowOffDay: Boolean
+): TodayOverviewVisibility {
+    val showBriefings = briefingsEnabledInSettings && twoWayCalendarLinked && activeBriefingOrCountdownCount > 0
+    val showHabits = habitCount > 0
+    val showActions = actionItemCount > 0
+    val showSchedule = todayEventCount > 0 || !isTodayOffDay
+    val showMeals = openMealCount > 0
+    val showRadar = false
+    val showTomorrow = tomorrowEventCount > 0 || tomorrowTaskCount > 0 || tomorrowChoreCount > 0 || !isTomorrowOffDay
+    val calmEmpty = !showBriefings && !showHabits && !showActions && !showSchedule &&
+        !showMeals && !showGroceriesTile && !showTomorrow
+    return TodayOverviewVisibility(
+        showBriefingsSection = showBriefings,
+        showHabitsSection = showHabits,
+        showActionsSection = showActions,
+        showScheduleTile = showSchedule,
+        showMealsTile = showMeals,
+        showRadarTile = showRadar,
+        showGroceriesTile = showGroceriesTile,
+        showTomorrowCard = showTomorrow,
+        showCalmEmptyState = calmEmpty
+    )
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TodayOverviewPane(
     modifier: Modifier = Modifier,
     repository: VaultRepository,
-    captureRouter: CaptureRouter,
+    @Suppress("UNUSED_PARAMETER") captureRouter: CaptureRouter,
     activeTasks: List<TaskItem>,
     workSchedule: Map<String, String>,
     onStepInsideWeek: () -> Unit,
-    onLaunchArtifact: (PrepArtifact) -> Unit,
-    onOpenStationChat: (MarkStation) -> Unit = {},
-    onOpenVaultFile: (String) -> Unit = {}
+    @Suppress("UNUSED_PARAMETER") onLaunchArtifact: (PrepArtifact) -> Unit,
+    @Suppress("UNUSED_PARAMETER") onOpenStationChat: (MarkStation) -> Unit = {},
+    @Suppress("UNUSED_PARAMETER") onOpenVaultFile: (String) -> Unit = {},
+    @Suppress("UNUSED_PARAMETER") onOpenMediaIntake: () -> Unit = {},
+    @Suppress("UNUSED_PARAMETER") onOpenLibrary: () -> Unit = {},
+    onOpenSettings: () -> Unit = {},
+    onOpenMarksBrain: () -> Unit = onOpenSettings
 ) {
     val colors = LocalMarkColors.current
+    val hazeState = LocalHazeState.current
+    val reducedMotion = rememberReducedMotionEnabled()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val planner = remember { Planner(repository) }
-    val artifacts by repository.artifacts.collectAsState()
+
     val chores by repository.chores.collectAsState()
     val calendarEvents by repository.calendarEvents.collectAsState()
     val deviceCalendarEvents by repository.deviceCalendarEvents.collectAsState()
-    val preferences by repository.preferences.collectAsState()
-    val mealPlan by repository.mealPlan.collectAsState()
-    val scheduleOverrides by repository.scheduleOverrides.collectAsState()
-    val todayBoardManifest by repository.todayBoardManifest.collectAsState()
-    val storeGroupedGroceries by repository.storeGroupedGroceries.collectAsState()
-    val habits by repository.habits.collectAsState()
     val horizonRadar by repository.horizonRadar.collectAsState()
+    val persistentTrackers by repository.persistentTrackers.collectAsState()
+    val preferences by repository.preferences.collectAsState()
+    val scheduleOverrides by repository.scheduleOverrides.collectAsState()
     val greetingPlaybook by repository.greetingPlaybook.collectAsState()
     val groceryRunTodayDate by repository.groceryRunTodayDate.collectAsState()
-    val stationSitreps by repository.stationSitreps.collectAsState()
-    val persistentTrackers by repository.persistentTrackers.collectAsState()
+    val projectNotes by repository.projectNotes.collectAsState()
+    val workspaceReloadEpoch by repository.workspaceReloadEpoch.collectAsState()
+    val engineState by LlmEngine.engineState.collectAsState()
+    val engineErrorMessage by LlmEngine.engineErrorMessage.collectAsState()
 
-    var isRefreshingBoard by remember { mutableStateOf(false) }
-    var activePopup by remember { mutableStateOf<TodayBentoPopup?>(null) }
+    var showSchedulePopup by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
+    var showHabitScheduleDialog by remember { mutableStateOf(false) }
+    var editingHabit by remember { mutableStateOf<HabitItem?>(null) }
+    val is24Hour = remember(context) { ScheduleTimeFormatter.isDevice24Hour(context) }
 
-    BackHandler(enabled = activePopup != null) {
-        activePopup = null
+    BackHandler(enabled = showSchedulePopup) {
+        showSchedulePopup = false
     }
 
-    // Live clock state: ticks every 60s while STARTED (foreground sync handled cleanly by DashboardScreen)
     val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(Unit) {
+        repository.refreshCalendarPermissionState()
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                repository.refreshCalendarPermissionState()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     var clockMinuteBucket by remember { mutableLongStateOf(System.currentTimeMillis() / 60_000L) }
     LaunchedEffect(lifecycleOwner) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -171,6 +395,9 @@ fun TodayOverviewPane(
     }
 
     val cal = remember(clockMinuteBucket) { Calendar.getInstance() }
+    val nowMinutesOfDay = remember(clockMinuteBucket) {
+        cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+    }
     val phaseState = remember(workSchedule, scheduleOverrides, clockMinuteBucket) {
         SchedulePhaseResolver.resolveCurrentPhase(
             workSchedule = workSchedule,
@@ -179,43 +406,25 @@ fun TodayOverviewPane(
         )
     }
 
-    // Drive Today & Tomorrow strictly from phaseState.logicalDate (4:00 AM logical day rollover)
     val todayLocalDate = phaseState.logicalDate
     val todayDateStr = remember(todayLocalDate) { todayLocalDate.toString() }
     val todayShortStr = phaseState.logicalDayShort
-
-    val tomorrowLocalDate = remember(todayLocalDate) { todayLocalDate.plusDays(1) }
-    val tomorrowDateStr = remember(tomorrowLocalDate) { tomorrowLocalDate.toString() }
-    val tomorrowFullName = remember(tomorrowLocalDate) {
-        tomorrowLocalDate.dayOfWeek.getDisplayName(TextStyle.FULL, Locale.US)
-    }
-    val tomorrowShortName = remember(tomorrowLocalDate) {
-        tomorrowLocalDate.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.US)
+    val todayMonthShort = remember(todayLocalDate) {
+        todayLocalDate.month.getDisplayName(TextStyle.SHORT, Locale.US).uppercase(Locale.US)
     }
 
-    val offDays = remember(workSchedule) {
-        workSchedule.filterValues { TemporalCompass.parseShiftMinutes(it) == null }
-            .keys
-            .ifEmpty { setOf("Sat", "Sun") }
-    }
-    val firstOffDayShort = remember(offDays) { offDays.firstOrNull() ?: "Sat" }
-
-    val (todayShift, isTodayOverride) = remember(
-        workSchedule, scheduleOverrides, deviceCalendarEvents, preferences.calendarWorkShiftId, preferences.calendarWorkShiftKeyword, todayLocalDate
+    val (todaySchedule, isTodayOverride) = remember(
+        workSchedule,
+        scheduleOverrides,
+        deviceCalendarEvents,
+        preferences.calendarWorkShiftId,
+        preferences.calendarWorkShiftKeyword,
+        todayLocalDate
     ) {
         SituationCompiler.resolveShiftForDate(repository, todayLocalDate)
     }
+    val isTodayOffDay = TemporalCompass.parseShiftMinutes(todaySchedule) == null
 
-    val (tomorrowShift, isTomorrowOverride) = remember(
-        workSchedule, scheduleOverrides, deviceCalendarEvents, preferences.calendarWorkShiftId, preferences.calendarWorkShiftKeyword, tomorrowLocalDate
-    ) {
-        SituationCompiler.resolveShiftForDate(repository, tomorrowLocalDate)
-    }
-
-    val isTodayOffDay = TemporalCompass.parseShiftMinutes(todayShift) == null
-    val isTomorrowOffDay = TemporalCompass.parseShiftMinutes(tomorrowShift) == null
-
-    // Greeting Playbook ("Initiation Into a Space")
     var greetingCycleOffset by remember(todayDateStr, phaseState.phase) { mutableIntStateOf(0) }
     val greetingPool = remember(greetingPlaybook, phaseState.phase, isTodayOffDay) {
         val key = VaultRepository.greetingPlaybookKey(phaseState.phase, isTodayOffDay)
@@ -228,202 +437,259 @@ fun TodayOverviewPane(
         greetingPool[(seed + greetingCycleOffset) % greetingPool.size]
     }
 
-    // 1. STRICT TODAY & TOMORROW TASKS
-    val todayTasks = remember(activeTasks, todayDateStr, todayShortStr, isTodayOffDay, firstOffDayShort) {
-        activeTasks.filter { t ->
-            if (t.isBenched || t.completed) return@filter false
-            when {
-                t.scheduledDate.isNotBlank() -> t.scheduledDate == todayDateStr
-                t.assignedDay.equals("Today", ignoreCase = true) -> true
-                t.assignedDay.equals("Weekend", ignoreCase = true) ->
-                    isTodayOffDay && todayShortStr.equals(firstOffDayShort, ignoreCase = true)
-                else -> t.assignedDay.equals(todayShortStr, ignoreCase = true)
-            }
-        }
-    }
-
-    val proposedSlotTasks = remember(activeTasks) {
-        activeTasks.filter { !it.completed && !it.isBenched && it.slotStatus.equals("PROPOSED", ignoreCase = true) }
-    }
-
-    val completedTodayTasks = remember(activeTasks, todayDateStr, todayLocalDate) {
-        activeTasks.filter { t ->
-            if (!t.completed) return@filter false
-            when {
-                t.completedAt > 0L -> {
-                    val doneDate = Instant.ofEpochMilli(t.completedAt)
-                        .atZone(ZoneId.systemDefault()).toLocalDate()
-                    doneDate == todayLocalDate
-                }
-                t.scheduledDate.isNotBlank() -> t.scheduledDate == todayDateStr
-                else -> false
-            }
-        }
-    }
-
-    val benchedTasks = remember(activeTasks) {
-        activeTasks.filter { !it.completed && it.isBenched }
-    }
-
-    val tomorrowTasks = remember(activeTasks, tomorrowDateStr, tomorrowShortName, isTomorrowOffDay, firstOffDayShort) {
-        activeTasks.filter { t ->
-            if (t.isBenched || t.completed) return@filter false
-            when {
-                t.scheduledDate.isNotBlank() -> t.scheduledDate == tomorrowDateStr
-                t.assignedDay.equals("Weekend", ignoreCase = true) ->
-                    isTomorrowOffDay && tomorrowShortName.equals(firstOffDayShort, ignoreCase = true)
-                else -> t.assignedDay.equals(tomorrowShortName, ignoreCase = true)
-            }
-        }
-    }
-
-    // 2. STRICT TODAY & TOMORROW RECURRING CHORES (using unified Planner.isChoreDueForDay)
-    val todayChores = remember(chores, todayShortStr, todayDateStr, isTodayOffDay, firstOffDayShort) {
-        chores.filter { ch ->
-            isChoreActiveForDay(
-                chore = ch,
-                dayShort = todayShortStr,
-                dateIso = todayDateStr,
-                isTargetToday = true,
-                isTargetOffDay = isTodayOffDay,
-                firstOffDayShort = firstOffDayShort
-            )
-        }
-    }
-
-    val completedTodayChores = remember(chores, todayDateStr) {
-        chores.filter { it.lastCompleted.trim() == todayDateStr }
-    }
-
-    val tomorrowChores = remember(chores, tomorrowShortName, tomorrowDateStr, isTomorrowOffDay, firstOffDayShort) {
-        chores.filter { ch ->
-            isChoreActiveForDay(
-                chore = ch,
-                dayShort = tomorrowShortName,
-                dateIso = tomorrowDateStr,
-                isTargetToday = false,
-                isTargetOffDay = isTomorrowOffDay,
-                firstOffDayShort = firstOffDayShort
-            )
-        }
-    }
-
-    // 3. MERGED TODAY & TOMORROW CALENDAR EVENTS (non-work)
-    val todayEvents = remember(
-        calendarEvents,
-        deviceCalendarEvents,
-        todayDateStr,
-        preferences.calendarWorkShiftId,
-        preferences.calendarWorkShiftKeyword
-    ) {
-        repository.getMergedEventsForDate(todayDateStr)
-            .filterNot {
-                SituationCompiler.isWorkShiftEvent(
-                    calendarId = it.calendarId,
-                    title = it.title,
-                    preferences = preferences
-                )
-            }
-    }
-
-    val tomorrowEvents = remember(
-        calendarEvents,
-        deviceCalendarEvents,
-        tomorrowDateStr,
-        preferences.calendarWorkShiftId,
-        preferences.calendarWorkShiftKeyword
-    ) {
-        repository.getMergedEventsForDate(tomorrowDateStr)
-            .filterNot {
-                SituationCompiler.isWorkShiftEvent(
-                    calendarId = it.calendarId,
-                    title = it.title,
-                    preferences = preferences
-                )
-            }
-    }
-
-    val openMealLines = remember(mealPlan) {
-        mealPlan.lines()
-            .map { it.trim() }
-            .filter { it.startsWith("- [ ]") }
-            .map { it.removePrefix("- [ ]").trim() }
-            .filter { it.isNotBlank() }
-    }
-
-    val uncheckedGroceries = remember(storeGroupedGroceries) {
-        storeGroupedGroceries.filter { !it.checked }
-    }
-
-    // Strict Grocery-Day Gating: show ONLY when today's non-work events/tasks mention shopping OR user toggled Grocery Run Today
     val isGroceryRunToggled = groceryRunTodayDate == todayDateStr
-    val isGroceryDayAutoDetected = remember(todayEvents, todayTasks) {
-        todayEvents.any { ev ->
-            GROCERY_DAY_KEYWORDS.containsMatchIn("${ev.title} ${ev.location} ${ev.notes}")
-        } || todayTasks.any { t ->
-            GROCERY_DAY_KEYWORDS.containsMatchIn(t.title)
+
+    val next7EventsByDate = remember(
+        calendarEvents,
+        deviceCalendarEvents,
+        todayLocalDate,
+        preferences.calendarWorkShiftId,
+        preferences.calendarWorkShiftKeyword
+    ) {
+        buildMap {
+            for (offset in 0L..6L) {
+                val iso = todayLocalDate.plusDays(offset).toString()
+                val filtered = repository.getMergedEventsForDate(iso)
+                    .filterNot {
+                        SituationCompiler.isWorkShiftEvent(
+                            calendarId = it.calendarId,
+                            title = it.title,
+                            preferences = preferences
+                        )
+                    }
+                put(iso, filtered)
+            }
         }
     }
-    val showGroceriesTile = isGroceryRunToggled || isGroceryDayAutoDetected
 
-    val upcomingRadar = remember(horizonRadar) {
-        horizonRadar.filter { it.daysOut in 0..30 }
+    val todayEvents = remember(next7EventsByDate, todayDateStr) {
+        next7EventsByDate[todayDateStr].orEmpty()
     }
 
-    var todayBriefing by rememberSaveable { mutableStateOf("Synthesizing daily briefing...") }
-    var tomorrowBriefing by rememberSaveable { mutableStateOf("Synthesizing tomorrow's lookahead...") }
-    var lastStateHash by rememberSaveable { mutableIntStateOf(-1) }
+    val upcomingNextEvents = remember(next7EventsByDate, todayLocalDate, nowMinutesOfDay, is24Hour) {
+        selectTopNextEvents(
+            todayDate = todayLocalDate,
+            nowMinutesOfDay = nowMinutesOfDay,
+            eventsByDate = next7EventsByDate,
+            is24Hour = is24Hour,
+            maxItems = 3,
+            horizonDays = 7
+        )
+    }
+
+    val next7StartIso = remember(todayLocalDate) { todayLocalDate.plusDays(1).toString() }
+    val next7EndIso = remember(todayLocalDate) { todayLocalDate.plusDays(7).toString() }
+
+    val future7Events = remember(next7EventsByDate, todayLocalDate) {
+        (1L..6L).flatMap { offset ->
+            val date = todayLocalDate.plusDays(offset)
+            val label = if (offset == 1L) "Tomorrow" else date.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.US)
+            next7EventsByDate[date.toString()].orEmpty().map { label to it }
+        }
+    }
+
+    val upcomingRadarNext7 = remember(horizonRadar) {
+        horizonRadar.filter { it.daysOut in 1..7 }
+    }
+
+    val upcomingTrackersNext7 = remember(persistentTrackers, next7StartIso, next7EndIso) {
+        persistentTrackers.filter { !it.dismissed && it.targetDate in next7StartIso..next7EndIso }
+    }
+
+    val upcomingTasksNext7 = remember(activeTasks, todayLocalDate) {
+        val seen = mutableSetOf<String>()
+        val collected = mutableListOf<Pair<String, TaskItem>>()
+        for (offset in 1L..7L) {
+            val d = todayLocalDate.plusDays(offset)
+            val iso = d.toString()
+            val short = d.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.US)
+            activeTasks
+                .filter { !it.completed && !it.isBenched && planner.isTaskScheduledForDay(it, short, iso) }
+                .forEach { t ->
+                    val key = t.title.trim().lowercase(Locale.US)
+                    if (key.isNotBlank() && seen.add(key)) {
+                        collected.add(short to t)
+                    }
+                }
+        }
+        collected
+    }
+
+    val todayTasks = remember(activeTasks, todayDateStr, todayShortStr) {
+        activeTasks.filter { !it.completed && !it.isBenched && planner.isTaskScheduledForDay(it, todayShortStr, todayDateStr) }
+    }
+    val todayChores = remember(chores, todayShortStr, todayDateStr, isTodayOffDay) {
+        chores.filter { planner.isChoreDueForDay(it, todayShortStr, todayDateStr, isTargetToday = true, isTargetOffDay = isTodayOffDay) }
+    }
+
+    val nextHighlightLabel = remember(future7Events, upcomingRadarNext7, upcomingTrackersNext7, upcomingTasksNext7) {
+        when {
+            future7Events.isNotEmpty() -> {
+                val (day, ev) = future7Events.first()
+                "${ev.title} ($day)"
+            }
+            upcomingRadarNext7.isNotEmpty() -> {
+                val item = upcomingRadarNext7.first()
+                "${item.title} (in ${item.daysOut}d)"
+            }
+            upcomingTrackersNext7.isNotEmpty() -> upcomingTrackersNext7.first().title
+            upcomingTasksNext7.isNotEmpty() -> {
+                val (day, t) = upcomingTasksNext7.first()
+                "${t.title} ($day)"
+            }
+            else -> null
+        }
+    }
+
+    // 0ms deterministic live Kotlin Daily Brief snapshot (updates synchronously on any task/event edit)
+    val dailyBriefSnapshot = remember(
+        todayDateStr,
+        todayTasks,
+        todayEvents,
+        todayChores,
+        todaySchedule,
+        projectNotes.size,
+        activeTasks.size,
+        calendarEvents.size,
+        deviceCalendarEvents.size,
+        is24Hour,
+        workspaceReloadEpoch
+    ) {
+        DailyBriefEngine.buildDeterministicBrief(
+            dateIso = todayDateStr,
+            todayTasks = todayTasks,
+            todayEvents = todayEvents,
+            todayChores = todayChores,
+            todayShift = todaySchedule,
+            totalNotesCount = projectNotes.size,
+            totalAllTasksCount = activeTasks.size,
+            totalAllEventsCount = calendarEvents.size + deviceCalendarEvents.size,
+            is24Hour = is24Hour
+        )
+    }
+
+    // 0ms disk-cached AI brief keyed by stateHash (survives cold restarts while model warms up)
+    var cachedAiBrief by remember(todayDateStr, workspaceReloadEpoch) {
+        mutableStateOf(DailyBriefEngine.loadCachedAiBrief())
+    }
+    var manualRefreshNonce by remember { mutableIntStateOf(0) }
+    var isSynthesizingBrief by remember { mutableStateOf(false) }
+    var weekAheadSummary by rememberSaveable(workspaceReloadEpoch) { mutableStateOf("") }
+    var lastWeekStateKey by rememberSaveable(workspaceReloadEpoch) { mutableStateOf("") }
+
+    val (rawDisplayedBriefSummary, _) = remember(dailyBriefSnapshot, cachedAiBrief) {
+        DailyBriefEngine.resolveInstantBriefSummary(dailyBriefSnapshot, cachedAiBrief)
+    }
+    val displayedBriefSummary = remember(
+        rawDisplayedBriefSummary,
+        phaseState.phase,
+        clockMinuteBucket,
+        persistentTrackers,
+        todayEvents,
+        todayLocalDate
+    ) {
+        val partitioned = DailyBriefFormatter.partitionMilestones(persistentTrackers, todayLocalDate)
+        val todayBdays = maxOf(
+            partitioned.todayItems.count { DailyBriefFormatter.isBirthdayTitle(it.title) },
+            todayEvents.count { DailyBriefFormatter.isBirthdayTitle(it.title) }
+        )
+        val futureBdays = partitioned.upcomingFutureItems.count {
+            DailyBriefFormatter.isBirthdayTitle(it.title)
+        }
+        DailyBriefFormatter.sanitizeTodayBriefText(
+            rawText = rawDisplayedBriefSummary,
+            phase = phaseState.phase,
+            hourOfDay = cal.get(Calendar.HOUR_OF_DAY),
+            upcomingFutureBirthdayCount = futureBdays,
+            todayBirthdayCount = todayBdays
+        )
+    }
+
+    // Refresh engine state from disk once on mount and kick off warm-up if installed & idle
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            val installed = LlmEngine.refreshEngineStateFromDisk(context)
+            if (installed &&
+                LlmEngine.engineState.value == ModelEngineState.WARMING_UP &&
+                !LlmEngine.isWarmUpActive()
+            ) {
+                LlmEngine.warmUpIfIdle(
+                    context = context,
+                    chatModelName = VaultStorageManager.selectedChatModelName.value
+                        ?: com.example.mark2.core.MarkConfig.DEFAULT_CHAT_MODEL
+                )
+            }
+        }
+    }
+
+    // Debounced AI upgrade: when engineState becomes READY and stateHash changed, upgrade smoothly.
+    // Checking off 5 tasks rapidly cancels prior coroutines during the 2.5s debounce window.
+    LaunchedEffect(
+        dailyBriefSnapshot.stateHash,
+        engineState,
+        manualRefreshNonce,
+        workspaceReloadEpoch
+    ) {
+        if (engineState != ModelEngineState.READY) {
+            isSynthesizingBrief = false
+            return@LaunchedEffect
+        }
+        val isManual = manualRefreshNonce > 0
+        val alreadyFresh = cachedAiBrief?.let {
+            it.dateIso == todayDateStr && it.stateHash == dailyBriefSnapshot.stateHash && it.summary.isNotBlank()
+        } == true
+        if (!isManual && alreadyFresh) return@LaunchedEffect
+        if (!isManual && dailyBriefSnapshot.isBrandNewEmptyUser) return@LaunchedEffect
+
+        if (!isManual) {
+            delay(DailyBriefEngine.AI_UPGRADE_DEBOUNCE_MS)
+        }
+        isSynthesizingBrief = true
+        try {
+            val synthesized = runCatching { planner.generateTodayBriefing() }.getOrDefault("")
+            val cleaned = synthesized.trim()
+            if (cleaned.isNotBlank() && !isRawOfflineModelMessage(cleaned)) {
+                val updatedCache = CachedAiDailyBrief(
+                    dateIso = todayDateStr,
+                    stateHash = dailyBriefSnapshot.stateHash,
+                    summary = cleaned,
+                    generatedAtMs = System.currentTimeMillis()
+                )
+                withContext(Dispatchers.IO) {
+                    DailyBriefEngine.saveCachedAiBrief(updatedCache)
+                }
+                cachedAiBrief = updatedCache
+            }
+        } finally {
+            isSynthesizingBrief = false
+        }
+    }
 
     LaunchedEffect(
-        phaseState.phase,
         todayDateStr,
-        todayShift,
-        tomorrowShift,
-        todayTasks.size,
-        todayChores.size,
-        todayEvents.size,
-        tomorrowTasks.size,
-        tomorrowChores.size,
-        tomorrowEvents.size
+        future7Events.size,
+        upcomingRadarNext7.size,
+        upcomingTrackersNext7.size,
+        upcomingTasksNext7.size,
+        engineState,
+        workspaceReloadEpoch
     ) {
-        val currentHash = Objects.hash(
-            phaseState.phase,
-            todayDateStr,
-            todayShift,
-            tomorrowShift,
-            todayTasks.size,
-            todayChores.size,
-            todayEvents.size,
-            tomorrowTasks.size,
-            tomorrowChores.size,
-            tomorrowEvents.size
-        )
-        if (lastStateHash == -1 || lastStateHash != currentHash) {
-            lastStateHash = currentHash
-            scope.launch {
-                todayBriefing = runCatching { planner.generateTodayBriefing() }
-                    .getOrDefault("Ready for $todayShortStr.")
-            }
-            scope.launch {
-                tomorrowBriefing = runCatching { planner.generateTomorrowBriefing() }
-                    .getOrDefault("Looking ahead to $tomorrowFullName.")
-            }
-        }
-    }
-
-    LaunchedEffect(todayBoardManifest?.dateIso, todayDateStr) {
-        if (todayBoardManifest == null || todayBoardManifest?.dateIso != todayDateStr) {
-            withContext(Dispatchers.IO) {
-                val seeded = SituationCompiler.buildDeterministicManifest(repository, todayLocalDate)
-                repository.saveTodayBoardManifest(seeded)
+        val weekKey = "$todayDateStr|${future7Events.size}|${upcomingRadarNext7.size}|${upcomingTrackersNext7.size}|${upcomingTasksNext7.size}|$engineState"
+        if (lastWeekStateKey != weekKey) {
+            lastWeekStateKey = weekKey
+            if (engineState == ModelEngineState.READY) {
+                weekAheadSummary = runCatching { planner.generateWeekAheadSummary() }
+                    .getOrDefault("")
+            } else {
+                weekAheadSummary = ""
             }
         }
     }
 
     val eyebrowText = if (phaseState.isSpilloverFromYesterday) {
-        "${phaseState.phaseBadgeLabel} • ${phaseState.logicalDayShort.uppercase(Locale.US)} SPILLOVER"
+        "${phaseState.phaseBadgeLabel} · ${phaseState.logicalDayShort.uppercase(Locale.US)} SPILLOVER"
     } else {
-        "${phaseState.phaseBadgeLabel} • ${todayShortStr.uppercase(Locale.US)} ($todayDateStr)"
+        "${phaseState.phaseBadgeLabel} · ${todayShortStr.uppercase(Locale.US)}, $todayMonthShort ${todayLocalDate.dayOfMonth}"
     }
     val eyebrowColor = when {
         phaseState.isSpilloverFromYesterday -> colors.accentViolet
@@ -432,11 +698,11 @@ fun TodayOverviewPane(
         else -> if (colors.isDark) colors.accentCyan else colors.accentTelemetry
     }
     val pillText = when {
-        phaseState.isSpilloverFromYesterday -> "⚡ ${phaseState.activeShiftText} (${phaseState.logicalDayShort})"
-        isTodayOffDay && isTodayOverride -> "🌱 Off (Override)"
-        isTodayOffDay -> "🌱 Off Day"
-        isTodayOverride -> "★ Shift: $todayShift"
-        else -> "⚡ Shift: $todayShift"
+        phaseState.isSpilloverFromYesterday -> "${phaseState.activeShiftText} (${phaseState.logicalDayShort})"
+        isTodayOffDay && isTodayOverride -> "Open Day (Updated)"
+        isTodayOffDay -> "Open Day"
+        isTodayOverride -> "Updated: $todaySchedule"
+        else -> todaySchedule
     }
     val pillAccent = when {
         phaseState.isSpilloverFromYesterday -> colors.accentViolet
@@ -445,376 +711,282 @@ fun TodayOverviewPane(
         else -> if (colors.isDark) colors.accentViolet else colors.accentPrimary
     }
 
+    val resolvedWeekSummary = remember(
+        weekAheadSummary,
+        future7Events.size,
+        upcomingRadarNext7.size,
+        upcomingTrackersNext7.size,
+        upcomingTasksNext7.size,
+        nextHighlightLabel
+    ) {
+        sanitizeWeekAheadSummary(
+            raw = weekAheadSummary,
+            upcomingEventCount = future7Events.size,
+            upcomingMilestoneCount = upcomingRadarNext7.size + upcomingTrackersNext7.size,
+            upcomingTaskCount = upcomingTasksNext7.size,
+            nextHighlightLabel = nextHighlightLabel
+        )
+    }
+
+    val allUpcomingEventsForPopup = remember(next7EventsByDate, todayLocalDate, is24Hour) {
+        selectTopNextEvents(
+            todayDate = todayLocalDate,
+            nowMinutesOfDay = 0,
+            eventsByDate = next7EventsByDate,
+            is24Hour = is24Hour,
+            maxItems = 20,
+            horizonDays = 7
+        )
+    }
+
     Box(modifier = modifier.fillMaxSize()) {
-        Column(
-            modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.SpaceBetween
-        ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Minimalist front page: Greeting + AI Brief + Top Next Events, with open breathing room below
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
+                    .then(
+                        if (hazeState != null) {
+                            Modifier.hazeSource(
+                                state = hazeState,
+                                zIndex = MarkHazeLayers.SCROLL_CONTENT_Z,
+                                key = "today_scroll"
+                            )
+                        } else {
+                            Modifier
+                        }
+                    )
                     .verticalScroll(rememberScrollState())
-                    .padding(vertical = 14.dp),
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                // --- HEADER (Eyebrow + Shift Pill + Overflow Switch) ---
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                // --- CARD 1: GREETING CARD + AI-GENERATED DAILY BRIEF ---
+                MarkGlassCard(
+                    cornerRadius = 22.dp,
+                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = eyebrowText,
-                        color = eyebrowColor,
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 1.0.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f).padding(end = 8.dp)
-                    )
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Surface(
-                            color = pillAccent.copy(alpha = if (colors.isDark) 0.20f else 0.12f),
-                            shape = RoundedCornerShape(50),
-                            border = BorderStroke(1.dp, pillAccent.copy(alpha = if (colors.isDark) 0.62f else 0.38f))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = pillText,
-                                color = if (colors.isDark) colors.inkPrimary else pillAccent,
+                                text = eyebrowText,
+                                color = eyebrowColor,
                                 fontSize = 10.5.sp,
-                                fontWeight = FontWeight.Bold,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 1.0.sp,
                                 maxLines = 1,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                            )
-                        }
-
-                        Box {
-                            Surface(
-                                color = colors.glassRow,
-                                shape = CircleShape,
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (isGroceryRunToggled) colors.accentEmerald else colors.borderSubtle
-                                ),
+                                overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier
-                                    .size(28.dp)
-                                    .tactilePressScale()
-                                    .clickable { showOverflowMenu = true }
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Text(
-                                        text = "⋯",
-                                        color = if (isGroceryRunToggled) colors.accentEmerald else colors.inkPrimary,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
-                            DropdownMenu(
-                                expanded = showOverflowMenu,
-                                onDismissRequest = { showOverflowMenu = false }
-                            ) {
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            text = if (isGroceryRunToggled) "✓ Grocery Run Today (ON)" else "🛒 Grocery Run Today (OFF)",
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                    },
-                                    onClick = {
-                                        repository.setGroceryRunToday(todayDateStr, !isGroceryRunToggled)
-                                        showOverflowMenu = false
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(if (isRefreshingBoard) "↻ Refreshing Board…" else "↻ Refresh Today Focus")
-                                    },
-                                    enabled = !isRefreshingBoard,
-                                    onClick = {
-                                        showOverflowMenu = false
-                                        isRefreshingBoard = true
-                                        scope.launch {
-                                            try {
-                                                withContext(Dispatchers.IO) {
-                                                    SituationCompiler.compileAndSaveTodayBoardManifest(repository, todayLocalDate)
-                                                }
-                                            } finally {
-                                                isRefreshingBoard = false
-                                            }
-                                        }
-                                    }
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // --- GREETING & CONCISE DAILY SUMMARY ---
-                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    Text(
-                        text = greeting,
-                        color = colors.inkPrimary,
-                        fontSize = 28.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        maxLines = 2,
-                        lineHeight = 32.sp,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null
-                            ) {
-                                if (greetingPool.size > 1) {
-                                    greetingCycleOffset = (greetingCycleOffset + 1) % greetingPool.size
-                                }
-                            }
-                    )
-                    Text(
-                        text = todayBriefing,
-                        color = colors.inkSecondary,
-                        fontSize = 13.5.sp,
-                        lineHeight = 19.sp
-                    )
-                }
-
-                // --- COMPACT FOCUS BANNER (2x1 Hero Pill) ---
-                val activeManifest = todayBoardManifest?.takeIf { it.dateIso == todayDateStr }
-                val isLlgSource = activeManifest?.source == "llguidance"
-                val manifestHeadline = activeManifest?.headline?.trim().orEmpty()
-                    .ifBlank { "Focus board synced for $todayShortStr." }
-                val heroShape = RoundedCornerShape(16.dp)
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(heroShape)
-                        .background(
-                            Brush.linearGradient(
-                                colors = listOf(colors.heroGradientStart, colors.heroGradientEnd)
+                                    .weight(1f)
+                                    .padding(end = 8.dp)
                             )
-                        )
-                        .padding(1.dp)
-                ) {
-                    Surface(
-                        color = Color.Transparent,
-                        shape = heroShape,
-                        border = BorderStroke(1.dp, colors.heroBorder),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 11.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(
-                                modifier = Modifier.weight(1f).padding(end = 10.dp),
-                                verticalArrangement = Arrangement.spacedBy(3.dp)
-                            ) {
-                                Text(
-                                    text = if (isLlgSource) "✦ TODAY'S FOCUS" else "◈ TODAY'S FOCUS",
-                                    color = colors.heroInkMuted,
-                                    fontSize = 9.5.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    letterSpacing = 1.sp
-                                )
-                                Text(
-                                    text = manifestHeadline,
-                                    color = colors.heroInk,
-                                    fontSize = 14.sp,
-                                    lineHeight = 19.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            Surface(
-                                color = colors.heroBadgeBg,
-                                shape = RoundedCornerShape(50),
-                                border = BorderStroke(1.dp, colors.heroBorder),
-                                modifier = Modifier
-                                    .tactilePressScale()
-                                    .clickable(enabled = !isRefreshingBoard) {
-                                        isRefreshingBoard = true
-                                        scope.launch {
-                                            try {
-                                                withContext(Dispatchers.IO) {
-                                                    SituationCompiler.compileAndSaveTodayBoardManifest(repository, todayLocalDate)
-                                                }
-                                            } finally {
-                                                isRefreshingBoard = false
-                                            }
-                                        }
-                                    }
-                            ) {
-                                Text(
-                                    text = if (isRefreshingBoard) "…" else "↻",
-                                    color = colors.heroInk,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                                )
-                            }
-                        }
-                    }
-                }
 
-                // =========================================================================
-                // BRIEFINGS & COUNTDOWNS STRIP (Station Sitrep Bus + Persistent Trackers)
-                // =========================================================================
-                val activeDeltaSitreps = remember(stationSitreps, todayDateStr) {
-                    stationSitreps.filter { it.kind == "NEW_DELTA" && it.forDate == todayDateStr }
-                        .sortedByDescending { it.priority }
-                }
-                val activeCountdowns = remember(persistentTrackers, todayDateStr) {
-                    persistentTrackers.filter { !it.dismissed && it.targetDate.isNotBlank() && it.targetDate >= todayDateStr }
-                        .sortedBy { it.targetDate }
-                }
-
-                // Collapse empty Briefings & Countdowns into a compact single-row glass strip until earned
-                if (activeCountdowns.isEmpty() && activeDeltaSitreps.isEmpty()) {
-                    Surface(
-                        color = colors.glassRow,
-                        shape = RoundedCornerShape(16.dp),
-                        border = BorderStroke(1.dp, colors.borderSubtle),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { activePopup = TodayBentoPopup.COUNTDOWNS }
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
                             Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.weight(1f).padding(end = 8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = "BRIEFINGS & COUNTDOWNS",
-                                    color = colors.accentViolet,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    letterSpacing = 1.sp,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                                Text(
-                                    text = "· Quiet",
-                                    color = colors.inkMuted,
-                                    fontSize = 11.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            Surface(
-                                color = colors.accentViolet.copy(alpha = if (colors.isDark) 0.18f else 0.12f),
-                                shape = RoundedCornerShape(50),
-                                border = BorderStroke(1.dp, colors.accentViolet.copy(alpha = 0.45f)),
-                                modifier = Modifier
-                                    .tactilePressScale()
-                                    .clickable { activePopup = TodayBentoPopup.COUNTDOWNS }
-                            ) {
-                                Text(
-                                    text = "+ Countdown",
-                                    color = colors.accentViolet,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
-                                )
+                                if (!isTodayOffDay || isTodayOverride) {
+                                    Surface(
+                                        color = pillAccent.copy(alpha = if (colors.isDark) 0.20f else 0.12f),
+                                        shape = RoundedCornerShape(50),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            pillAccent.copy(alpha = if (colors.isDark) 0.62f else 0.38f)
+                                        )
+                                    ) {
+                                        Text(
+                                            text = pillText,
+                                            color = if (colors.isDark) colors.inkPrimary else pillAccent,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+
+                                Box {
+                                    Surface(
+                                        color = colors.glassRow,
+                                        shape = CircleShape,
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (isGroceryRunToggled) colors.accentEmerald else colors.borderSubtle
+                                        ),
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .tactilePressScale()
+                                            .clickable { showOverflowMenu = true }
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Text(
+                                                text = "⋯",
+                                                color = if (isGroceryRunToggled) colors.accentEmerald else colors.inkPrimary,
+                                                fontSize = 14.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                    DropdownMenu(
+                                        expanded = showOverflowMenu,
+                                        onDismissRequest = { showOverflowMenu = false }
+                                    ) {
+                                        DropdownMenuItem(
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = MarkIcons.Plus,
+                                                    contentDescription = null,
+                                                    tint = MarkBrandPalette.BrandOrange,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            },
+                                            text = {
+                                                Text(
+                                                    text = "Add a Habit",
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                            },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                editingHabit = null
+                                                showHabitScheduleDialog = true
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.ShoppingCart,
+                                                    contentDescription = null,
+                                                    tint = if (isGroceryRunToggled) colors.accentEmerald else colors.inkPrimary,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            },
+                                            text = {
+                                                Text(
+                                                    text = if (isGroceryRunToggled) "Grocery Run Today (On)" else "Grocery Run Today (Off)",
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                            },
+                                            onClick = {
+                                                repository.setGroceryRunToday(todayDateStr, !isGroceryRunToggled)
+                                                showOverflowMenu = false
+                                            }
+                                        )
+                                    }
+                                }
                             }
                         }
-                    }
-                } else {
-                    Surface(
-                        color = colors.glassRow,
-                        shape = RoundedCornerShape(16.dp),
-                        border = BorderStroke(1.dp, colors.borderSubtle),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
+
+                        Text(
+                            text = greeting,
+                            color = colors.inkPrimary,
+                            fontSize = 26.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            maxLines = 2,
+                            lineHeight = 30.sp,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null
+                                ) {
+                                    if (greetingPool.size > 1) {
+                                        greetingCycleOffset = (greetingCycleOffset + 1) % greetingPool.size
+                                    }
+                                }
+                        )
+
+                        HorizontalDivider(
+                            color = colors.borderSubtle.copy(alpha = 0.55f),
+                            thickness = 0.75.dp
+                        )
+
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = "BRIEFINGS & COUNTDOWNS",
-                                    color = colors.accentViolet,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    letterSpacing = 1.sp
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    MarkGlyphIcon(
+                                        tint = MarkBrandPalette.BrandOrange,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Text(
+                                        text = "DAILY BRIEF",
+                                        color = colors.accentPrimary,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        letterSpacing = 1.0.sp
+                                    )
+                                }
+
                                 Surface(
-                                    color = colors.accentViolet.copy(alpha = if (colors.isDark) 0.18f else 0.12f),
+                                    color = colors.glassRow,
                                     shape = RoundedCornerShape(50),
-                                    border = BorderStroke(1.dp, colors.accentViolet.copy(alpha = 0.45f)),
+                                    border = BorderStroke(1.dp, colors.borderSubtle),
                                     modifier = Modifier
-                                        .tactilePressScale()
-                                        .clickable { activePopup = TodayBentoPopup.COUNTDOWNS }
+                                        .tactilePressScale(enabled = !isSynthesizingBrief)
+                                        .clickable(enabled = !isSynthesizingBrief) {
+                                            when (engineState) {
+                                                ModelEngineState.READY -> manualRefreshNonce += 1
+                                                ModelEngineState.NO_MODEL_INSTALLED -> onOpenMarksBrain()
+                                                ModelEngineState.WARMING_UP -> {
+                                                    cachedAiBrief = DailyBriefEngine.loadCachedAiBrief()
+                                                }
+                                                ModelEngineState.ERROR -> {
+                                                    scope.launch(Dispatchers.IO) {
+                                                        LlmEngine.retryLoadModels(context)
+                                                    }
+                                                }
+                                            }
+                                        }
                                 ) {
                                     Text(
-                                        text = if (activeCountdowns.isEmpty()) "+ Countdown" else "${activeCountdowns.size} Tracked ↗",
-                                        color = colors.accentViolet,
-                                        fontSize = 10.sp,
+                                        text = if (isSynthesizingBrief) "Refreshing…" else "↻ Refresh",
+                                        color = colors.inkSecondary,
+                                        fontSize = 9.5.sp,
                                         fontWeight = FontWeight.Bold,
                                         maxLines = 1,
-                                        softWrap = false,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                                     )
                                 }
                             }
 
-                            if (activeCountdowns.isNotEmpty()) {
+                            if (dailyBriefSnapshot.priorityPills.isNotEmpty()) {
                                 FlowRow(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    activeCountdowns.take(5).forEach { tracker ->
-                                        val daysLeft = runCatching {
-                                            ChronoUnit.DAYS.between(todayLocalDate, LocalDate.parse(tracker.targetDate)).toInt()
-                                        }.getOrDefault(0)
-                                        val badgeText = when {
-                                            daysLeft <= 0 -> "Today"
-                                            daysLeft == 1 -> "Tomorrow"
-                                            else -> "In ${daysLeft}d"
-                                        }
-                                        val chipColor = when {
-                                            daysLeft <= 1 -> colors.accentCoral
-                                            daysLeft <= 4 -> colors.accentAmber
-                                            else -> colors.accentViolet
+                                    dailyBriefSnapshot.priorityPills.forEach { pill ->
+                                        val pillColor = when (pill.kind) {
+                                            DailyBriefPillKind.URGENT_TASK -> MarkBrandPalette.BrandOrange
+                                            DailyBriefPillKind.EVENT -> colors.accentAmber
+                                            DailyBriefPillKind.TASK -> colors.accentPrimary
+                                            DailyBriefPillKind.CHORE -> colors.accentEmerald
                                         }
                                         Surface(
-                                            color = chipColor.copy(alpha = if (colors.isDark) 0.16f else 0.10f),
+                                            color = pillColor.copy(alpha = if (colors.isDark) 0.18f else 0.11f),
                                             shape = RoundedCornerShape(50),
-                                            border = BorderStroke(1.dp, chipColor.copy(alpha = 0.50f)),
-                                            modifier = Modifier
-                                                .heightIn(min = 26.dp)
-                                                .tactilePressScale()
-                                                .clickable { activePopup = TodayBentoPopup.COUNTDOWNS }
+                                            border = BorderStroke(1.dp, pillColor.copy(alpha = 0.42f))
                                         ) {
                                             Text(
-                                                text = "$badgeText · ${tracker.title}",
-                                                color = colors.inkPrimary,
-                                                fontSize = 11.sp,
+                                                text = pill.label,
+                                                color = if (colors.isDark) colors.inkPrimary else pillColor,
+                                                fontSize = 10.5.sp,
                                                 fontWeight = FontWeight.SemiBold,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
@@ -825,260 +997,129 @@ fun TodayOverviewPane(
                                 }
                             }
 
-                            if (activeDeltaSitreps.isNotEmpty()) {
-                                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                                    activeDeltaSitreps.take(4).forEach { sitrep ->
-                                        val isOdysseusBrief = sitrep.station.equals("ODYSSEUS", ignoreCase = true) &&
-                                            sitrep.sourceRef.isNotBlank()
-                                        val stationColor = when (sitrep.station.uppercase(Locale.US)) {
-                                            "ODYSSEUS" -> colors.accentCyan
-                                            "COACH" -> colors.accentEmerald
-                                            "SOUS_CHEF" -> colors.accentAmber
-                                            else -> colors.accentPrimary
-                                        }
+                            AnimatedContent(
+                                targetState = displayedBriefSummary,
+                                transitionSpec = {
+                                    if (reducedMotion) {
+                                        fadeIn(tween(1)) togetherWith fadeOut(tween(1))
+                                    } else {
+                                        fadeIn(tween(MarkMotionTokens.ENTER_MS, easing = FastOutSlowInEasing)) togetherWith
+                                            fadeOut(tween(MarkMotionTokens.EXIT_MS, easing = FastOutSlowInEasing))
+                                    }
+                                },
+                                label = "daily_brief_summary"
+                            ) { summaryText ->
+                                Text(
+                                    text = summaryText,
+                                    color = colors.inkSecondary,
+                                    fontSize = 13.5.sp,
+                                    lineHeight = 19.5.sp
+                                )
+                            }
+
+                            val statusBanner = LlmEngine.statusBannerLabel(engineState)
+                            if (statusBanner != null) {
+                                when (engineState) {
+                                    ModelEngineState.NO_MODEL_INSTALLED -> {
                                         Surface(
-                                            color = colors.glassCard,
-                                            shape = RoundedCornerShape(10.dp),
-                                            border = BorderStroke(1.dp, stationColor.copy(alpha = 0.35f)),
+                                            color = colors.glassRow,
+                                            shape = RoundedCornerShape(50),
+                                            border = BorderStroke(1.dp, colors.accentAmber.copy(alpha = 0.45f)),
                                             modifier = Modifier
-                                                .fillMaxWidth()
+                                                .tactilePressScale()
+                                                .clickable { onOpenMarksBrain() }
+                                        ) {
+                                            Text(
+                                                text = statusBanner,
+                                                color = colors.accentAmber,
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                    }
+                                    ModelEngineState.WARMING_UP -> {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                            modifier = Modifier
+                                                .clickable { onOpenMarksBrain() }
+                                                .padding(top = 2.dp)
+                                        ) {
+                                            CircularProgressIndicator(
+                                                strokeWidth = 1.6.dp,
+                                                color = colors.accentCyan,
+                                                modifier = Modifier.size(12.dp)
+                                            )
+                                            Text(
+                                                text = statusBanner,
+                                                color = colors.inkMuted,
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                        }
+                                    }
+                                    ModelEngineState.ERROR -> {
+                                        Surface(
+                                            color = colors.accentCoral.copy(alpha = if (colors.isDark) 0.16f else 0.10f),
+                                            shape = RoundedCornerShape(50),
+                                            border = BorderStroke(1.dp, colors.accentCoral.copy(alpha = 0.55f)),
+                                            modifier = Modifier
+                                                .tactilePressScale()
                                                 .clickable {
-                                                    if (isOdysseusBrief) {
-                                                        onOpenVaultFile(sitrep.sourceRef)
-                                                    } else {
-                                                        onOpenStationChat(MarkStation.fromId(sitrep.station))
+                                                    scope.launch(Dispatchers.IO) {
+                                                        LlmEngine.retryLoadModels(context)
                                                     }
                                                 }
                                         ) {
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                                                    Text(
-                                                        text = "${sitrep.station} • ${sitrep.headline}",
-                                                        color = colors.inkPrimary,
-                                                        fontSize = 11.5.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
-                                                    if (sitrep.summary.isNotBlank()) {
-                                                        Text(
-                                                            text = sitrep.summary,
-                                                            color = colors.inkSecondary,
-                                                            fontSize = 10.5.sp,
-                                                            maxLines = 1,
-                                                            overflow = TextOverflow.Ellipsis
-                                                        )
-                                                    }
-                                                }
-                                                Text(
-                                                    text = if (isOdysseusBrief) "Read ↗" else "↗",
-                                                    color = stationColor,
-                                                    fontSize = 10.5.sp,
-                                                    fontWeight = FontWeight.ExtraBold
-                                                )
-                                            }
+                                            Text(
+                                                text = engineErrorMessage?.takeIf { it.isNotBlank() }?.let { "Couldn't wake up · Retry" }
+                                                    ?: statusBanner,
+                                                color = colors.accentCoral,
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                            )
                                         }
                                     }
+                                    ModelEngineState.READY -> Unit
                                 }
                             }
                         }
                     }
                 }
 
-                // =========================================================================
-                // MODULAR CONTROL-CENTER BENTO GRID (2-Column 1x1 Tiles + 2x1 Wide Pills)
-                // =========================================================================
-
-                // 1. TODAY-ONLY HABIT QUICK TILES (1-Tap Toggle + Confirmation Pulse)
-                if (habits.isNotEmpty()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        val loggedTodayCount = habits.count { h ->
-                            h.daysLogged.any { it.equals(todayShortStr, ignoreCase = true) }
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "TODAY'S HABITS",
-                                color = colors.inkMuted,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                letterSpacing = 1.sp
-                            )
-                            Text(
-                                text = "$loggedTodayCount/${habits.size} today",
-                                color = if (loggedTodayCount == habits.size) colors.accentEmerald else colors.inkMuted,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-
-                        habits.chunked(2).forEach { pair ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                pair.forEach { habit ->
-                                    val isDoneToday = habit.daysLogged.any {
-                                        it.equals(todayShortStr, ignoreCase = true)
-                                    }
-                                    TodayHabitQuickTile(
-                                        habit = habit,
-                                        isDoneToday = isDoneToday,
-                                        onToggle = {
-                                            repository.toggleHabitDay(habit.name, todayShortStr)
-                                        },
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
-                                if (pair.size == 1) {
-                                    Spacer(modifier = Modifier.weight(1f))
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 2. DENSITY-ADAPTIVE ACTION LIST WIDE PILL (Inline checkboxes for 1–3 items; compact summary for 4+)
-                val totalOpenActions = todayTasks.size + todayChores.size
-                val actionHeadlines = remember(todayTasks, todayChores) {
-                    (todayTasks.map { it.title } + todayChores.map { "🔁 ${it.title}" }).take(3)
-                }
-                val proposedToday = remember(todayTasks, proposedSlotTasks) {
-                    (todayTasks.filter { it.slotStatus.equals("PROPOSED", true) } + proposedSlotTasks)
-                        .distinctBy { it.title to it.scheduledDate }
-                }
-                val actionAccent = if (colors.isDark) colors.accentCyan else colors.accentTelemetry
-                val showRadarTile = upcomingRadar.isNotEmpty()
-                val visibleTodayCards = remember(showRadarTile, showGroceriesTile) {
-                    buildList {
-                        add(TodayCardId.ACTIONS)
-                        add(TodayCardId.SCHEDULE)
-                        add(TodayCardId.MEALS)
-                        if (showRadarTile) add(TodayCardId.RADAR)
-                        if (showGroceriesTile) add(TodayCardId.GROCERIES)
-                    }
-                }
-                val boardSignals = remember(
-                    totalOpenActions,
-                    todayEvents.size,
-                    openMealLines.size,
-                    uncheckedGroceries.size,
-                    upcomingRadar.size,
-                    isTodayOffDay
-                ) {
-                    BoardLiveSignals(
-                        openActionCount = totalOpenActions,
-                        todayEventCount = todayEvents.size,
-                        plannedMealCount = openMealLines.size,
-                        uncheckedGroceryCount = uncheckedGroceries.size,
-                        upcomingRadarCount = upcomingRadar.size,
-                        isWorkday = !isTodayOffDay
-                    )
-                }
-                var relevanceState by remember { mutableStateOf(RelevanceStateData()) }
-                var embeddingSimilarities by remember { mutableStateOf<Map<TodayCardId, Float>>(emptyMap()) }
-                LaunchedEffect(phaseState.phase, visibleTodayCards, boardSignals) {
-                    val loaded = withContext(Dispatchers.IO) { RelevanceScorer.loadState() }
-                    relevanceState = loaded
-                    val sims = withContext(Dispatchers.IO) {
-                        RelevanceScorer.computeEmbeddingSimilarities(phaseState.phase, boardSignals)
-                    }
-                    embeddingSimilarities = sims
-                }
-                val boardSnapshot = remember(
-                    phaseState.phase,
-                    visibleTodayCards,
-                    boardSignals,
-                    relevanceState,
-                    embeddingSimilarities
-                ) {
-                    RelevanceScorer.computeTodayBoardSnapshot(
-                        phase = phaseState.phase,
-                        visibleCards = visibleTodayCards,
-                        signals = boardSignals,
-                        state = relevanceState,
-                        embeddingSimilarities = embeddingSimilarities
-                    )
-                }
-                LaunchedEffect(boardSnapshot.spotlightCardId, boardSnapshot.reorderedFromPrevious) {
-                    if (boardSnapshot.reorderedFromPrevious || relevanceState.lastSpotlightCard != boardSnapshot.spotlightCardId.name) {
-                        withContext(Dispatchers.IO) {
-                            RelevanceScorer.saveBoardOrder(
-                                orderedCards = boardSnapshot.orderedCards.map { it.cardId },
-                                spotlightCardId = boardSnapshot.spotlightCardId
-                            )
-                        }
-                    }
-                }
-                val onOpenBentoCard: (TodayCardId, TodayBentoPopup) -> Unit = { cardId, popup ->
-                    activePopup = popup
-                    scope.launch(Dispatchers.IO) {
-                        val updated = RelevanceScorer.recordInteraction(cardId.name)
-                        withContext(Dispatchers.Main) {
-                            relevanceState = updated
-                        }
-                    }
-                }
-                val spotlightCard = boardSnapshot.spotlightCardId
-                val isActionsSpotlight = spotlightCard == TodayCardId.ACTIONS
-
-                Surface(
-                    color = colors.glassRow,
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(
-                        if (isActionsSpotlight) 1.6.dp else 1.dp,
-                        if (isActionsSpotlight) actionAccent.copy(alpha = 0.78f) else colors.borderSubtle
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onOpenBentoCard(TodayCardId.ACTIONS, TodayBentoPopup.ACTIONS) }
+                // --- CARD 2: TOP NEXT EVENTS ---
+                MarkGlassCard(
+                    cornerRadius = 18.dp,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 13.dp),
+                    onClick = { showSchedulePopup = true },
+                    modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "ACTION LIST",
-                                    color = actionAccent,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    letterSpacing = 1.sp
-                                )
-                                if (isActionsSpotlight) {
-                                    CoSSpotlightChip(accentColor = actionAccent)
-                                }
-                            }
+                            Text(
+                                text = "UP NEXT",
+                                color = colors.accentAmber,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 1.0.sp
+                            )
                             Surface(
-                                color = actionAccent.copy(alpha = if (colors.isDark) 0.18f else 0.12f),
+                                color = colors.accentAmber.copy(alpha = if (colors.isDark) 0.16f else 0.10f),
                                 shape = RoundedCornerShape(50),
-                                border = BorderStroke(1.dp, actionAccent.copy(alpha = 0.42f)),
-                                modifier = Modifier
-                                    .tactilePressScale()
-                                    .clickable { onOpenBentoCard(TodayCardId.ACTIONS, TodayBentoPopup.ACTIONS) }
+                                border = BorderStroke(1.dp, colors.accentAmber.copy(alpha = 0.38f))
                             ) {
                                 Text(
-                                    text = if (totalOpenActions == 0) "+ Add ↗" else "${todayTasks.size}T • ${todayChores.size}C ↗",
-                                    color = actionAccent,
+                                    text = "Schedule ↗",
+                                    color = colors.accentAmber,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1,
@@ -1088,322 +1129,146 @@ fun TodayOverviewPane(
                             }
                         }
 
-                        when {
-                            totalOpenActions == 0 -> {
-                                Text(
-                                    text = if (completedTodayTasks.isNotEmpty() || completedTodayChores.isNotEmpty()) {
-                                        "${completedTodayTasks.size + completedTodayChores.size} completed today — tap to review"
-                                    } else if (isTodayOffDay) {
-                                        "No open actions for $todayShortStr."
-                                    } else {
-                                        "Workday board clear — focus on your shift."
-                                    },
-                                    color = colors.inkSecondary,
-                                    fontSize = 12.5.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            totalOpenActions in 1..3 -> {
-                                // Density-adaptive inline 1-tap checkboxes right on Today Overview
-                                todayTasks.forEach { task ->
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Checkbox(
-                                            checked = task.completed,
-                                            onCheckedChange = { repository.completeTask(task) },
-                                            colors = CheckboxDefaults.colors(
-                                                checkedColor = colors.accentPrimary,
-                                                uncheckedColor = colors.inkSecondary
-                                            ),
-                                            modifier = Modifier.size(26.dp)
-                                        )
-                                        Text(
-                                            text = task.title,
-                                            color = colors.inkPrimary,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        if (task.slotStatus.equals("PROPOSED", ignoreCase = true)) {
-                                            Surface(
-                                                color = colors.accentAmber.copy(alpha = 0.18f),
-                                                shape = RoundedCornerShape(50),
-                                                border = BorderStroke(1.dp, colors.accentAmber)
-                                            ) {
-                                                Text(
-                                                    text = "PROPOSED",
-                                                    color = colors.accentAmber,
-                                                    fontSize = 9.sp,
-                                                    fontWeight = FontWeight.ExtraBold,
-                                                    maxLines = 1,
-                                                    softWrap = false,
-                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                                todayChores.forEach { chore ->
-                                    val doneToday = chore.lastCompleted.trim() == todayDateStr
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Checkbox(
-                                            checked = doneToday,
-                                            onCheckedChange = { repository.toggleChoreCompletion(chore, completed = !doneToday) },
-                                            colors = CheckboxDefaults.colors(
-                                                checkedColor = colors.accentEmerald,
-                                                uncheckedColor = colors.inkSecondary
-                                            ),
-                                            modifier = Modifier.size(26.dp)
-                                        )
-                                        Text(
-                                            text = "🔁 ${chore.title}",
-                                            color = colors.inkPrimary,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                    }
-                                }
-                            }
-                            else -> {
-                                // Compact summary preview for 4+ open items
-                                actionHeadlines.forEach { line ->
-                                    Text(
-                                        text = "• $line",
-                                        color = colors.inkPrimary,
-                                        fontSize = 12.5.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                Text(
-                                    text = "Tap to expand all ($totalOpenActions) ↗",
-                                    color = actionAccent,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-
-                        if (proposedToday.isNotEmpty()) {
-                            Spacer(modifier = Modifier.height(2.dp))
-                            val firstProposed = proposedToday.first()
-                            ProposedSlotCompactStrip(
-                                task = firstProposed,
-                                extraCount = (proposedToday.size - 1).coerceAtLeast(0),
-                                onApprove = { repository.approveTaskSlot(firstProposed.title) },
-                                onMove = { newDay -> repository.moveTaskSlot(firstProposed.title, newDay) }
+                        if (upcomingNextEvents.isEmpty()) {
+                            Text(
+                                text = "No upcoming events on your calendar.",
+                                color = colors.inkSecondary,
+                                fontSize = 13.sp,
+                                lineHeight = 18.sp
                             )
-                        }
-                    }
-                }
-
-                // 3. SCHEDULE (1x1) + MEALS (1x1) BENTO PAIR
-                val scheduleHeadlines = remember(todayEvents, todayShift, isTodayOffDay) {
-                    if (todayEvents.isNotEmpty()) {
-                        todayEvents.take(2).map { ev ->
-                            val t = if (ev.allDay) "All-day" else ev.startTime
-                            "$t · ${ev.title}"
-                        }
-                    } else {
-                        listOf(if (isTodayOffDay) "Open off-day" else "Shift: $todayShift")
-                    }
-                }
-                val mealHeadlines = remember(openMealLines) {
-                    if (openMealLines.isNotEmpty()) {
-                        openMealLines.take(2)
-                    } else {
-                        listOf("No meals staged yet")
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    BentoSquareTile(
-                        eyebrow = "SCHEDULE",
-                        metric = if (todayEvents.isEmpty()) (if (isTodayOffDay) "Off" else "Shift") else "${todayEvents.size}",
-                        metricSub = if (todayEvents.isEmpty()) {
-                            if (isTodayOffDay) "No events" else todayShift
                         } else {
-                            if (todayEvents.size == 1) "event" else "events"
-                        },
-                        accentColor = colors.accentAmber,
-                        headlines = scheduleHeadlines,
-                        isSpotlight = spotlightCard == TodayCardId.SCHEDULE,
-                        onClick = { onOpenBentoCard(TodayCardId.SCHEDULE, TodayBentoPopup.SCHEDULE) },
-                        modifier = Modifier.weight(1f)
-                    )
-
-                    BentoSquareTile(
-                        eyebrow = "MEALS",
-                        metric = "${openMealLines.size}",
-                        metricSub = if (openMealLines.size == 1) "planned" else "on deck",
-                        accentColor = colors.accentPrimary,
-                        headlines = mealHeadlines,
-                        isSpotlight = spotlightCard == TodayCardId.MEALS,
-                        onClick = { onOpenBentoCard(TodayCardId.MEALS, TodayBentoPopup.MEALS) },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-
-                // 4. CONDITIONAL SECOND BENTO ROW: HORIZON RADAR + GROCERIES
-                if (showRadarTile || showGroceriesTile) {
-                    val radarHeadlines = remember(upcomingRadar) {
-                        upcomingRadar.take(2).map { item ->
-                            val dTag = if (item.daysOut == 0) "Today" else "${item.daysOut}d"
-                            "$dTag · ${item.title}"
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                upcomingNextEvents.forEachIndexed { idx, item ->
+                                    val matchedRadar = horizonRadar.firstOrNull { r ->
+                                        r.dateIso == item.event.date &&
+                                            r.title.equals(item.event.title, ignoreCase = true)
+                                    }
+                                    NextEventCompactRow(
+                                        item = item,
+                                        radarItem = matchedRadar,
+                                        onTierChange = { rId, newTier ->
+                                            repository.setHorizonItemTier(rId, newTier)
+                                        }
+                                    )
+                                    if (idx < upcomingNextEvents.lastIndex) {
+                                        HorizontalDivider(
+                                            color = colors.borderSubtle.copy(alpha = 0.42f),
+                                            thickness = 0.6.dp
+                                        )
+                                    }
+                                }
+                            }
                         }
-                    }
-                    val groceryStoreCount = remember(uncheckedGroceries) {
-                        uncheckedGroceries.map { it.store.trim().ifBlank { "Store" } }.distinct().size
-                    }
-                    val groceryHeadlines = remember(uncheckedGroceries) {
-                        uncheckedGroceries
-                            .groupBy { it.store.trim().ifBlank { "Unassigned" } }
-                            .entries
-                            .take(2)
-                            .map { (store, list) -> "$store (${list.size})" }
-                            .ifEmpty { listOf("Grocery list is clear") }
-                    }
-
-                    if (showRadarTile && showGroceriesTile) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            BentoSquareTile(
-                                eyebrow = "HORIZON RADAR",
-                                metric = "${upcomingRadar.size}",
-                                metricSub = "30d milestones",
-                                accentColor = colors.accentViolet,
-                                headlines = radarHeadlines,
-                                isSpotlight = spotlightCard == TodayCardId.RADAR,
-                                onClick = { onOpenBentoCard(TodayCardId.RADAR, TodayBentoPopup.RADAR) },
-                                modifier = Modifier.weight(1f)
-                            )
-                            BentoSquareTile(
-                                eyebrow = "GROCERIES",
-                                metric = "${uncheckedGroceries.size}",
-                                metricSub = if (groceryStoreCount > 0) "$groceryStoreCount stores" else "run today",
-                                accentColor = colors.accentEmerald,
-                                headlines = groceryHeadlines,
-                                isSpotlight = spotlightCard == TodayCardId.GROCERIES,
-                                onClick = { onOpenBentoCard(TodayCardId.GROCERIES, TodayBentoPopup.GROCERIES) },
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    } else if (showRadarTile) {
-                        BentoWidePillTile(
-                            eyebrow = "HORIZON RADAR • 30D",
-                            badgeText = "${upcomingRadar.size} upcoming",
-                            accentColor = colors.accentViolet,
-                            headlines = radarHeadlines,
-                            isSpotlight = spotlightCard == TodayCardId.RADAR,
-                            onClick = { onOpenBentoCard(TodayCardId.RADAR, TodayBentoPopup.RADAR) }
-                        )
-                    } else {
-                        BentoWidePillTile(
-                            eyebrow = "GROCERY RUN TODAY",
-                            badgeText = "${uncheckedGroceries.size} items",
-                            accentColor = colors.accentEmerald,
-                            headlines = groceryHeadlines,
-                            isSpotlight = spotlightCard == TodayCardId.GROCERIES,
-                            onClick = { onOpenBentoCard(TodayCardId.GROCERIES, TodayBentoPopup.GROCERIES) }
-                        )
                     }
                 }
 
-                // --- TOMORROW LOOKAHEAD CARD (inside scrollable column so it never overlaps Horizon Radar) ---
-                Surface(
-                    color = colors.glassCard.copy(alpha = if (colors.isDark) 0.82f else 0.78f),
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, colors.borderSubtle),
-                    modifier = Modifier.fillMaxWidth()
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+
+            // --- BOTTOM PINNED BAR: LOOKING AHEAD AT THE WEEK ---
+            MarkGlassCard(
+                cornerRadius = 18.dp,
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                onClick = onStepInsideWeek,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier.weight(1f).padding(end = 12.dp)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.weight(1f).padding(end = 8.dp)
                         ) {
-                            val eventPrefix = if (tomorrowEvents.isNotEmpty()) {
-                                val evLabel = if (tomorrowEvents.size == 1) "Event" else "Events"
-                                "${tomorrowEvents.size} $evLabel • "
-                            } else ""
-                            val taskLabel = if (tomorrowTasks.size == 1) "Task" else "Tasks"
-                            val choreLabel = if (tomorrowChores.size == 1) "Chore" else "Chores"
-                            Text(
-                                text = "TOMORROW • ${tomorrowFullName.uppercase(Locale.US)} ($eventPrefix${tomorrowTasks.size} $taskLabel • ${tomorrowChores.size} $choreLabel)",
-                                color = if (colors.isDark) colors.accentViolet else colors.accentTelemetry,
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.ExtraBold
+                            Icon(
+                                imageVector = Icons.Rounded.DateRange,
+                                contentDescription = null,
+                                tint = MarkBrandPalette.BrandOrange,
+                                modifier = Modifier.size(13.dp)
                             )
                             Text(
-                                text = tomorrowBriefing,
-                                color = colors.inkSecondary,
-                                fontSize = 12.sp,
-                                lineHeight = 16.sp,
-                                maxLines = 2,
+                                text = "Looking ahead at the week",
+                                color = colors.inkPrimary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            Surface(
-                                color = if (isTomorrowOverride) colors.accentAmber.copy(alpha = 0.18f) else colors.inactivePillBg,
-                                shape = RoundedCornerShape(50),
-                                border = BorderStroke(1.dp, if (isTomorrowOverride) colors.accentAmber else colors.borderSubtle)
-                            ) {
-                                Text(
-                                    text = if (isTomorrowOverride) "★ Shift: $tomorrowShift" else "Shift: $tomorrowShift",
-                                    color = colors.inkPrimary,
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
-                                )
-                            }
                         }
                         Text(
                             text = "Week ↗",
                             color = if (colors.isDark) colors.accentCyan else colors.accentPrimary,
-                            fontSize = 12.sp,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.ExtraBold,
-                            modifier = Modifier
-                                .tactilePressScale()
-                                .clickable { onStepInsideWeek() }
-                                .padding(vertical = 6.dp, horizontal = 4.dp)
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
-                }
 
-                Spacer(modifier = Modifier.height(24.dp))
+                    Text(
+                        text = resolvedWeekSummary,
+                        color = colors.inkSecondary,
+                        fontSize = 12.sp,
+                        lineHeight = 16.5.sp,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
 
-        // =========================================================================
-        // SYMMETRIC FROSTED BENTO POPUP OVERLAY (scaleIn 0.94f / scaleOut 0.94f)
-        // =========================================================================
+        if (showHabitScheduleDialog) {
+            HabitScheduleDialog(
+                existingHabit = editingHabit,
+                onDismiss = {
+                    showHabitScheduleDialog = false
+                    editingHabit = null
+                },
+                onSave = { name, target, reminderTime ->
+                    val currentEditing = editingHabit
+                    if (currentEditing == null) {
+                        repository.addHabit(
+                            name = name,
+                            target = target,
+                            reminderTime = reminderTime
+                        )
+                    } else {
+                        repository.updateHabitSchedule(
+                            originalName = currentEditing.name,
+                            newName = name,
+                            target = target,
+                            reminderTime = reminderTime
+                        )
+                    }
+                    showHabitScheduleDialog = false
+                    editingHabit = null
+                }
+            )
+        }
+
+        // --- FROSTED SCHEDULE POPUP OVERLAY ---
         AnimatedVisibility(
-            visible = activePopup != null,
-            enter = fadeIn(tween(MarkMotionTokens.ENTER_MS, easing = FastOutSlowInEasing)),
-            exit = fadeOut(tween(MarkMotionTokens.EXIT_MS, easing = FastOutSlowInEasing)),
+            visible = showSchedulePopup,
+            enter = fadeIn(
+                tween(
+                    MarkMotionTokens.resolveTransitionDurationMs(MarkMotionTokens.ENTER_MS, reducedMotion),
+                    easing = FastOutSlowInEasing
+                )
+            ),
+            exit = fadeOut(
+                tween(
+                    MarkMotionTokens.resolveTransitionDurationMs(MarkMotionTokens.EXIT_MS, reducedMotion),
+                    easing = FastOutSlowInEasing
+                )
+            ),
             modifier = Modifier.fillMaxSize()
         ) {
             Box(
@@ -1413,626 +1278,163 @@ fun TodayOverviewPane(
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
-                    ) { activePopup = null },
+                    ) { showSchedulePopup = false },
                 contentAlignment = Alignment.Center
             ) {
                 AnimatedVisibility(
-                    visible = activePopup != null,
-                    enter = fadeIn(tween(MarkMotionTokens.ENTER_MS, easing = FastOutSlowInEasing)) +
-                        scaleIn(
-                            initialScale = 0.94f,
-                            animationSpec = tween(MarkMotionTokens.ENTER_MS, easing = FastOutSlowInEasing)
-                        ),
-                    exit = fadeOut(tween(MarkMotionTokens.EXIT_MS, easing = FastOutSlowInEasing)) +
-                        scaleOut(
-                            targetScale = 0.94f,
-                            animationSpec = tween(MarkMotionTokens.EXIT_MS, easing = FastOutSlowInEasing)
+                    visible = showSchedulePopup,
+                    enter = fadeIn(
+                        tween(
+                            MarkMotionTokens.resolveTransitionDurationMs(MarkMotionTokens.ENTER_MS, reducedMotion),
+                            easing = FastOutSlowInEasing
                         )
+                    ) + scaleIn(
+                        initialScale = if (reducedMotion) 1f else 0.94f,
+                        animationSpec = tween(
+                            MarkMotionTokens.resolveTransitionDurationMs(MarkMotionTokens.ENTER_MS, reducedMotion),
+                            easing = FastOutSlowInEasing
+                        )
+                    ),
+                    exit = fadeOut(
+                        tween(
+                            MarkMotionTokens.resolveTransitionDurationMs(MarkMotionTokens.EXIT_MS, reducedMotion),
+                            easing = FastOutSlowInEasing
+                        )
+                    ) + scaleOut(
+                        targetScale = if (reducedMotion) 1f else 0.94f,
+                        animationSpec = tween(
+                            MarkMotionTokens.resolveTransitionDurationMs(MarkMotionTokens.EXIT_MS, reducedMotion),
+                            easing = FastOutSlowInEasing
+                        )
+                    )
                 ) {
-                    val popupType = activePopup
-                    if (popupType != null) {
-                        Surface(
-                            color = Color.Transparent,
-                            shape = RoundedCornerShape(22.dp),
-                            border = BorderStroke(1.dp, colors.borderStrong),
+                    Surface(
+                        color = Color.Transparent,
+                        shape = RoundedCornerShape(22.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 22.dp)
+                            .heightIn(max = 540.dp)
+                            .markBlur(
+                                tintColor = colors.modalBg,
+                                blurRadiusDp = 26.dp,
+                                tintAlpha = if (colors.isDark) 0.78f else 0.88f,
+                                cornerRadius = 22.dp
+                            )
+                            .markMeniscusBorder(shape = RoundedCornerShape(22.dp))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) { /* absorb clicks inside modal */ }
+                    ) {
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 22.dp)
-                                .heightIn(max = 560.dp)
-                                .markBlur(
-                                    tintColor = colors.modalBg,
-                                    blurRadiusDp = 24.dp,
-                                    tintAlpha = if (colors.isDark) 0.86f else 0.92f,
-                                    cornerRadius = 22.dp
-                                )
-                                .clickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null
-                                ) { /* absorb clicks inside modal */ }
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "SCHEDULE · NEXT 7 DAYS",
+                                    color = colors.inkPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    letterSpacing = 0.9.sp
+                                )
+                                Surface(
+                                    color = colors.inactivePillBg,
+                                    shape = CircleShape,
+                                    border = BorderStroke(1.dp, colors.borderSubtle),
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .tactilePressScale()
+                                        .clickable { showSchedulePopup = false }
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = "✕",
+                                            color = colors.inkPrimary,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+
+                            HorizontalDivider(color = colors.borderSubtle, thickness = 1.dp)
+
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                                    .weight(1f, fill = false)
+                                    .verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                                Surface(
+                                    color = pillAccent.copy(alpha = if (colors.isDark) 0.16f else 0.10f),
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, pillAccent.copy(alpha = 0.45f)),
+                                    modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Text(
-                                        text = when (popupType) {
-                                            TodayBentoPopup.SCHEDULE -> "SCHEDULE • $todayShortStr"
-                                            TodayBentoPopup.ACTIONS -> "ACTION LIST (${todayTasks.size + todayChores.size})"
-                                            TodayBentoPopup.RADAR -> "HORIZON RADAR • 30D"
-                                            TodayBentoPopup.MEALS -> "MEALS ON DECK"
-                                            TodayBentoPopup.GROCERIES -> "GROCERIES BY STORE (${uncheckedGroceries.size})"
-                                            TodayBentoPopup.COUNTDOWNS -> "PERSISTENT COUNTDOWNS"
-                                        },
+                                        text = pillText,
                                         color = colors.inkPrimary,
                                         fontSize = 13.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        letterSpacing = 0.9.sp
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
                                     )
-                                    Surface(
-                                        color = colors.inactivePillBg,
-                                        shape = CircleShape,
-                                        border = BorderStroke(1.dp, colors.borderSubtle),
-                                        modifier = Modifier
-                                            .size(28.dp)
-                                            .tactilePressScale()
-                                            .clickable { activePopup = null }
-                                    ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            Text("✕", color = colors.inkPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                        }
-                                    }
                                 }
 
-                                HorizontalDivider(color = colors.borderSubtle, thickness = 1.dp)
-
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .verticalScroll(rememberScrollState()),
-                                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    when (popupType) {
-                                        TodayBentoPopup.SCHEDULE -> {
-                                            Surface(
-                                                color = pillAccent.copy(alpha = if (colors.isDark) 0.16f else 0.10f),
-                                                shape = RoundedCornerShape(12.dp),
-                                                border = BorderStroke(1.dp, pillAccent.copy(alpha = 0.45f)),
-                                                modifier = Modifier.fillMaxWidth()
-                                            ) {
-                                                Text(
-                                                    text = pillText,
-                                                    color = colors.inkPrimary,
-                                                    fontSize = 13.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
-                                                )
-                                            }
-                                            if (todayEvents.isEmpty()) {
-                                                Text(
-                                                    text = "No non-work calendar events scheduled today.",
-                                                    color = colors.inkSecondary,
-                                                    fontSize = 13.sp
-                                                )
-                                            } else {
-                                                todayEvents.forEach { ev -> FrostedCalendarEventRow(ev) }
-                                            }
+                                if (allUpcomingEventsForPopup.isEmpty()) {
+                                    Text(
+                                        text = "No calendar events scheduled over the next 7 days.",
+                                        color = colors.inkSecondary,
+                                        fontSize = 13.sp
+                                    )
+                                } else {
+                                    allUpcomingEventsForPopup.forEach { item ->
+                                        val matchedRadar = horizonRadar.firstOrNull { r ->
+                                            r.dateIso == item.event.date &&
+                                                r.title.equals(item.event.title, ignoreCase = true)
                                         }
-
-                                        TodayBentoPopup.ACTIONS -> {
-                                            val allProposed = (todayTasks.filter { it.slotStatus.equals("PROPOSED", true) } + proposedSlotTasks)
-                                                .distinctBy { it.title to it.scheduledDate }
-                                            if (allProposed.isNotEmpty()) {
-                                                Text(
-                                                    text = "PROPOSED SLOTS (${allProposed.size})",
-                                                    color = colors.accentAmber,
-                                                    fontSize = 10.sp,
-                                                    fontWeight = FontWeight.ExtraBold,
-                                                    letterSpacing = 0.8.sp
-                                                )
-                                                allProposed.forEach { pTask ->
-                                                    ProposedSlotCompactStrip(
-                                                        task = pTask,
-                                                        extraCount = 0,
-                                                        onApprove = { repository.approveTaskSlot(pTask.title) },
-                                                        onMove = { newDay -> repository.moveTaskSlot(pTask.title, newDay) }
-                                                    )
-                                                }
-                                            }
-
-                                            if (todayTasks.isEmpty() && todayChores.isEmpty()) {
-                                                Text(
-                                                    text = "All clear for today.",
-                                                    color = colors.inkSecondary,
-                                                    fontSize = 13.sp
-                                                )
-                                            } else {
-                                                todayTasks.forEach { task ->
-                                                    val matchedArtifact = artifacts.find {
-                                                        it.taskTitle.equals(task.title, ignoreCase = true)
-                                                    }
-                                                    FrostedTaskRow(
-                                                        task = task,
-                                                        captureRouter = captureRouter,
-                                                        repository = repository,
-                                                        linkedArtifact = matchedArtifact,
-                                                        onComplete = { repository.completeTask(task) },
-                                                        onDayChange = { newDay -> repository.updateTaskDay(task, newDay) },
-                                                        onOpenArtifact = {
-                                                            matchedArtifact?.let {
-                                                                activePopup = null
-                                                                onLaunchArtifact(it)
-                                                            }
-                                                        }
-                                                    )
-                                                }
-                                                todayChores.forEach { chore ->
-                                                    FrostedChoreRow(
-                                                        chore = chore,
-                                                        todayIso = todayDateStr,
-                                                        onCheckOff = { repository.toggleChoreCompletion(chore, completed = true) },
-                                                        onConvertToTask = {
-                                                            repository.saveChores(chores.filterNot { it.title == chore.title })
-                                                            val migrated = TaskItem(
-                                                                title = chore.title,
-                                                                priority = "medium",
-                                                                assignedDay = todayShortStr,
-                                                                day = todayShortStr,
-                                                                scheduledDate = todayDateStr,
-                                                                created = todayDateStr
-                                                            )
-                                                            repository.saveTasks(activeTasks + migrated)
-                                                        },
-                                                        onDayChange = { newDay -> repository.updateChoreDay(chore, newDay) }
-                                                    )
-                                                }
-                                            }
-
-                                            if (completedTodayTasks.isNotEmpty() || completedTodayChores.isNotEmpty()) {
-                                                HorizontalDivider(color = colors.borderSubtle, thickness = 1.dp)
-                                                Row(
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                                    verticalAlignment = Alignment.CenterVertically
-                                                ) {
-                                                    Text(
-                                                        text = "✓ COMPLETED TODAY (TAP TO UNDO)",
-                                                        color = colors.accentEmerald,
-                                                        fontSize = 10.sp,
-                                                        fontWeight = FontWeight.ExtraBold
-                                                    )
-                                                    if (completedTodayTasks.isNotEmpty()) {
-                                                        Text(
-                                                            text = "Archive",
-                                                            color = colors.accentCyan,
-                                                            fontSize = 10.5.sp,
-                                                            fontWeight = FontWeight.Bold,
-                                                            modifier = Modifier.clickable {
-                                                                scope.launch {
-                                                                    repository.runListRotationSweep(forceClearChecked = true)
-                                                                }
-                                                            }
-                                                        )
-                                                    }
-                                                }
-                                                completedTodayTasks.forEach { doneTask ->
-                                                    Row(
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                        modifier = Modifier
-                                                            .fillMaxWidth()
-                                                            .clickable {
-                                                                val updated = activeTasks.map {
-                                                                    if (it.title == doneTask.title && it.created == doneTask.created) {
-                                                                        it.copy(completed = false, completedAt = 0L, isBenched = false)
-                                                                    } else it
-                                                                }
-                                                                repository.saveTasks(updated)
-                                                            }
-                                                            .padding(vertical = 2.dp)
-                                                    ) {
-                                                        Checkbox(
-                                                            checked = true,
-                                                            onCheckedChange = {
-                                                                val updated = activeTasks.map {
-                                                                    if (it.title == doneTask.title && it.created == doneTask.created) {
-                                                                        it.copy(completed = false, completedAt = 0L, isBenched = false)
-                                                                    } else it
-                                                                }
-                                                                repository.saveTasks(updated)
-                                                            },
-                                                            colors = CheckboxDefaults.colors(checkedColor = colors.accentEmerald),
-                                                            modifier = Modifier.size(28.dp)
-                                                        )
-                                                        Spacer(modifier = Modifier.width(6.dp))
-                                                        Text(
-                                                            text = doneTask.title,
-                                                            color = colors.inkMuted,
-                                                            fontSize = 13.sp,
-                                                            textDecoration = TextDecoration.LineThrough
-                                                        )
-                                                    }
-                                                }
-                                                completedTodayChores.forEach { doneChore ->
-                                                    Row(
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                        modifier = Modifier
-                                                            .fillMaxWidth()
-                                                            .clickable { repository.toggleChoreCompletion(doneChore, completed = false) }
-                                                            .padding(vertical = 2.dp)
-                                                    ) {
-                                                        Checkbox(
-                                                            checked = true,
-                                                            onCheckedChange = { repository.toggleChoreCompletion(doneChore, completed = false) },
-                                                            colors = CheckboxDefaults.colors(checkedColor = colors.accentEmerald),
-                                                            modifier = Modifier.size(28.dp)
-                                                        )
-                                                        Spacer(modifier = Modifier.width(6.dp))
-                                                        Text(
-                                                            text = "🔁 ${doneChore.title}",
-                                                            color = colors.inkMuted,
-                                                            fontSize = 13.sp,
-                                                            textDecoration = TextDecoration.LineThrough
-                                                        )
-                                                    }
-                                                }
-                                            }
-
-                                            if (benchedTasks.isNotEmpty()) {
-                                                HorizontalDivider(color = colors.borderSubtle, thickness = 1.dp)
-                                                Text(
-                                                    text = "⏸ BENCHED / ROLLED OVER (${benchedTasks.size})",
-                                                    color = colors.accentAmber,
-                                                    fontSize = 10.sp,
-                                                    fontWeight = FontWeight.ExtraBold
-                                                )
-                                                benchedTasks.forEach { bTask ->
-                                                    Row(
-                                                        modifier = Modifier
-                                                            .fillMaxWidth()
-                                                            .padding(vertical = 4.dp),
-                                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                                        verticalAlignment = Alignment.CenterVertically
-                                                    ) {
-                                                        Text(
-                                                            text = bTask.title,
-                                                            color = colors.inkPrimary,
-                                                            fontSize = 12.5.sp,
-                                                            modifier = Modifier.weight(1f).padding(end = 8.dp)
-                                                        )
-                                                        Surface(
-                                                            color = colors.accentCyan.copy(alpha = 0.16f),
-                                                            shape = RoundedCornerShape(6.dp),
-                                                            border = BorderStroke(1.dp, colors.accentCyan),
-                                                            modifier = Modifier
-                                                                .tactilePressScale()
-                                                                .clickable { repository.updateTaskDay(bTask, "Today") }
-                                                        ) {
-                                                            Text(
-                                                                text = "→ Today",
-                                                                color = colors.accentCyan,
-                                                                fontSize = 10.5.sp,
-                                                                fontWeight = FontWeight.Bold,
-                                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                                            )
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        TodayBentoPopup.RADAR -> {
-                                            upcomingRadar.forEach { item ->
-                                                HorizonRadarPopupRow(item = item)
-                                            }
-                                        }
-
-                                        TodayBentoPopup.MEALS -> {
-                                            if (openMealLines.isEmpty()) {
-                                                Text(
-                                                    text = "Meal_Plan.md is currently empty.",
-                                                    color = colors.inkSecondary,
-                                                    fontSize = 13.sp
-                                                )
-                                            } else {
-                                                openMealLines.forEach { mealTitle ->
-                                                    val isBreakfast = mealTitle.contains("(Breakfast)", ignoreCase = true)
-                                                    Surface(
-                                                        color = colors.glassRow,
-                                                        shape = RoundedCornerShape(10.dp),
-                                                        border = BorderStroke(1.dp, colors.borderSubtle),
-                                                        modifier = Modifier.fillMaxWidth()
-                                                    ) {
-                                                        Row(
-                                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                                            verticalAlignment = Alignment.CenterVertically
-                                                        ) {
-                                                            Text(
-                                                                text = mealTitle,
-                                                                color = colors.inkPrimary,
-                                                                fontSize = 13.sp,
-                                                                fontWeight = FontWeight.Medium,
-                                                                modifier = Modifier.weight(1f).padding(end = 8.dp)
-                                                            )
-                                                            Text(
-                                                                text = if (isBreakfast) "AM" else "PM",
-                                                                color = if (isBreakfast) colors.accentCyan else colors.accentAmber,
-                                                                fontSize = 10.sp,
-                                                                fontWeight = FontWeight.ExtraBold
-                                                            )
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            Surface(
-                                                color = colors.activePillBg,
-                                                shape = RoundedCornerShape(10.dp),
-                                                modifier = Modifier
-                                                    .tactilePressScale()
-                                                    .clickable {
-                                                        activePopup = null
-                                                        onOpenStationChat(MarkStation.SOUS_CHEF)
-                                                    }
-                                            ) {
-                                                Text(
-                                                    text = "👨‍🍳 Open Sous Chef",
-                                                    color = colors.activePillInk,
-                                                    fontSize = 11.5.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
-                                                )
-                                            }
-                                        }
-
-                                        TodayBentoPopup.GROCERIES -> {
-                                            if (uncheckedGroceries.isEmpty()) {
-                                                Text(
-                                                    text = "Every grocery item is checked off.",
-                                                    color = colors.inkSecondary,
-                                                    fontSize = 13.sp
-                                                )
-                                            } else {
-                                                val grouped = uncheckedGroceries
-                                                    .groupBy { it.store.trim().ifBlank { "Unassigned" } }
-                                                    .toList()
-                                                    .sortedWith(
-                                                        compareBy<Pair<String, List<StoreGroupedGroceryItem>>> {
-                                                            it.first.equals("Unassigned", true)
-                                                        }.thenBy { it.first }
-                                                    )
-                                                grouped.forEach { (storeName, items) ->
-                                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                                        Text(
-                                                            text = "$storeName (${items.size})",
-                                                            color = colors.accentCyan,
-                                                            fontSize = 11.sp,
-                                                            fontWeight = FontWeight.ExtraBold
-                                                        )
-                                                        items.forEach { item ->
-                                                            Row(
-                                                                verticalAlignment = Alignment.CenterVertically,
-                                                                modifier = Modifier
-                                                                    .fillMaxWidth()
-                                                                    .clickable {
-                                                                        repository.toggleGroceryItemWithInventorySync(
-                                                                            MarkdownListItem(item.name, item.checked)
-                                                                        )
-                                                                    }
-                                                                    .padding(vertical = 2.dp)
-                                                            ) {
-                                                                Checkbox(
-                                                                    checked = item.checked,
-                                                                    onCheckedChange = {
-                                                                        repository.toggleGroceryItemWithInventorySync(
-                                                                            MarkdownListItem(item.name, item.checked)
-                                                                        )
-                                                                    },
-                                                                    colors = CheckboxDefaults.colors(
-                                                                        checkedColor = colors.accentEmerald,
-                                                                        uncheckedColor = colors.inkSecondary
-                                                                    ),
-                                                                    modifier = Modifier.size(28.dp)
-                                                                )
-                                                                Spacer(modifier = Modifier.width(8.dp))
-                                                                Text(
-                                                                    text = item.name,
-                                                                    color = colors.inkPrimary,
-                                                                    fontSize = 13.sp
-                                                                )
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        TodayBentoPopup.COUNTDOWNS -> {
-                                            var newTitle by remember { mutableStateOf("") }
-                                            var newDateIso by remember { mutableStateOf(todayLocalDate.plusDays(3).toString()) }
-                                            var newCategory by remember { mutableStateOf("milestone") }
-                                            val activeTrackers = persistentTrackers
-                                                .filter { !it.dismissed && it.targetDate >= todayDateStr }
-                                                .sortedBy { it.targetDate }
-
+                                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                             Text(
-                                                text = "ADD COUNTDOWN TRACKER",
-                                                color = colors.accentViolet,
-                                                fontSize = 10.sp,
-                                                fontWeight = FontWeight.ExtraBold
+                                                text = item.dayLabel.uppercase(Locale.US),
+                                                color = if (item.isToday) colors.accentAmber else colors.inkMuted,
+                                                fontSize = 9.5.sp,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                letterSpacing = 0.8.sp
                                             )
-                                            OutlinedTextField(
-                                                value = newTitle,
-                                                onValueChange = { newTitle = it },
-                                                placeholder = { Text("Package delivery, trip, deadline...", color = colors.inkMuted, fontSize = 12.sp) },
-                                                singleLine = true,
-                                                shape = RoundedCornerShape(10.dp),
-                                                modifier = Modifier.fillMaxWidth(),
-                                                colors = OutlinedTextFieldDefaults.colors(
-                                                    focusedTextColor = colors.inkPrimary,
-                                                    unfocusedTextColor = colors.inkPrimary,
-                                                    focusedContainerColor = colors.glassInput,
-                                                    unfocusedContainerColor = colors.glassInput,
-                                                    focusedBorderColor = colors.accentViolet,
-                                                    unfocusedBorderColor = colors.borderSubtle
-                                                )
+                                            FrostedCalendarEventRow(
+                                                event = item.event,
+                                                radarItem = matchedRadar,
+                                                onTierChange = { rId, newTier ->
+                                                    repository.setHorizonItemTier(rId, newTier)
+                                                }
                                             )
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                OutlinedTextField(
-                                                    value = newDateIso,
-                                                    onValueChange = { newDateIso = it },
-                                                    label = { Text("Target Date (YYYY-MM-DD)", fontSize = 10.sp) },
-                                                    singleLine = true,
-                                                    shape = RoundedCornerShape(10.dp),
-                                                    modifier = Modifier.weight(1f),
-                                                    colors = OutlinedTextFieldDefaults.colors(
-                                                        focusedTextColor = colors.inkPrimary,
-                                                        unfocusedTextColor = colors.inkPrimary,
-                                                        focusedContainerColor = colors.glassInput,
-                                                        unfocusedContainerColor = colors.glassInput,
-                                                        focusedBorderColor = colors.accentViolet,
-                                                        unfocusedBorderColor = colors.borderSubtle
-                                                    )
-                                                )
-                                                val parsedValidDate = runCatching { LocalDate.parse(newDateIso.trim()) }.getOrNull()
-                                                val canAdd = newTitle.isNotBlank() && parsedValidDate != null
-                                                Surface(
-                                                    color = if (canAdd) colors.activePillBg else colors.glassRow,
-                                                    shape = RoundedCornerShape(10.dp),
-                                                    border = BorderStroke(1.dp, if (canAdd) colors.activePillBg else colors.borderSubtle),
-                                                    modifier = Modifier
-                                                        .tactilePressScale()
-                                                        .clickable(enabled = canAdd) {
-                                                            val item = PersistentTrackerItem(
-                                                                id = "trk_${UUID.randomUUID().toString().take(8)}",
-                                                                title = newTitle.trim(),
-                                                                category = newCategory,
-                                                                targetDate = parsedValidDate.toString(),
-                                                                importance = 2,
-                                                                source = "manual"
-                                                            )
-                                                            repository.upsertPersistentTracker(item)
-                                                            scope.launch(Dispatchers.IO) {
-                                                                planner.compileStationSitreps(todayLocalDate)
-                                                            }
-                                                            newTitle = ""
-                                                        }
-                                                ) {
-                                                    Text(
-                                                        text = "+ Add",
-                                                        color = if (canAdd) colors.activePillInk else colors.inkMuted,
-                                                        fontSize = 11.sp,
-                                                        fontWeight = FontWeight.ExtraBold,
-                                                        maxLines = 1,
-                                                        softWrap = false,
-                                                        modifier = Modifier.padding(horizontal = 13.dp, vertical = 14.dp)
-                                                    )
-                                                }
-                                            }
-                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                listOf("milestone", "package", "travel").forEach { cat ->
-                                                    val active = newCategory == cat
-                                                    Surface(
-                                                        color = if (active) colors.activePillBg else colors.glassRow,
-                                                        shape = RoundedCornerShape(50),
-                                                        border = BorderStroke(1.dp, if (active) colors.activePillBg else colors.borderSubtle),
-                                                        modifier = Modifier.clickable { newCategory = cat }
-                                                    ) {
-                                                        Text(
-                                                            text = cat.replaceFirstChar { it.titlecase(Locale.US) },
-                                                            color = if (active) colors.activePillInk else colors.inkSecondary,
-                                                            fontSize = 10.sp,
-                                                            fontWeight = FontWeight.Bold,
-                                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                                                        )
-                                                    }
-                                                }
-                                            }
-
-                                            HorizontalDivider(color = colors.borderSubtle, thickness = 1.dp)
-
-                                            if (activeTrackers.isEmpty()) {
-                                                Text(
-                                                    text = "No active countdowns right now. High-importance 30-day calendar milestones and entity key dates mirror here automatically.",
-                                                    color = colors.inkMuted,
-                                                    fontSize = 12.sp
-                                                )
-                                            } else {
-                                                activeTrackers.forEach { tracker ->
-                                                    val dLeft = runCatching {
-                                                        ChronoUnit.DAYS.between(todayLocalDate, LocalDate.parse(tracker.targetDate)).toInt()
-                                                    }.getOrDefault(0)
-                                                    val dLabel = when {
-                                                        dLeft <= 0 -> "Today"
-                                                        dLeft == 1 -> "Tomorrow"
-                                                        else -> "In ${dLeft}d"
-                                                    }
-                                                    Surface(
-                                                        color = colors.glassRow,
-                                                        shape = RoundedCornerShape(11.dp),
-                                                        border = BorderStroke(1.dp, colors.accentViolet.copy(alpha = 0.35f)),
-                                                        modifier = Modifier.fillMaxWidth()
-                                                    ) {
-                                                        Row(
-                                                            modifier = Modifier
-                                                                .fillMaxWidth()
-                                                                .padding(horizontal = 11.dp, vertical = 9.dp),
-                                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                                            verticalAlignment = Alignment.CenterVertically
-                                                        ) {
-                                                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                                                                Text(
-                                                                    text = tracker.title,
-                                                                    color = colors.inkPrimary,
-                                                                    fontSize = 13.sp,
-                                                                    fontWeight = FontWeight.Bold,
-                                                                    maxLines = 1,
-                                                                    overflow = TextOverflow.Ellipsis
-                                                                )
-                                                                Text(
-                                                                    text = "$dLabel • ${tracker.targetDate} • ${tracker.category}",
-                                                                    color = colors.inkSecondary,
-                                                                    fontSize = 11.sp
-                                                                )
-                                                            }
-                                                            Surface(
-                                                                color = colors.glassInput,
-                                                                shape = RoundedCornerShape(7.dp),
-                                                                border = BorderStroke(1.dp, colors.borderSubtle),
-                                                                modifier = Modifier
-                                                                    .heightIn(min = 26.dp)
-                                                                    .clickable { repository.dismissPersistentTracker(tracker.id) }
-                                                            ) {
-                                                                Box(
-                                                                    contentAlignment = Alignment.Center,
-                                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                                                ) {
-                                                                    Text(
-                                                                        text = "Dismiss",
-                                                                        color = colors.inkMuted,
-                                                                        fontSize = 10.sp,
-                                                                        fontWeight = FontWeight.Bold,
-                                                                        maxLines = 1,
-                                                                        softWrap = false
-                                                                    )
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
                                         }
                                     }
                                 }
+                            }
+
+                            MarkTactileButton(
+                                onClick = {
+                                    showSchedulePopup = false
+                                    onStepInsideWeek()
+                                },
+                                variant = MarkTactileButtonVariant.SECONDARY,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "Open Week Ahead ↗",
+                                    color = if (colors.isDark) colors.accentCyan else colors.accentPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.ExtraBold
+                                )
                             }
                         }
                     }
@@ -2043,365 +1445,151 @@ fun TodayOverviewPane(
 }
 
 @Composable
-private fun TodayHabitQuickTile(
-    habit: HabitItem,
-    isDoneToday: Boolean,
-    onToggle: () -> Unit,
-    modifier: Modifier = Modifier
+private fun NextEventCompactRow(
+    item: NextEventPreviewItem,
+    radarItem: HorizonRadarItem? = null,
+    onTierChange: ((String, String) -> Unit)? = null
 ) {
     val colors = LocalMarkColors.current
-    val scope = rememberCoroutineScope()
-    val pulseScale = remember { Animatable(1f) }
+    val accent = if (item.isToday) colors.accentAmber else if (colors.isDark) colors.accentCyan else colors.accentTelemetry
+    val subtitle = listOfNotNull(
+        item.event.location.takeIf { it.isNotBlank() },
+        item.event.calendarName.takeIf { it.isNotBlank() }
+    ).joinToString(" · ")
 
-    val fillColor = if (isDoneToday) {
-        if (colors.isDark) colors.accentEmerald.copy(alpha = 0.24f) else colors.accentEmerald.copy(alpha = 0.16f)
-    } else {
-        colors.glassRow
-    }
-    val borderColor = if (isDoneToday) colors.accentEmerald else colors.borderSubtle
-
-    Surface(
-        color = fillColor,
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(1.dp, borderColor),
-        modifier = modifier
-            .graphicsLayer {
-                scaleX = pulseScale.value
-                scaleY = pulseScale.value
-            }
-            .tactilePressScale(pressedScale = 0.96f)
-            .clickable {
-                onToggle()
-                scope.launch {
-                    pulseScale.snapTo(0.95f)
-                    pulseScale.animateTo(
-                        targetValue = 1f,
-                        animationSpec = spring(
-                            dampingRatio = Spring.DampingRatioNoBouncy,
-                            stiffness = Spring.StiffnessMedium
-                        )
-                    )
-                }
-            }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Row(
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 11.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+                .width(3.dp)
+                .height(28.dp)
+                .background(accent, RoundedCornerShape(50))
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             Text(
-                text = habit.name,
-                color = if (isDoneToday) colors.inkPrimary else colors.inkSecondary,
-                fontSize = 12.5.sp,
-                fontWeight = if (isDoneToday) FontWeight.Bold else FontWeight.SemiBold,
+                text = item.event.title,
+                color = colors.inkPrimary,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f).padding(end = 8.dp)
+                overflow = TextOverflow.Ellipsis
             )
-            Surface(
-                color = if (isDoneToday) colors.accentEmerald else Color.Transparent,
-                shape = CircleShape,
-                border = BorderStroke(1.2.dp, if (isDoneToday) colors.accentEmerald else colors.inkMuted),
-                modifier = Modifier.size(22.dp)
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    if (isDoneToday) {
-                        Text(
-                            text = "✓",
-                            color = if (colors.isDark) Color(0xFF0A0618) else Color.White,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.ExtraBold
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun CoSSpotlightChip(accentColor: Color) {
-    val colors = LocalMarkColors.current
-    Surface(
-        color = accentColor.copy(alpha = if (colors.isDark) 0.22f else 0.14f),
-        shape = RoundedCornerShape(50),
-        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.65f))
-    ) {
-        Text(
-            text = "✦ Spotlight",
-            color = accentColor,
-            fontSize = 8.5.sp,
-            fontWeight = FontWeight.ExtraBold,
-            maxLines = 1,
-            softWrap = false,
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.5.dp)
-        )
-    }
-}
-
-@Composable
-private fun BentoSquareTile(
-    eyebrow: String,
-    metric: String,
-    metricSub: String,
-    accentColor: Color,
-    headlines: List<String>,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    isSpotlight: Boolean = false
-) {
-    val colors = LocalMarkColors.current
-    Surface(
-        color = colors.glassRow,
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(
-            if (isSpotlight) 1.6.dp else 1.dp,
-            if (isSpotlight) accentColor.copy(alpha = 0.78f) else colors.borderSubtle
-        ),
-        modifier = modifier
-            .heightIn(min = 126.dp)
-            .tactilePressScale(pressedScale = 0.97f)
-            .clickable { onClick() }
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.SpaceBetween
-        ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f, fill = false)
-                ) {
+                if (subtitle.isNotBlank()) {
                     Text(
-                        text = eyebrow,
-                        color = accentColor,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 1.sp,
+                        text = subtitle,
+                        color = colors.inkMuted,
+                        fontSize = 11.sp,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
-                    if (isSpotlight) {
-                        CoSSpotlightChip(accentColor = accentColor)
-                    }
                 }
-                Text("↗", color = colors.inkMuted, fontSize = 11.sp)
-            }
-
-            Spacer(modifier = Modifier.height(6.dp))
-
-            Row(
-                verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
-            ) {
-                Text(
-                    text = metric,
-                    color = colors.inkPrimary,
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    maxLines = 1
-                )
-                Text(
-                    text = metricSub,
-                    color = colors.inkMuted,
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(bottom = 3.dp)
-                )
-            }
-
-            Spacer(modifier = Modifier.height(6.dp))
-
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                headlines.take(2).forEach { line ->
-                    Text(
-                        text = line,
-                        color = colors.inkSecondary,
-                        fontSize = 11.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                if (radarItem != null) {
+                    HorizonTierChip(
+                        tier = radarItem.tier,
+                        onSelectTier = if (onTierChange != null) {
+                            { newTier -> onTierChange(radarItem.id, newTier) }
+                        } else null
                     )
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun BentoWidePillTile(
-    eyebrow: String,
-    badgeText: String,
-    accentColor: Color,
-    headlines: List<String>,
-    onClick: () -> Unit,
-    isSpotlight: Boolean = false,
-    extraContent: @Composable ColumnScope.() -> Unit = {}
-) {
-    val colors = LocalMarkColors.current
-    Surface(
-        color = colors.glassRow,
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(
-            if (isSpotlight) 1.6.dp else 1.dp,
-            if (isSpotlight) accentColor.copy(alpha = 0.78f) else colors.borderSubtle
-        ),
-        modifier = Modifier
-            .fillMaxWidth()
-            .tactilePressScale(pressedScale = 0.98f)
-            .clickable { onClick() }
-    ) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(1.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = eyebrow,
-                        color = accentColor,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 1.sp
-                    )
-                    if (isSpotlight) {
-                        CoSSpotlightChip(accentColor = accentColor)
-                    }
-                }
-                Surface(
-                    color = accentColor.copy(alpha = if (colors.isDark) 0.18f else 0.12f),
-                    shape = RoundedCornerShape(50),
-                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.42f))
-                ) {
-                    Text(
-                        text = "$badgeText ↗",
-                        color = accentColor,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                    )
-                }
-            }
-            headlines.take(2).forEach { line ->
-                Text(
-                    text = "• $line",
-                    color = colors.inkPrimary,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            extraContent()
+            Text(
+                text = item.timeLabel,
+                color = accent,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.ExtraBold,
+                maxLines = 1
+            )
+            Text(
+                text = item.dayLabel,
+                color = colors.inkMuted,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1
+            )
         }
     }
 }
 
 @Composable
-private fun ProposedSlotCompactStrip(
-    task: TaskItem,
-    extraCount: Int,
-    onApprove: () -> Unit,
-    onMove: (String) -> Unit
+internal fun HorizonTierChip(
+    tier: String,
+    onSelectTier: ((String) -> Unit)? = null
 ) {
     val colors = LocalMarkColors.current
-    var showMoveMenu by remember { mutableStateOf(false) }
-    val dayOptions = listOf("Today", "Tomorrow", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+    val normalized = HorizonRadarItem.normalizeTier(tier)
+    val label = HorizonRadarItem.plainEnglishTierLabel(normalized)
+    val tierColor = when (normalized) {
+        HorizonRadarItem.TIER_EARLY_HEADS_UP -> colors.accentCoral
+        HorizonRadarItem.TIER_NEEDS_PREP -> colors.accentAmber
+        else -> colors.accentViolet
+    }
+    var menuExpanded by remember(normalized) { mutableStateOf(false) }
 
-    Surface(
-        color = colors.accentAmber.copy(alpha = if (colors.isDark) 0.16f else 0.10f),
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, colors.accentAmber.copy(alpha = 0.48f)),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 7.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                Text(
-                    text = "PROPOSED SLOT • ${task.assignedDay.ifBlank { task.scheduledDate }}" +
-                        if (extraCount > 0) " (+$extraCount)" else "",
-                    color = colors.accentAmber,
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.ExtraBold
-                )
-                Text(
-                    text = task.title,
-                    color = colors.inkPrimary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+    Box {
+        Surface(
+            color = tierColor.copy(alpha = if (colors.isDark) 0.16f else 0.10f),
+            shape = RoundedCornerShape(50),
+            border = BorderStroke(0.9.dp, tierColor.copy(alpha = 0.55f)),
+            modifier = if (onSelectTier != null) {
+                Modifier
+                    .tactilePressScale()
+                    .clickable { menuExpanded = true }
+            } else {
+                Modifier
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                Surface(
-                    color = colors.accentEmerald.copy(alpha = 0.20f),
-                    shape = RoundedCornerShape(50),
-                    border = BorderStroke(1.dp, colors.accentEmerald),
-                    modifier = Modifier
-                        .tactilePressScale()
-                        .clickable { onApprove() }
-                ) {
-                    Text(
-                        text = "Approve",
-                        color = colors.accentEmerald,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
-                }
-                Box {
-                    Surface(
-                        color = colors.inactivePillBg,
-                        shape = RoundedCornerShape(50),
-                        border = BorderStroke(1.dp, colors.borderStrong),
-                        modifier = Modifier
-                            .tactilePressScale()
-                            .clickable { showMoveMenu = true }
-                    ) {
-                        Text(
-                            text = "Move ▾",
-                            color = colors.inkPrimary,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
-                    }
-                    DropdownMenu(expanded = showMoveMenu, onDismissRequest = { showMoveMenu = false }) {
-                        dayOptions.forEach { d ->
-                            DropdownMenuItem(
-                                text = { Text(d) },
-                                onClick = {
-                                    showMoveMenu = false
-                                    onMove(d)
-                                }
-                            )
+        ) {
+            Text(
+                text = if (onSelectTier != null) "$label ▾" else label,
+                color = tierColor,
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+            )
+        }
+        if (onSelectTier != null) {
+            DropdownMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false }
+            ) {
+                HorizonRadarItem.ALL_TIERS.forEach { option ->
+                    DropdownMenuItem(
+                        text = {
+                            Column {
+                                Text(
+                                    text = HorizonRadarItem.plainEnglishTierLabel(option),
+                                    fontWeight = if (option == normalized) FontWeight.Bold else FontWeight.Normal,
+                                    fontSize = 13.sp
+                                )
+                                Text(
+                                    text = HorizonRadarItem.tierDescription(option),
+                                    color = colors.inkMuted,
+                                    fontSize = 10.5.sp
+                                )
+                            }
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onSelectTier(option)
                         }
-                    }
+                    )
                 }
             }
         }
@@ -2409,11 +1597,15 @@ private fun ProposedSlotCompactStrip(
 }
 
 @Composable
-private fun HorizonRadarPopupRow(item: HorizonRadarItem) {
+internal fun HorizonRadarPopupRow(
+    item: HorizonRadarItem,
+    onTierChange: ((String) -> Unit)? = null
+) {
     val colors = LocalMarkColors.current
-    val tierColor = when (item.tier.uppercase(Locale.US)) {
-        "HIGH_LEAD" -> colors.accentCoral
-        "PREP_HEAVY" -> colors.accentAmber
+    val normalizedTier = HorizonRadarItem.normalizeTier(item.tier)
+    val tierColor = when (normalizedTier) {
+        HorizonRadarItem.TIER_EARLY_HEADS_UP -> colors.accentCoral
+        HorizonRadarItem.TIER_NEEDS_PREP -> colors.accentAmber
         else -> colors.accentViolet
     }
     Surface(
@@ -2429,7 +1621,10 @@ private fun HorizonRadarPopupRow(item: HorizonRadarItem) {
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+            Column(
+                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
                 Text(
                     text = item.title,
                     color = colors.inkPrimary,
@@ -2438,17 +1633,26 @@ private fun HorizonRadarPopupRow(item: HorizonRadarItem) {
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Text(
-                    text = listOfNotNull(
-                        item.dateIso.takeIf { it.isNotBlank() },
-                        item.tier.replace('_', ' '),
-                        item.note.takeIf { it.isNotBlank() }
-                    ).joinToString(" • "),
-                    color = colors.inkSecondary,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    HorizonTierChip(
+                        tier = normalizedTier,
+                        onSelectTier = onTierChange
+                    )
+                    Text(
+                        text = listOfNotNull(
+                            item.dateIso.takeIf { it.isNotBlank() },
+                            item.note.takeIf { it.isNotBlank() }
+                        ).joinToString(" • "),
+                        color = colors.inkSecondary,
+                        fontSize = 10.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                }
             }
             Surface(
                 color = tierColor.copy(alpha = 0.16f),
@@ -2468,7 +1672,11 @@ private fun HorizonRadarPopupRow(item: HorizonRadarItem) {
 }
 
 @Composable
-private fun FrostedCalendarEventRow(event: CalendarEventItem) {
+private fun FrostedCalendarEventRow(
+    event: CalendarEventItem,
+    radarItem: HorizonRadarItem? = null,
+    onTierChange: ((String, String) -> Unit)? = null
+) {
     val colors = LocalMarkColors.current
     val timeLabel = when {
         event.allDay || event.startTime.equals("All-day", ignoreCase = true) -> "All-day"
@@ -2488,7 +1696,7 @@ private fun FrostedCalendarEventRow(event: CalendarEventItem) {
         ) {
             Column(
                 modifier = Modifier.weight(1f).padding(end = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
+                verticalArrangement = Arrangement.spacedBy(3.dp)
             ) {
                 Text(
                     text = event.title,
@@ -2498,18 +1706,32 @@ private fun FrostedCalendarEventRow(event: CalendarEventItem) {
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                val subtitle = listOfNotNull(
-                    event.location.takeIf { it.isNotBlank() }?.let { "📍 $it" },
-                    event.calendarName.takeIf { it.isNotBlank() }?.let { "📅 $it" }
-                ).joinToString("  •  ")
-                if (subtitle.isNotBlank()) {
-                    Text(
-                        text = subtitle,
-                        color = colors.inkSecondary,
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val subtitle = listOfNotNull(
+                        event.location.takeIf { it.isNotBlank() },
+                        event.calendarName.takeIf { it.isNotBlank() }
+                    ).joinToString("  •  ")
+                    if (subtitle.isNotBlank()) {
+                        Text(
+                            text = subtitle,
+                            color = colors.inkSecondary,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                    }
+                    if (radarItem != null) {
+                        HorizonTierChip(
+                            tier = radarItem.tier,
+                            onSelectTier = if (onTierChange != null) {
+                                { newTier -> onTierChange(radarItem.id, newTier) }
+                            } else null
+                        )
+                    }
                 }
             }
             Text(
@@ -2522,122 +1744,165 @@ private fun FrostedCalendarEventRow(event: CalendarEventItem) {
     }
 }
 
+// =========================================================================
+// WEEK AHEAD REWORK: COMPACT "DAY OF" HABIT TICKER & WEEKEND ACTION CARD
+// =========================================================================
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun FrostedChoreRow(
-    chore: ChoreItem,
-    todayIso: String,
-    onCheckOff: () -> Unit,
-    onConvertToTask: () -> Unit,
-    onDayChange: (String) -> Unit
+fun DayOfHabitTickerCard(
+    habits: List<HabitItem>,
+    todayShort: String,
+    onToggleToday: (String) -> Unit,
+    onAddHabit: () -> Unit,
+    onOpenWellness: (() -> Unit)? = null
 ) {
     val colors = LocalMarkColors.current
-    var showDayMenu by remember { mutableStateOf(false) }
-    val doneToday = chore.lastCompleted.trim() == todayIso
-    val dayOptions = listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+    val doneTodayCount = habits.count { h -> h.daysLogged.any { it.equals(todayShort, ignoreCase = true) } }
 
-    Surface(
-        color = colors.glassRow,
-        shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(1.dp, colors.accentEmerald.copy(alpha = if (colors.isDark) 0.40f else 0.32f)),
+    MarkGlassCard(
+        cornerRadius = 16.dp,
+        contentPadding = PaddingValues(14.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+        Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
             Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Checkbox(
-                    checked = doneToday,
-                    onCheckedChange = { onCheckOff() },
-                    colors = CheckboxDefaults.colors(
-                        checkedColor = colors.accentEmerald,
-                        uncheckedColor = colors.inkSecondary
-                    )
-                )
-                Column(modifier = Modifier.padding(start = 6.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    modifier = Modifier.weight(1f).padding(end = 8.dp)
+                ) {
                     Text(
-                        text = chore.title,
-                        color = if (doneToday) colors.inkMuted else colors.inkPrimary,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold
+                        text = "HABITS · ${todayShort.uppercase(Locale.US)}",
+                        color = colors.accentPrimary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 0.9.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
-                    val unitStr = if (chore.intervalCount == 1 && chore.intervalUnit.endsWith("s", ignoreCase = true)) {
-                        chore.intervalUnit.dropLast(1)
-                    } else {
-                        chore.intervalUnit
+                    if (habits.isNotEmpty()) {
+                        Surface(
+                            color = colors.accentPrimary.copy(alpha = if (colors.isDark) 0.18f else 0.12f),
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.42f))
+                        ) {
+                            Text(
+                                text = "$doneTodayCount/${habits.size}",
+                                color = colors.accentPrimary,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
+                        }
                     }
+                }
+
+                if (onOpenWellness != null) {
                     Text(
-                        text = "🔁 Every ${chore.intervalCount} $unitStr",
-                        color = colors.accentEmerald,
-                        fontSize = 11.sp
+                        text = "7-day ↗",
+                        color = colors.accentCyan,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .clickable { onOpenWellness() }
+                            .padding(horizontal = 4.dp, vertical = 2.dp)
                     )
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Surface(
-                    color = colors.accentViolet.copy(alpha = if (colors.isDark) 0.20f else 0.10f),
-                    shape = RoundedCornerShape(6.dp),
-                    border = BorderStroke(1.dp, colors.accentViolet.copy(alpha = 0.45f)),
-                    modifier = Modifier
-                        .heightIn(min = 26.dp)
-                        .tactilePressScale()
-                        .clickable { onConvertToTask() }
+            if (habits.isEmpty()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    Text(
+                        text = "No habits tracked yet.",
+                        color = colors.inkMuted,
+                        fontSize = 12.sp
+                    )
+                    Surface(
+                        color = colors.glassRow,
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(1.dp, colors.borderStrong),
+                        modifier = Modifier
+                            .tactilePressScale()
+                            .clickable { onAddHabit() }
                     ) {
                         Text(
-                            text = "→ 1-Off",
-                            color = colors.accentViolet,
-                            fontSize = 10.sp,
+                            text = "+ Add Habit",
+                            color = colors.inkPrimary,
+                            fontSize = 10.5.sp,
                             fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            softWrap = false
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                         )
                     }
                 }
-
-                Box {
-                    Surface(
-                        color = colors.inactivePillBg,
-                        shape = RoundedCornerShape(6.dp),
-                        border = BorderStroke(1.dp, colors.borderSubtle),
-                        modifier = Modifier
-                            .heightIn(min = 26.dp)
-                            .tactilePressScale()
-                            .clickable { showDayMenu = true }
-                    ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+            } else {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    habits.forEach { habit ->
+                        val isDoneToday = habit.daysLogged.any { it.equals(todayShort, ignoreCase = true) }
+                        val displayName = normalizeHabitName(habit.name)
+                        Surface(
+                            color = if (isDoneToday) colors.accentPrimary.copy(alpha = if (colors.isDark) 0.24f else 0.14f)
+                            else colors.glassRow,
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(
+                                1.dp,
+                                if (isDoneToday) colors.accentPrimary else colors.borderSubtle
+                            ),
+                            modifier = Modifier
+                                .tactilePressScale()
+                                .clickable { onToggleToday(habit.name) }
                         ) {
-                            Text(
-                                text = "${chore.assignedDay.ifBlank { "Sat" }} ▾",
-                                color = colors.accentCyan,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                    }
-                    DropdownMenu(expanded = showDayMenu, onDismissRequest = { showDayMenu = false }) {
-                        dayOptions.forEach { d ->
-                            DropdownMenuItem(
-                                text = { Text(d) },
-                                onClick = {
-                                    showDayMenu = false
-                                    onDayChange(d)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Surface(
+                                    color = if (isDoneToday) colors.accentPrimary else Color.Transparent,
+                                    shape = CircleShape,
+                                    border = BorderStroke(
+                                        1.2.dp,
+                                        if (isDoneToday) colors.accentPrimary else colors.borderStrong
+                                    ),
+                                    modifier = Modifier.size(14.dp)
+                                ) {
+                                    if (isDoneToday) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = MarkIcons.Check,
+                                                contentDescription = null,
+                                                tint = colors.heroInk,
+                                                modifier = Modifier.size(9.dp)
+                                            )
+                                        }
+                                    }
                                 }
-                            )
+                                Text(
+                                    text = displayName,
+                                    color = if (isDoneToday) colors.inkPrimary else colors.inkSecondary,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = if (isDoneToday) FontWeight.Bold else FontWeight.SemiBold,
+                                    maxLines = 1
+                                )
+                                Text(
+                                    text = "${habit.daysLogged.size}/${habit.target}",
+                                    color = colors.inkMuted,
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                         }
                     }
                 }
@@ -2645,3 +1910,471 @@ private fun FrostedChoreRow(
         }
     }
 }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun CompactWeekendActionCard(
+    plan: Planner.WeekendActionPlan,
+    onToggleChore: (ChoreItem) -> Unit,
+    onChoreChangeDay: (ChoreItem, String) -> Unit,
+    onOpenGroceryLists: () -> Unit,
+    onOpenChoresInLibrary: () -> Unit,
+    onOpenDeskProject: ((String) -> Unit)? = null,
+    onSqueezeOptionSelected: ((String) -> Unit)? = null
+) {
+    val colors = LocalMarkColors.current
+    var choresExpanded by remember { mutableStateOf(false) }
+    var useAlternativeProject by remember(plan.topProjectPush?.projectId, plan.tradeOffChoice?.alternative?.projectId) {
+        mutableStateOf(false)
+    }
+
+    val offDaysTitle = if (plan.offDaySlots.isEmpty()) "Tight Week" else plan.offDaySlots.joinToString(" / ") { it.dayShort }
+    val offDayShorts = plan.offDaySlots.map { it.dayShort }
+    val chosenProject = if (useAlternativeProject && plan.tradeOffChoice != null) {
+        plan.tradeOffChoice.alternative
+    } else {
+        plan.topProjectPush
+    }
+
+    MarkGlassCard(
+        cornerRadius = 18.dp,
+        accentBorderColor = if (plan.squeezePrompt != null) colors.accentAmber.copy(alpha = 0.55f) else colors.accentCyan.copy(alpha = 0.42f),
+        contentPadding = PaddingValues(14.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = MarkIcons.Spark,
+                        contentDescription = null,
+                        tint = if (plan.squeezePrompt != null) colors.accentAmber else colors.accentCyan,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = "OFF-DAY PLAN · $offDaysTitle",
+                        color = if (plan.squeezePrompt != null) colors.accentAmber else colors.accentCyan,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 0.9.sp
+                    )
+                }
+                Surface(
+                    color = colors.accentCyan.copy(alpha = if (colors.isDark) 0.16f else 0.10f),
+                    shape = RoundedCornerShape(50),
+                    border = BorderStroke(1.dp, colors.accentCyan.copy(alpha = 0.42f))
+                ) {
+                    Text(
+                        text = "${com.example.mark2.data.EffortWeightCodec.formatCompactNumber(plan.remainingBandwidthDecimal)} pts open",
+                        color = colors.accentCyan,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                    )
+                }
+            }
+
+            // 0 / 1 off-day squeeze prompt from Mark
+            plan.squeezePrompt?.let { squeeze ->
+                Surface(
+                    color = colors.accentAmber.copy(alpha = if (colors.isDark) 0.15f else 0.10f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, colors.accentAmber.copy(alpha = 0.48f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = squeeze.headline,
+                            color = colors.inkPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = squeeze.message,
+                            color = colors.inkSecondary,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            squeeze.options.forEach { option ->
+                                Surface(
+                                    color = colors.glassCardElevated,
+                                    shape = RoundedCornerShape(50),
+                                    border = BorderStroke(1.dp, colors.accentAmber.copy(alpha = 0.50f)),
+                                    modifier = Modifier
+                                        .tactilePressScale()
+                                        .clickable(enabled = onSqueezeOptionSelected != null) {
+                                            onSqueezeOptionSelected?.invoke(option)
+                                        }
+                                ) {
+                                    Text(
+                                        text = option,
+                                        color = colors.inkPrimary,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Slim bandwidth split bar (supports 1, 2, or 3+ off days)
+            if (plan.offDaySlots.isNotEmpty()) {
+                val useRow = plan.offDaySlots.size <= 3
+                val renderSlot: @Composable (Planner.OffDayBandwidthSlot, Modifier) -> Unit = { slot, slotMod ->
+                    val shortFocus = when {
+                        slot.focusLabel.contains("Errands", ignoreCase = true) -> "Errands"
+                        slot.focusLabel.contains("Project", ignoreCase = true) -> "Projects"
+                        slot.focusLabel.contains("Single", ignoreCase = true) -> "All-in-One"
+                        else -> "At Home"
+                    }
+                    Surface(
+                        color = colors.glassRow,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, colors.borderSubtle),
+                        modifier = slotMod
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(1.dp)
+                        ) {
+                            Text(
+                                text = "${slot.dayShort} · $shortFocus",
+                                color = colors.inkPrimary,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
+                            )
+                            Text(
+                                text = "${com.example.mark2.data.EffortWeightCodec.formatCompactNumber(slot.committedLoadDecimal)}/${slot.capacity} load",
+                                color = colors.inkMuted,
+                                fontSize = 9.5.sp
+                            )
+                        }
+                    }
+                }
+                if (useRow) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        plan.offDaySlots.forEach { slot ->
+                            renderSlot(slot, Modifier.weight(1f))
+                        }
+                    }
+                } else {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        plan.offDaySlots.forEach { slot ->
+                            renderSlot(slot, Modifier)
+                        }
+                    }
+                }
+            }
+
+            // Row 1: Chores summary (expandable inline)
+            Surface(
+                color = colors.glassRow,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, colors.borderSubtle),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { choresExpanded = !choresExpanded }
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (plan.dueChores.isEmpty()) "No chores due" else "${plan.dueChores.size} chores",
+                            color = colors.inkPrimary,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = if (choresExpanded) "⌃" else "⌄",
+                            color = colors.inkSecondary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+
+                    AnimatedVisibility(
+                        visible = choresExpanded,
+                        enter = expandVertically(tween(MarkMotionTokens.ENTER_MS, easing = FastOutSlowInEasing)) + fadeIn(),
+                        exit = shrinkVertically(tween(MarkMotionTokens.EXIT_MS, easing = FastOutSlowInEasing)) + fadeOut()
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (plan.dueChores.isEmpty()) {
+                                Text(
+                                    text = "All recurring chores are caught up for now.",
+                                    color = colors.inkMuted,
+                                    fontSize = 11.sp
+                                )
+                            } else {
+                                plan.dueChores.forEach { chore ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clickable { onToggleChore(chore) }
+                                        ) {
+                                            Surface(
+                                                color = Color.Transparent,
+                                                shape = CircleShape,
+                                                border = BorderStroke(1.3.dp, colors.borderStrong),
+                                                modifier = Modifier.size(16.dp)
+                                            ) {}
+                                            Column {
+                                                Text(
+                                                    text = chore.title,
+                                                    color = colors.inkPrimary,
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                val weightSummary = com.example.mark2.data.EffortWeightCodec.formatWeightWithTime(chore.resolvedWeightValue())
+                                                Text(
+                                                    text = "${if (chore.isOutOfHouse()) "Errand" else "At Home"} · ${if (chore.weightConfirmed) weightSummary else "Est. $weightSummary"}",
+                                                    color = colors.inkMuted,
+                                                    fontSize = 9.5.sp
+                                                )
+                                            }
+                                        }
+                                        if (offDayShorts.isNotEmpty()) {
+                                            Surface(
+                                                color = colors.glassInput,
+                                                shape = RoundedCornerShape(6.dp),
+                                                border = BorderStroke(1.dp, colors.borderSubtle),
+                                                modifier = Modifier.clickable {
+                                                    val idx = offDayShorts.indexOfFirst {
+                                                        it.equals(chore.assignedDay, ignoreCase = true)
+                                                    }.takeIf { it >= 0 } ?: 0
+                                                    val nextDay = offDayShorts[(idx + 1) % offDayShorts.size]
+                                                    onChoreChangeDay(chore, nextDay)
+                                                }
+                                            ) {
+                                                Text(
+                                                    text = "${chore.assignedDay.ifBlank { offDayShorts.first() }} ▾",
+                                                    color = colors.inkSecondary,
+                                                    fontSize = 10.sp,
+                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Text(
+                                text = "Edit chores in Library →",
+                                color = colors.accentCyan,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clickable { onOpenChoresInLibrary() }
+                                    .padding(top = 2.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Row 2: Top Bandwidth-Matched Project Push (+ concise Trade-Off toggle)
+            Surface(
+                color = colors.glassRow,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(
+                    1.dp,
+                    if (chosenProject?.isFinishLine == true) MarkBrandPalette.BrandOrange.copy(alpha = 0.50f)
+                    else colors.borderSubtle
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(
+                        if (chosenProject != null && onOpenDeskProject != null) {
+                            Modifier.clickable { onOpenDeskProject(chosenProject.projectId) }
+                        } else Modifier
+                    )
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    if (chosenProject != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = chosenProject.title,
+                                color = colors.inkPrimary,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f).padding(end = 6.dp)
+                            )
+                            Surface(
+                                color = if (chosenProject.isFinishLine) MarkBrandPalette.BrandOrange.copy(alpha = 0.18f)
+                                else colors.accentViolet.copy(alpha = 0.18f),
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (chosenProject.isFinishLine) MarkBrandPalette.BrandOrange.copy(alpha = 0.50f)
+                                    else colors.accentViolet.copy(alpha = 0.45f)
+                                )
+                            ) {
+                                Text(
+                                    text = if (chosenProject.isFinishLine) "Final Step ★" else "${com.example.mark2.data.EffortWeightCodec.formatCompactNumber(chosenProject.effortCostDecimal)} pts",
+                                    color = if (chosenProject.isFinishLine) MarkBrandPalette.BrandOrange else colors.accentViolet,
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                        if (chosenProject.nextStep.isNotBlank()) {
+                            Text(
+                                text = "Next: ${chosenProject.nextStep}",
+                                color = colors.inkSecondary,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text(
+                            text = chosenProject.fitReason,
+                            color = colors.inkMuted,
+                            fontSize = 9.5.sp
+                        )
+
+                        plan.tradeOffChoice?.let { tradeOff ->
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.padding(top = 2.dp)
+                            ) {
+                                val primarySelected = !useAlternativeProject
+                                Surface(
+                                    color = if (primarySelected) colors.activePillBg else colors.glassInput,
+                                    shape = RoundedCornerShape(50),
+                                    modifier = Modifier.clickable { useAlternativeProject = false }
+                                ) {
+                                    Text(
+                                        text = if (tradeOff.primary.isFinishLine) "Finish ${tradeOff.primary.title}" else tradeOff.primary.title,
+                                        color = if (primarySelected) colors.activePillInk else colors.inkSecondary,
+                                        fontSize = 9.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                                Surface(
+                                    color = if (!primarySelected) colors.activePillBg else colors.glassInput,
+                                    shape = RoundedCornerShape(50),
+                                    modifier = Modifier.clickable { useAlternativeProject = true }
+                                ) {
+                                    Text(
+                                        text = "Swap: ${tradeOff.alternative.title}",
+                                        color = if (!primarySelected) colors.activePillInk else colors.inkSecondary,
+                                        fontSize = 9.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = if (plan.rankedProjects.isEmpty()) {
+                                "No active Desk project yet — add one to match open off-day bandwidth."
+                            } else {
+                                "Your free time is full — keep things light."
+                            },
+                            color = colors.inkMuted,
+                            fontSize = 11.5.sp
+                        )
+                    }
+                }
+            }
+
+            // Row 3: Grocery Run (taps into Library -> Lists with Groceries expanded)
+            Surface(
+                color = colors.glassRow,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, colors.accentEmerald.copy(alpha = 0.35f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .tactilePressScale()
+                    .clickable { onOpenGroceryLists() }
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 11.dp, vertical = 9.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ShoppingCart,
+                            contentDescription = null,
+                            tint = colors.accentEmerald,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "Grocery run",
+                            color = colors.inkPrimary,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Text(
+                        text = if (plan.openGroceryCount > 0) "${plan.openGroceryCount} open ↗" else "Open list ↗",
+                        color = colors.accentEmerald,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
+            }
+        }
+    }
+}
+

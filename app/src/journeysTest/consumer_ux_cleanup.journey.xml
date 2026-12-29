@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<journey name="Consumer UX Cleanup End-to-End Verification">
+    <description>
+        End-to-end verification of Mark-X consumer UX: 3-tab Liquid Glass bottom bar
+        (Today, Ask Mark, Library), Mark's Brain screen opened by tapping Mark's avatar,
+        full-screen 4-group Settings overhaul with progressive disclosure, optional add-on packs
+        surfaced inside Library when enabled, Developer &amp; Diagnostics sub-screen,
+        Replay Intro 5-step editorial onboarding preview, and plain-English tooltips.
+    </description>
+    <actions xml:space="preserve">
+        <action>Verify that the Today screen is visible inside its rounded translucent window pane, "DAILY BRIEF" with a compact "↻ Refresh" control is shown without any misleading "Offline mode" label or raw "/storage/emulated" path, the Settings gear icon appears top-left (no "MK-IX" label), the Saved Places location bubble appears top-right (never showing "Out" text), the 3-tab bottom bar shows "Today", "Ask Mark", and "Library", and the circular "Quick Add" orb appears beside the bottom bar</action>
+        <action>Tap the "Quick Add" orb and verify the compact menu shows "Brain Dump", "Task", "Note", "Take Photo", and "Choose Photo" (with no legacy Fridge, Kitchen, or Market actions)</action>
+        <action>Tap "Task" to open the Liquid Glass quick-capture sheet, verify it renders cleanly, and tap "Cancel" to dismiss</action>
+        <action>Tap the "Ask Mark" tab, verify the composer bar sits cleanly above the 3-tab bottom bar with a visible gap, tap Mark's avatar top-left and verify the "Mark's Brain" screen opens showing human-readable active model name ("Gemma 4 E4B" or "On-Device Model", no raw ".litertlm" filename), "Manage Model", "MARK'S VOICE" with quick voice options and "Spoken in-app captions" toggle, and "SCHEDULE SOURCE" ("Calendar App" vs "work_schedule.md"), then tap Back</action>
+        <action>Open History in Ask Mark, verify only Mark conversations are listed, return to Ask Mark, send "add task Pay electricity", verify a compact Action Chip appears with an "Undo" button, tap "Undo" and verify it flips to "Undone", then return to the "Today" tab</action>
+        <action>Tap the top-right "Saved Places" location bubble</action>
+        <action>Verify that the "Saved Places" pop-up drifts in smoothly with a title field, radius presets ("Small 150m", "Medium 250m", "Wide 400m"), and "Save This Spot" action</action>
+        <action>Tap "Close Saved Places" to dismiss the Saved Places pop-up</action>
+        <action>Tap the Settings gear icon in the top bar</action>
+        <action>Verify that full-screen Settings shows a top app bar with Back arrow and "Settings" (no floating Close button), no static "100% private — your notes stay on this phone" info card, and 4 clean groups: "APPEARANCE" (System, Light, Dark), "CONNECTIONS &amp; STORAGE" (Calendar, Health Connect, Notifications, Private Folder single-line rows), "WORKSPACE PACKS" (Kitchen — "Meals &amp; groceries", Wellness — "Habits &amp; sleep", Research Desk — "Projects &amp; notes", all OFF by default), and "PRIVACY &amp; HELP" (Web Lookup OFF by default, Replay Intro, Developer &amp; Diagnostics)</action>
+        <action>Toggle "Kitchen" ON in Settings</action>
+        <action>Tap the Back button in the Settings top app bar to return to the dashboard</action>
+        <action>Tap the "Library" tab and verify the 3-way "Lists", "Notes", and "Connections" switcher appears with "Lists" selected by default and Kitchen inside Library (not added to the 3-tab bottom bar), open it, confirm no "Fridge (Beta)" pill appears, and tap Back</action>
+        <action>Tap the Settings gear icon in the top bar</action>
+        <action>Toggle "Kitchen" back OFF, then tap "Developer &amp; Diagnostics"</action>
+        <action>Verify that "POWER PROFILE" ("Quality (Default)"), "MODEL FILES &amp; INTEGRITY", "100% LOCAL READOUT", "View Native Tool Telemetry Logs", "Automations, Cron &amp; Logs", "OPTIONAL WEB SEARCH API KEYS" (Firecrawl, Tavily, Exa), and "ON-DEVICE EVAL HARNESS" (Quick 95 / Full 114-Case) are all inside Developer &amp; Diagnostics</action>
+        <action>Tap Back to return to Settings, then tap "Replay Intro"</action>
+        <action>Verify Step 1 ("Meet Mark.") appears with "PREVIEW" and "Tap to Continue", then tap "Tap to Continue"</action>
+        <action>Verify Step 2 ("Mark Needs a Place to Operate") appears with "Choose or Create Folder" and "Use App Storage for now" (or "Tap to Continue"), then continue to Step 3</action>
+        <action>Verify Step 3 ("Give Mark His Brain") shows human-readable model names ("Gemma 4 E4B", "Memory Indexer", "Mark's Voice") with no raw ".litertlm" filename in the primary label, "Download Mark's Brain", and "Already have the model on your phone? Pick from storage", then tap "Download Mark's Brain"</action>
+        <action>Verify Step 4 ("Booting Up") shows the trapezoidal Mark mascot animation, NO duplicate "Background" label inside the progress card, and a single muted "Skip setup for now" link at the bottom, then tap "Skip setup for now"</action>
+        <action>Verify Step 5 shows full-screen editorial slides (no chat bubbles and no grocery slide): Slide 1 ("What's your name?"), Slide 2 ("What do you do for work?"), Slide 3 ("Are your work shifts on your phone's calendar?"), Slide 4 ("Which habits do you want to track?"), Slide 5 ("What are a few goals you're working toward?"), Slide 6 ("What are 1–3 regular chores you want Mark to track?"), Slide 7 ("Share location for arrival reminders?"), stepping through with Skip / Not now to return cleanly to Today</action>
+        <action>Tap the Settings gear icon, open "Developer &amp; Diagnostics", and tap "Replay Page Tooltips"</action>
+        <action>Verify that the Today Launch Spotlight Step 1 tooltip appears with plain-English copy (no "Chief of Staff"), plus visible "Skip" and "Next" controls</action>
+        <action>Tap "Next", verify Step 2 highlights the "Quick Add" orb with the "Quick Add: Tasks, Notes &amp; Photos" tooltip card visibly rendered inside safe screen bounds with both "Skip" and "Got it" visible, then tap "Got it" to dismiss the Today walkthrough cleanly</action>
+    </actions>
+</journey>

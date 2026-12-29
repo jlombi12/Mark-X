@@ -3,20 +3,11 @@ package com.example.mark2.ui.dashboard
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -26,7 +17,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -35,10 +25,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -58,9 +46,8 @@ import com.example.mark2.domain.LocalPdfRecipeParser
 import com.example.mark2.domain.MarkStation
 import com.example.mark2.domain.ParsedMealPlanItem
 import com.example.mark2.ui.theme.LocalMarkColors
-import com.example.mark2.ui.theme.MarkMotionTokens
+import com.example.mark2.ui.theme.MarkGlyphIcon
 import com.example.mark2.ui.theme.markBlur
-import com.example.mark2.ui.theme.rememberReducedMotionEnabled
 import com.example.mark2.ui.theme.tactilePressScale
 import com.example.mark2.worker.MealSlot
 import com.example.mark2.worker.RecipeCard
@@ -69,13 +56,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
-
-private enum class KitchenOverlay {
-    NONE,
-    GROCERY,
-    MEAL_PLAN,
-    RECIPES
-}
 
 private data class GroupedGroceriesResult(
     val byStore: LinkedHashMap<String, List<MarkdownListItem>>,
@@ -86,29 +66,15 @@ private data class GroupedGroceriesResult(
 fun SousChefPane(
     repository: VaultRepository,
     selectedTab: Int,
-    onSelectTab: (Int) -> Unit,
     onOpenVaultFile: (String) -> Unit,
     onOpenStationChat: (MarkStation) -> Unit = {}
 ) {
     val colors = LocalMarkColors.current
     val context = LocalContext.current
-    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
-    val reducedMotion = rememberReducedMotionEnabled()
 
     var sousChefEngine by remember { mutableStateOf<SousChefEngine?>(null) }
     var allRecipes by remember { mutableStateOf<List<RecipeCard>>(emptyList()) }
-
-    // Persisted Experimental Fridge View toggle (OFF by default -> clean Bento/List layout first)
-    val experimentalFridgeEnabled by repository.experimentalFridgeEnabled.collectAsState()
-    val isListView = !experimentalFridgeEnabled
-
-    // Only evaluate random-encounter Fridge Post-Its when Experimental Fridge View is enabled
-    LaunchedEffect(experimentalFridgeEnabled) {
-        if (experimentalFridgeEnabled) {
-            repository.evaluateFridgePostIts()
-        }
-    }
 
     // Live Kitchen Vault state
     val inventoryItems by repository.zonedInventory.collectAsState()
@@ -116,11 +82,9 @@ fun SousChefPane(
     val rawGroceries by repository.groceries.collectAsState()
     val preferences by repository.preferences.collectAsState()
     val mealPlanText by repository.mealPlan.collectAsState()
-    val fridgePostItsData by repository.fridgePostIts.collectAsState()
     val recentMutations by repository.recentMutations.collectAsState()
 
-    // Shared interactive states for overlays, recipes & receipts
-    var activeOverlay by remember { mutableStateOf(KitchenOverlay.NONE) }
+    // Shared interactive states for recipes & receipts
     var stageReceiptBanner by remember { mutableStateOf<String?>(null) }
     var recipeRefreshTick by remember { mutableIntStateOf(0) }
     var selectedSlot by remember { mutableStateOf(MealSlot.DINNER) }
@@ -415,15 +379,6 @@ fun SousChefPane(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    KitchenViewModeToggle(
-                        isListView = isListView,
-                        reducedMotion = reducedMotion,
-                        onToggle = { nextList ->
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            repository.setExperimentalFridgeEnabled(!nextList)
-                        }
-                    )
-
                     Surface(
                         color = colors.accentCyan.copy(alpha = if (colors.isDark) 0.16f else 0.11f),
                         shape = RoundedCornerShape(10.dp),
@@ -432,15 +387,24 @@ fun SousChefPane(
                             .tactilePressScale()
                             .clickable { onOpenStationChat(MarkStation.SOUS_CHEF) }
                     ) {
-                        Text(
-                            text = "Sous Chef",
-                            color = colors.accentCyan,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            maxLines = 1,
-                            softWrap = false,
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
                             modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
-                        )
+                        ) {
+                            MarkGlyphIcon(
+                                tint = colors.accentCyan,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = "Ask Mark",
+                                color = colors.accentCyan,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
                     }
 
                     // Subtle Kitchen notes shortcut (clean user-facing label)
@@ -503,394 +467,35 @@ fun SousChefPane(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // --- MAIN KITCHEN SURFACE: VISUAL FRENCH-DOOR FRIDGE vs FLAT LIST VIEW ---
-            if (!isListView) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .padding(bottom = 96.dp)
-                ) {
-                    KitchenFridgeVisual(
-                        repository = repository,
-                        inventoryItems = inventoryItems,
-                        expiringItems = expiringItems,
-                        parsedMeals = parsedMeals,
-                        groupedGroceries = groupedGroceries.byStore,
-                        unassignedGroceries = groupedGroceries.unassigned,
-                        fridgePostItsData = fridgePostItsData,
-                        topRecipes = allRecipes,
-                        totalRecipeCount = allRecipes.size,
-                        reducedMotion = reducedMotion,
-                        onOpenGroceryOverlay = {
-                            onSelectTab(1)
-                            activeOverlay = KitchenOverlay.GROCERY
-                        },
-                        onOpenMealPlanOverlay = {
-                            onSelectTab(2)
-                            activeOverlay = KitchenOverlay.MEAL_PLAN
-                        },
-                        onOpenRecipesOverlay = {
-                            onSelectTab(2)
-                            activeOverlay = KitchenOverlay.RECIPES
-                        },
-                        onQuickPlanRecipe = planRecipeAction,
-                        onDoorStateChanged = { isOpen ->
-                            if (isOpen) onSelectTab(0)
-                        }
-                    )
-                }
-            } else {
-                // LIST VIEW MODE: Flat, zero-animation, fast-scanning layout
-                KitchenListViewMode(
-                    repository = repository,
-                    groupedGroceries = groupedGroceries,
-                    dynamicStoreOptions = dynamicStoreOptions,
-                    parsedMeals = parsedMeals,
-                    expiringItems = expiringItems,
-                    inventoryItems = inventoryItems,
-                    allRecipes = allRecipes,
-                    selectedSlot = selectedSlot,
-                    onSelectSlot = { selectedSlot = it },
-                    recentlyCookedMeal = recentlyCookedMeal,
-                    onRecentlyCookedChanged = { recentlyCookedMeal = it },
-                    searchQuery = recipeSearchQuery,
-                    onSearchQueryChange = { recipeSearchQuery = it },
-                    expandedRecipeId = expandedRecipeId,
-                    onToggleExpandRecipe = { id ->
-                        expandedRecipeId = if (expandedRecipeId == id) null else id
-                    },
-                    isImportingPdf = isImportingPdf,
-                    onLaunchPdfImport = { pdfPickerLauncher.launch(arrayOf("application/pdf", "image/*")) },
-                    onOpenPasteDialog = { showPasteDialog = true },
-                    onPlanRecipe = planRecipeAction,
-                    onRenameRecipe = { recipe ->
-                        renameDraftText = recipe.title
-                        recipePendingRename = recipe
-                    },
-                    onDeleteRecipe = { recipe -> recipePendingDelete = recipe }
-                )
-            }
-        }
-
-        // --- FOCUSED POP-UP OVERLAYS (Meal Plan / Store-Grouped Grocery List / Recipe Library) ---
-        val enterTransition = if (reducedMotion) {
-            fadeIn(animationSpec = tween(0))
-        } else {
-            fadeIn(animationSpec = tween(MarkMotionTokens.ENTER_MS, easing = FastOutSlowInEasing)) +
-                scaleIn(
-                    initialScale = 0.94f,
-                    animationSpec = tween(MarkMotionTokens.ENTER_MS, easing = FastOutSlowInEasing)
-                )
-        }
-        val exitTransition = if (reducedMotion) {
-            fadeOut(animationSpec = tween(0))
-        } else {
-            fadeOut(animationSpec = tween(MarkMotionTokens.EXIT_MS, easing = FastOutSlowInEasing)) +
-                scaleOut(
-                    targetScale = 0.94f,
-                    animationSpec = tween(MarkMotionTokens.EXIT_MS, easing = FastOutSlowInEasing)
-                )
-        }
-
-        AnimatedVisibility(
-            visible = activeOverlay != KitchenOverlay.NONE && !isListView,
-            enter = enterTransition,
-            exit = exitTransition,
-            modifier = Modifier.fillMaxSize()
-        ) {
-            val currentOverlay = activeOverlay
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clip(RoundedCornerShape(22.dp))
-                    .background(colors.scrim)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) { activeOverlay = KitchenOverlay.NONE }
-                    .padding(horizontal = 4.dp, vertical = 10.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Surface(
-                    color = colors.modalBg,
-                    shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(1.dp, colors.borderGlass),
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null
-                        ) { /* absorb backdrop taps */ }
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(14.dp)
-                    ) {
-                        val overlayTitle = when (currentOverlay) {
-                            KitchenOverlay.GROCERY -> "Grocery List"
-                            KitchenOverlay.MEAL_PLAN -> "Weekly Meal Plan"
-                            KitchenOverlay.RECIPES -> "Recipe Library"
-                            KitchenOverlay.NONE -> ""
-                        }
-                        val overlayEyebrow = when (currentOverlay) {
-                            KitchenOverlay.GROCERY -> "GROUPED BY STORE"
-                            KitchenOverlay.MEAL_PLAN -> "BREAKFASTS & DINNERS"
-                            KitchenOverlay.RECIPES -> "RANKED BY INVENTORY"
-                            KitchenOverlay.NONE -> ""
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                                Text(
-                                    text = overlayEyebrow,
-                                    color = colors.accentCyan,
-                                    fontSize = 9.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    letterSpacing = 0.9.sp
-                                )
-                                Text(
-                                    text = overlayTitle,
-                                    color = colors.inkPrimary,
-                                    fontSize = 17.sp,
-                                    fontWeight = FontWeight.ExtraBold
-                                )
-                            }
-
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Surface(
-                                    color = colors.accentCyan.copy(alpha = if (colors.isDark) 0.16f else 0.10f),
-                                    shape = RoundedCornerShape(9.dp),
-                                    border = BorderStroke(1.dp, colors.accentCyan.copy(alpha = 0.42f)),
-                                    modifier = Modifier.clickable {
-                                        activeOverlay = KitchenOverlay.NONE
-                                        onOpenStationChat(MarkStation.SOUS_CHEF)
-                                    }
-                                ) {
-                                    Text(
-                                        text = "Ask Sous Chef",
-                                        color = colors.accentCyan,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
-                                    )
-                                }
-
-                                Surface(
-                                    color = colors.activePillBg,
-                                    shape = RoundedCornerShape(9.dp),
-                                    modifier = Modifier.clickable { activeOverlay = KitchenOverlay.NONE }
-                                ) {
-                                    Text(
-                                        text = "Done",
-                                        color = colors.activePillInk,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                                    )
-                                }
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(10.dp))
-
-                        when (currentOverlay) {
-                            KitchenOverlay.GROCERY -> {
-                                LazyColumn(
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentPadding = PaddingValues(bottom = 28.dp),
-                                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    item {
-                                        QuickAddGroceryRow(
-                                            storeOptions = dynamicStoreOptions,
-                                            repository = repository
-                                        )
-                                    }
-                                    item {
-                                        StoreGroupedGrocerySection(
-                                            grouped = groupedGroceries,
-                                            dynamicStoreOptions = dynamicStoreOptions,
-                                            repository = repository
-                                        )
-                                    }
-                                }
-                            }
-
-                            KitchenOverlay.MEAL_PLAN -> {
-                                LazyColumn(
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentPadding = PaddingValues(bottom = 28.dp),
-                                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    item {
-                                        WeeklyMealPlanCard(
-                                            parsedMeals = parsedMeals,
-                                            selectedSlot = selectedSlot,
-                                            onSelectSlot = { selectedSlot = it },
-                                            recentlyCookedMeal = recentlyCookedMeal,
-                                            onRecentlyCookedChanged = { recentlyCookedMeal = it },
-                                            inventoryItems = inventoryItems,
-                                            repository = repository
-                                        )
-                                    }
-                                    item {
-                                        Surface(
-                                            color = colors.accentViolet.copy(alpha = if (colors.isDark) 0.16f else 0.10f),
-                                            shape = RoundedCornerShape(12.dp),
-                                            border = BorderStroke(1.dp, colors.accentViolet.copy(alpha = 0.45f)),
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clickable { activeOverlay = KitchenOverlay.RECIPES }
-                                        ) {
-                                            Text(
-                                                text = "Browse Recipe Library (${allRecipes.size} saved) →",
-                                                color = colors.accentViolet,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                textAlign = TextAlign.Center,
-                                                modifier = Modifier.padding(vertical = 10.dp, horizontal = 12.dp)
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-
-                            KitchenOverlay.RECIPES -> {
-                                val filtered = allRecipes.filter {
-                                    recipeSearchQuery.isBlank() ||
-                                        it.title.contains(recipeSearchQuery, ignoreCase = true) ||
-                                        it.ingredients.any { ing -> ing.display.contains(recipeSearchQuery, ignoreCase = true) }
-                                }
-                                LazyColumn(
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentPadding = PaddingValues(bottom = 28.dp),
-                                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    item {
-                                        RecipeLibraryControls(
-                                            selectedSlot = selectedSlot,
-                                            onSelectSlot = { selectedSlot = it },
-                                            searchQuery = recipeSearchQuery,
-                                            onSearchQueryChange = { recipeSearchQuery = it },
-                                            isImportingPdf = isImportingPdf,
-                                            onLaunchPdfImport = { pdfPickerLauncher.launch(arrayOf("application/pdf", "image/*")) },
-                                            onOpenPasteDialog = { showPasteDialog = true }
-                                        )
-                                    }
-                                    if (filtered.isEmpty()) {
-                                        item {
-                                            Text(
-                                                text = if (allRecipes.isEmpty()) {
-                                                    "No saved recipes yet. Import a PDF, photo, or paste recipe text above."
-                                                } else {
-                                                    "No recipes match \"$recipeSearchQuery\"."
-                                                },
-                                                color = colors.inkMuted,
-                                                fontSize = 12.sp,
-                                                modifier = Modifier.padding(vertical = 8.dp)
-                                            )
-                                        }
-                                    } else {
-                                        items(filtered, key = { "overlay_recipe_${it.filePath.ifBlank { it.id }}" }) { recipe ->
-                                            RecipeCardRow(
-                                                recipe = recipe,
-                                                isExpanded = expandedRecipeId == recipe.id,
-                                                onToggleExpand = {
-                                                    expandedRecipeId = if (expandedRecipeId == recipe.id) null else recipe.id
-                                                },
-                                                onPlan = { planRecipeAction(recipe) },
-                                                onRename = {
-                                                    renameDraftText = recipe.title
-                                                    recipePendingRename = recipe
-                                                },
-                                                onDelete = { recipePendingDelete = recipe }
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-
-                            KitchenOverlay.NONE -> Unit
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun KitchenViewModeToggle(
-    isListView: Boolean,
-    reducedMotion: Boolean,
-    onToggle: (Boolean) -> Unit
-) {
-    val colors = LocalMarkColors.current
-    val dur = if (reducedMotion) 0 else MarkMotionTokens.MENU_EXIT_MS
-
-    val listBg by animateColorAsState(
-        targetValue = if (isListView) colors.activePillBg else Color.Transparent,
-        animationSpec = tween(dur),
-        label = "kitchen_toggle_list_bg"
-    )
-    val fridgeBg by animateColorAsState(
-        targetValue = if (!isListView) colors.activePillBg else Color.Transparent,
-        animationSpec = tween(dur),
-        label = "kitchen_toggle_fridge_bg"
-    )
-
-    Surface(
-        color = colors.inactivePillBg,
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, colors.borderSubtle)
-    ) {
-        Row(
-            modifier = Modifier.padding(2.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(listBg)
-                    .clickable { if (!isListView) onToggle(true) }
-                    .padding(horizontal = 7.dp, vertical = 4.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = "List",
-                    color = if (isListView) colors.activePillInk else colors.inkSecondary,
-                    fontSize = 9.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    softWrap = false
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(fridgeBg)
-                    .clickable { if (isListView) onToggle(false) }
-                    .padding(horizontal = 7.dp, vertical = 4.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = "Fridge (Beta)",
-                    color = if (!isListView) colors.activePillInk else colors.inkSecondary,
-                    fontSize = 9.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    softWrap = false
-                )
-            }
+            // --- MAIN KITCHEN SURFACE: CLEAN LIST VIEW ---
+            KitchenListViewMode(
+                repository = repository,
+                groupedGroceries = groupedGroceries,
+                dynamicStoreOptions = dynamicStoreOptions,
+                parsedMeals = parsedMeals,
+                expiringItems = expiringItems,
+                inventoryItems = inventoryItems,
+                allRecipes = allRecipes,
+                selectedSlot = selectedSlot,
+                onSelectSlot = { selectedSlot = it },
+                recentlyCookedMeal = recentlyCookedMeal,
+                onRecentlyCookedChanged = { recentlyCookedMeal = it },
+                searchQuery = recipeSearchQuery,
+                onSearchQueryChange = { recipeSearchQuery = it },
+                expandedRecipeId = expandedRecipeId,
+                onToggleExpandRecipe = { id ->
+                    expandedRecipeId = if (expandedRecipeId == id) null else id
+                },
+                isImportingPdf = isImportingPdf,
+                onLaunchPdfImport = { pdfPickerLauncher.launch(arrayOf("application/pdf", "image/*")) },
+                onOpenPasteDialog = { showPasteDialog = true },
+                onPlanRecipe = planRecipeAction,
+                onRenameRecipe = { recipe ->
+                    renameDraftText = recipe.title
+                    recipePendingRename = recipe
+                },
+                onDeleteRecipe = { recipe -> recipePendingDelete = recipe }
+            )
         }
     }
 }
@@ -1302,7 +907,7 @@ private fun QuickAddGroceryRow(
             ) {
                 Text(
                     text = "+ Add",
-                    color = if (colors.isDark) Color(0xFF0A1020) else Color.White,
+                    color = if (colors.isDark) colors.drawerBg else Color.White,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.ExtraBold,
                     modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
@@ -1672,7 +1277,7 @@ private fun WeeklyMealPlanCard(
             ) {
                 Text(
                     text = "+ Add",
-                    color = if (colors.isDark) Color(0xFF0A1020) else Color.White,
+                    color = if (colors.isDark) colors.drawerBg else Color.White,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.ExtraBold,
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)

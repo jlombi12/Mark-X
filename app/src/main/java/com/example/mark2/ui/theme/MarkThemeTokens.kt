@@ -2,6 +2,7 @@ package com.example.mark2.ui.theme
 
 import android.app.Activity
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -17,13 +18,16 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import dev.chrisbanes.haze.HazeInput
 import dev.chrisbanes.haze.HazePerformanceMode
+import dev.chrisbanes.haze.HazeSourceSelection
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.blur.HazeBlurStyle
 import dev.chrisbanes.haze.blur.HazeColorEffect
@@ -31,6 +35,16 @@ import dev.chrisbanes.haze.blur.hazeBlur
 import dev.chrisbanes.haze.glass.GlassStyle
 import dev.chrisbanes.haze.glass.hazeGlass
 import kotlinx.serialization.Serializable
+
+/**
+ * Z-index ordering constants for Haze 2.1 source capture layers.
+ */
+object MarkHazeLayers {
+    const val SKY_BACKDROP_Z = 0f
+    const val SCROLL_CONTENT_Z = 1f
+    val SkyOnlySelection: HazeSourceSelection =
+        HazeSourceSelection.Behind.where { it.zIndex <= SKY_BACKDROP_Z }
+}
 
 @Serializable
 enum class MarkThemeMode {
@@ -65,7 +79,7 @@ data class MarkColors(
     val drawerSurface: Color,
     val modalBg: Color,
     val scrim: Color,
-    // Focus Hero Card (terracotta coral editorial gradient in Light; smoked violet-indigo in Dark)
+    // Focus Hero Card
     val heroGradientStart: Color,
     val heroGradientEnd: Color,
     val heroInk: Color,
@@ -82,12 +96,17 @@ data class MarkColors(
     val activePillInk: Color,
     val inactivePillBg: Color,
     val inactivePillInk: Color,
-    // Borders
+    // Borders & specular meniscus highlights
     val borderSubtle: Color,
     val borderStrong: Color,
     val borderGlass: Color,
-    // Semantic accents
+    val meniscusTop: Color,
+    val meniscusBottom: Color,
+    // Semantic & brand accents
     val accentPrimary: Color,
+    val accentPrimaryBright: Color,
+    val opticalNavy: Color,
+    val opticalCyan: Color,
     val accentCyan: Color,
     val accentViolet: Color,
     val accentEmerald: Color,
@@ -96,88 +115,110 @@ data class MarkColors(
     val accentTelemetry: Color
 )
 
+/**
+ * Tuned frosted-glass optical defaults for Mark Bentos and surfaces.
+ */
+object MarkGlassDefaults {
+    const val DARK_BLUR_TINT_ALPHA = 0.72f
+    const val LIGHT_BLUR_TINT_ALPHA = 0.78f
+    const val DARK_REFRACTION_ALPHA = 0.56f
+    const val LIGHT_REFRACTION_ALPHA = 0.70f
+    const val DEFAULT_BLUR_RADIUS_DP = 28f
+    const val DEFAULT_BORDER_WIDTH_DP = 1.2f
+}
+
 val DarkMarkColors = MarkColors(
     isDark = true,
-    skyTop = Color(0xFF231344),
-    skyMid = Color(0xFF130B29),
-    skyBottom = Color(0xFF080512),
-    orbPrimary = Color(0xFF38BDF8).copy(alpha = 0.36f),
-    orbSecondary = Color(0xFF86C2F0).copy(alpha = 0.32f),
-    glassBase = Color(0xFF6AA6D8),
-    glassCard = Color(0xFF1A1130),
-    glassCardElevated = Color(0xFF241842),
-    glassRow = Color(0xFF21173B).copy(alpha = 0.76f),
-    glassInput = Color(0xFF241842),
-    drawerBg = Color(0xFF140D28),
-    drawerSurface = Color(0xFF1E1438),
-    modalBg = Color(0xFF18112B),
-    scrim = Color.Black.copy(alpha = 0.56f),
-    heroGradientStart = Color(0xFF2A1B52),
-    heroGradientEnd = Color(0xFF1B1238),
-    heroInk = Color(0xFFF4F4F8),
-    heroInkMuted = Color(0xFFC7BFE0),
-    heroBadgeBg = Color(0xFF38BDF8).copy(alpha = 0.18f),
-    heroBadgeInk = Color(0xFF38BDF8),
-    heroBorder = Color(0xFF38BDF8).copy(alpha = 0.52f),
-    inkPrimary = Color(0xFFF4F4F8),
-    inkSecondary = Color(0xFFC8C2DC),
-    inkMuted = Color(0xFF948CAE),
-    activePillBg = Color(0xFFF4F4F8),
-    activePillInk = Color(0xFF18112B),
-    inactivePillBg = Color(0xFF1A1130),
-    inactivePillInk = Color(0xFFE4E0F2),
-    borderSubtle = Color.White.copy(alpha = 0.18f),
-    borderStrong = Color.White.copy(alpha = 0.36f),
-    borderGlass = Color.White.copy(alpha = 0.38f),
-    accentPrimary = Color(0xFFC084FC),
-    accentCyan = Color(0xFF38BDF8),
-    accentViolet = Color(0xFFC084FC),
+    skyTop = Color(0xFF111318),
+    skyMid = Color(0xFF0D0E12),
+    skyBottom = Color(0xFF090A0D),
+    orbPrimary = Color(0xFFDF4716).copy(alpha = 0.20f),
+    orbSecondary = Color(0xFF10094D).copy(alpha = 0.28f),
+    glassBase = Color(0xFF12141A),
+    glassCard = Color(0xFF0B0D12),
+    glassCardElevated = Color(0xFF232323),
+    glassRow = Color(0xFF12141B).copy(alpha = 0.86f),
+    glassInput = Color(0xFF101218),
+    drawerBg = Color(0xFF0C0D0F),
+    drawerSurface = Color(0xFF121419),
+    modalBg = Color(0xFF0D0F14),
+    scrim = Color(0xFF050608).copy(alpha = 0.72f),
+    heroGradientStart = Color(0xFF232323),
+    heroGradientEnd = Color(0xFF0C0D0F),
+    heroInk = Color(0xFFE9E2CF),
+    heroInkMuted = Color(0xFFB8B2A3),
+    heroBadgeBg = Color(0xFFDF4716).copy(alpha = 0.22f),
+    heroBadgeInk = Color(0xFFF65E1D),
+    heroBorder = Color(0xFFDF4716).copy(alpha = 0.64f),
+    inkPrimary = Color(0xFFE9E2CF),
+    inkSecondary = Color(0xFFC4BEB0),
+    inkMuted = Color(0xFF969186),
+    activePillBg = Color(0xFFE9E2CF),
+    activePillInk = Color(0xFF0C0D0F),
+    inactivePillBg = Color(0xFF14161D),
+    inactivePillInk = Color(0xFFE9E2CF),
+    borderSubtle = Color(0xFFE9E2CF).copy(alpha = 0.22f),
+    borderStrong = Color(0xFFE9E2CF).copy(alpha = 0.40f),
+    borderGlass = Color(0xFFE9E2CF).copy(alpha = 0.38f),
+    meniscusTop = Color.White.copy(alpha = 0.56f),
+    meniscusBottom = Color(0xFFE9E2CF).copy(alpha = 0.20f),
+    accentPrimary = Color(0xFFDF4716),
+    accentPrimaryBright = Color(0xFFF65E1D),
+    opticalNavy = Color(0xFF10094D),
+    opticalCyan = Color(0xFF00FFFF),
+    accentCyan = Color(0xFF00FFFF),
+    accentViolet = Color(0xFFF65E1D),
     accentEmerald = Color(0xFF34D399),
     accentAmber = Color(0xFFFBBF24),
-    accentCoral = Color(0xFFF87171),
-    accentTelemetry = Color(0xFF38BDF8)
+    accentCoral = Color(0xFFFB7185),
+    accentTelemetry = Color(0xFFF65E1D)
 )
 
 val LightMarkColors = MarkColors(
     isDark = false,
-    skyTop = Color(0xFFF4ECE6),
-    skyMid = Color(0xFFEADBD1),
-    skyBottom = Color(0xFFE1CEC2),
-    orbPrimary = Color(0xFFEA735B).copy(alpha = 0.22f),
-    orbSecondary = Color(0xFFFFFFFF).copy(alpha = 0.62f),
-    glassBase = Color(0xFFFFFFFF),
-    glassCard = Color(0xFFFFFFFF).copy(alpha = 0.68f),
-    glassCardElevated = Color(0xFFFFFFFF).copy(alpha = 0.84f),
-    glassRow = Color(0xFFFFFFFF).copy(alpha = 0.68f),
-    glassInput = Color(0xFFFFFFFF).copy(alpha = 0.88f),
-    drawerBg = Color(0xFFF5EEE9),
-    drawerSurface = Color(0xFFFFFFFF).copy(alpha = 0.78f),
-    modalBg = Color(0xFFF7F2EE),
-    scrim = Color(0xFF18181B).copy(alpha = 0.34f),
-    heroGradientStart = Color(0xFFE05A47),
-    heroGradientEnd = Color(0xFFEA735B),
+    skyTop = Color(0xFFF7F4EF),
+    skyMid = Color(0xFFF3EFE8),
+    skyBottom = Color(0xFFEFEAE2),
+    orbPrimary = Color(0xFFDF4716).copy(alpha = 0.12f),
+    orbSecondary = Color(0xFFFFFFFF).copy(alpha = 0.70f),
+    glassBase = Color(0xFFFAF8F4),
+    glassCard = Color(0xFFFAF8F4).copy(alpha = 0.80f),
+    glassCardElevated = Color(0xFFFFFDF9).copy(alpha = 0.90f),
+    glassRow = Color(0xFFFAF8F4).copy(alpha = 0.80f),
+    glassInput = Color(0xFFFFFDF9).copy(alpha = 0.90f),
+    drawerBg = Color(0xFFF7F4EF),
+    drawerSurface = Color(0xFFFAF8F4).copy(alpha = 0.86f),
+    modalBg = Color(0xFFF7F4EF),
+    scrim = Color(0xFF141518).copy(alpha = 0.42f),
+    heroGradientStart = Color(0xFFDF4716),
+    heroGradientEnd = Color(0xFFF65E1D),
     heroInk = Color(0xFFFFFFFF),
-    heroInkMuted = Color(0xFFFFF1ED),
-    heroBadgeBg = Color(0xFFFFFFFF).copy(alpha = 0.22f),
+    heroInkMuted = Color(0xFFF7F4EF),
+    heroBadgeBg = Color(0xFFFFFFFF).copy(alpha = 0.24f),
     heroBadgeInk = Color(0xFFFFFFFF),
-    heroBorder = Color(0xFFFFFFFF).copy(alpha = 0.34f),
-    inkPrimary = Color(0xFF18181B),
-    inkSecondary = Color(0xFF4A4A52),
-    inkMuted = Color(0xFF71717A),
-    activePillBg = Color(0xFF18181B),
-    activePillInk = Color(0xFFFAF8F6),
-    inactivePillBg = Color(0xFFFFFFFF).copy(alpha = 0.66f),
-    inactivePillInk = Color(0xFF18181B),
-    borderSubtle = Color(0xFF18181B).copy(alpha = 0.10f),
-    borderStrong = Color(0xFF18181B).copy(alpha = 0.22f),
-    borderGlass = Color(0xFFFFFFFF).copy(alpha = 0.72f),
-    accentPrimary = Color(0xFFE05A47),
-    accentCyan = Color(0xFF0369A1),
-    accentViolet = Color(0xFF6D28D9),
+    heroBorder = Color(0xFFFFFFFF).copy(alpha = 0.50f),
+    inkPrimary = Color(0xFF141518),
+    inkSecondary = Color(0xFF3A3B41),
+    inkMuted = Color(0xFF5D5E66),
+    activePillBg = Color(0xFF141518),
+    activePillInk = Color(0xFFF7F4EF),
+    inactivePillBg = Color(0xFFFAF8F4).copy(alpha = 0.78f),
+    inactivePillInk = Color(0xFF141518),
+    borderSubtle = Color(0xFF141518).copy(alpha = 0.18f),
+    borderStrong = Color(0xFF141518).copy(alpha = 0.34f),
+    borderGlass = Color(0xFFFFFFFF).copy(alpha = 0.92f),
+    meniscusTop = Color.White.copy(alpha = 0.98f),
+    meniscusBottom = Color(0xFF141518).copy(alpha = 0.24f),
+    accentPrimary = Color(0xFFDF4716),
+    accentPrimaryBright = Color(0xFFF65E1D),
+    opticalNavy = Color(0xFF10094D),
+    opticalCyan = Color(0xFF00FFFF),
+    accentCyan = Color(0xFF0E7490),
+    accentViolet = Color(0xFFC2410C),
     accentEmerald = Color(0xFF047857),
     accentAmber = Color(0xFFB45309),
-    accentCoral = Color(0xFFE05A47),
-    accentTelemetry = Color(0xFFE6392E)
+    accentCoral = Color(0xFFDC2626),
+    accentTelemetry = Color(0xFFDF4716)
 )
 
 val LocalMarkColors = staticCompositionLocalOf { DarkMarkColors }
@@ -214,12 +255,13 @@ fun MarkTheme(
     val materialScheme = remember(useDark, markColors) {
         if (useDark) {
             darkColorScheme(
-                primary = markColors.accentCyan,
-                secondary = markColors.accentViolet,
+                primary = markColors.accentPrimary,
+                secondary = markColors.accentPrimaryBright,
+                tertiary = markColors.opticalCyan,
                 background = markColors.skyBottom,
                 surface = markColors.drawerBg,
                 surfaceVariant = markColors.glassCardElevated,
-                onPrimary = markColors.activePillInk,
+                onPrimary = Color.White,
                 onBackground = markColors.inkPrimary,
                 onSurface = markColors.inkPrimary,
                 onSurfaceVariant = markColors.inkSecondary,
@@ -228,11 +270,12 @@ fun MarkTheme(
         } else {
             lightColorScheme(
                 primary = markColors.accentPrimary,
-                secondary = markColors.accentTelemetry,
+                secondary = markColors.accentPrimaryBright,
+                tertiary = markColors.opticalNavy,
                 background = markColors.skyTop,
                 surface = markColors.drawerBg,
                 surfaceVariant = markColors.glassCardElevated,
-                onPrimary = markColors.heroInk,
+                onPrimary = Color.White,
                 onBackground = markColors.inkPrimary,
                 onSurface = markColors.inkPrimary,
                 onSurfaceVariant = markColors.inkSecondary,
@@ -250,9 +293,43 @@ fun MarkTheme(
 }
 
 /**
+ * Subtle specular meniscus rim border with a brighter top-edge highlight and softer bottom rim.
+ */
+fun Modifier.markMeniscusBorder(
+    shape: Shape = RoundedCornerShape(20.dp),
+    borderWidth: Dp = MarkGlassDefaults.DEFAULT_BORDER_WIDTH_DP.dp,
+    accentBorderColor: Color? = null
+): Modifier = composed {
+    val colors = LocalMarkColors.current
+    val topColor = if (accentBorderColor != null) {
+        accentBorderColor.copy(alpha = if (colors.isDark) 0.94f else 0.86f)
+    } else {
+        colors.meniscusTop
+    }
+    val midColor = if (accentBorderColor != null) {
+        accentBorderColor.copy(alpha = if (colors.isDark) 0.56f else 0.48f)
+    } else {
+        colors.borderGlass.copy(alpha = if (colors.isDark) 0.26f else 0.56f)
+    }
+    val bottomColor = if (accentBorderColor != null) {
+        accentBorderColor.copy(alpha = if (colors.isDark) 0.36f else 0.32f)
+    } else {
+        colors.meniscusBottom
+    }
+    this.border(
+        width = borderWidth,
+        brush = Brush.verticalGradient(
+            0f to topColor,
+            0.35f to midColor,
+            1f to bottomColor
+        ),
+        shape = shape
+    )
+}
+
+/**
  * Theme-aware Haze 2.1.0 Refraction Glass modifier (`haze-glass`).
- * Light Mode renders crisp milky frosted glass over warm sandstone;
- * Dark Mode retains deep cosmic smoked glass.
+ * Light Mode renders luminous alabaster glass; Dark Mode renders smoked obsidian glass.
  */
 fun Modifier.markGlass(
     tintColor: Color? = null,
@@ -265,14 +342,23 @@ fun Modifier.markGlass(
     val shape = RoundedCornerShape(cornerRadius)
 
     val resolvedTint = tintColor ?: colors.glassBase
-    val resolvedAlpha = glassAlpha ?: if (colors.isDark) 0.26f else 0.56f
+    val resolvedAlpha = glassAlpha ?: if (colors.isDark) {
+        MarkGlassDefaults.DARK_REFRACTION_ALPHA
+    } else {
+        MarkGlassDefaults.LIGHT_REFRACTION_ALPHA
+    }
 
     if (hazeState != null) {
         val glassStyle = remember(resolvedTint, cornerRadius, resolvedAlpha, colors.isDark) {
             GlassStyle.regular.then {
+                specularIntensity(if (colors.isDark) 0.66f else 0.74f)
                 backgroundColor(
                     resolvedTint.copy(
-                        alpha = if (colors.isDark) resolvedAlpha * 0.45f else (resolvedAlpha * 0.85f).coerceAtMost(0.72f)
+                        alpha = if (colors.isDark) {
+                            (resolvedAlpha * 0.86f).coerceAtMost(0.80f)
+                        } else {
+                            (resolvedAlpha * 0.86f).coerceAtMost(0.82f)
+                        }
                     )
                 )
                 tint(resolvedTint.copy(alpha = resolvedAlpha))
@@ -291,7 +377,7 @@ fun Modifier.markGlass(
                 }
             )
     } else {
-        val fallbackAlpha = if (colors.isDark) 0.76f else 0.72f
+        val fallbackAlpha = if (colors.isDark) 0.88f else 0.90f
         this.background(resolvedTint.copy(alpha = fallbackAlpha), shape)
     }
 }
@@ -301,9 +387,10 @@ fun Modifier.markGlass(
  */
 fun Modifier.markBlur(
     tintColor: Color? = null,
-    blurRadiusDp: Dp = 20.dp,
+    blurRadiusDp: Dp = MarkGlassDefaults.DEFAULT_BLUR_RADIUS_DP.dp,
     tintAlpha: Float? = null,
-    cornerRadius: Dp = 14.dp
+    cornerRadius: Dp = 14.dp,
+    skyOnly: Boolean = false
 ): Modifier = composed {
     val colors = LocalMarkColors.current
     val hazeState = LocalHazeState.current
@@ -311,7 +398,11 @@ fun Modifier.markBlur(
     val shape = RoundedCornerShape(cornerRadius)
 
     val resolvedTint = tintColor ?: colors.glassCard
-    val resolvedAlpha = tintAlpha ?: if (colors.isDark) 0.44f else 0.68f
+    val resolvedAlpha = tintAlpha ?: if (colors.isDark) {
+        MarkGlassDefaults.DARK_BLUR_TINT_ALPHA
+    } else {
+        MarkGlassDefaults.LIGHT_BLUR_TINT_ALPHA
+    }
 
     if (hazeState != null) {
         val blurStyle = remember(resolvedTint, blurRadiusDp, resolvedAlpha, isQuality, colors.isDark) {
@@ -323,14 +414,18 @@ fun Modifier.markBlur(
                     listOf(
                         HazeColorEffect.tint(
                             resolvedTint.copy(
-                                alpha = if (colors.isDark) resolvedAlpha * 0.5f else (resolvedAlpha * 0.72f).coerceAtMost(0.78f)
+                                alpha = if (colors.isDark) {
+                                    (resolvedAlpha * 0.78f).coerceAtMost(0.76f)
+                                } else {
+                                    (resolvedAlpha * 0.80f).coerceAtMost(0.84f)
+                                }
                             )
                         )
                     )
                 )
                 fallbackColorEffect(
                     HazeColorEffect.tint(
-                        resolvedTint.copy(alpha = if (colors.isDark) 0.78f else 0.84f)
+                        resolvedTint.copy(alpha = if (colors.isDark) 0.88f else 0.90f)
                     )
                 )
             }
@@ -338,7 +433,10 @@ fun Modifier.markBlur(
         this
             .clip(shape)
             .hazeBlur(
-                input = HazeInput.Sources(hazeState),
+                input = HazeInput.Sources(
+                    state = hazeState,
+                    selection = if (skyOnly) MarkHazeLayers.SkyOnlySelection else HazeSourceSelection.Behind
+                ),
                 style = blurStyle,
                 performanceMode = if (isQuality) {
                     HazePerformanceMode.Quality
@@ -347,7 +445,7 @@ fun Modifier.markBlur(
                 }
             )
     } else {
-        val fallbackAlpha = if (colors.isDark) 0.72f else 0.80f
+        val fallbackAlpha = if (colors.isDark) 0.88f else 0.90f
         this.background(resolvedTint.copy(alpha = fallbackAlpha), shape)
     }
 }

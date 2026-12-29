@@ -8,6 +8,9 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -25,7 +28,7 @@ import kotlin.math.sin
  * Ultra-slow, non-looping atmospheric shared sky backdrop for Mark X.
  *
  * Uses three prime-duration continuous drift phases (29s, 37s, 43s) read strictly
- * inside `drawBehind` so child composables never recompose and Haze 2.1 remains smooth.
+ * inside `drawBehind` via `State<Float>` so child composables never recompose and Haze 2.1 remains smooth.
  */
 @Composable
 fun MarkAnimatedSkyBackdrop(
@@ -35,51 +38,61 @@ fun MarkAnimatedSkyBackdrop(
 ) {
     val latestSkyProgress = rememberUpdatedState(skyProgress)
     val latestColors = rememberUpdatedState(colors)
+    val reducedMotion = rememberReducedMotionEnabled()
 
-    val infiniteTransition = rememberInfiniteTransition(label = "mark_animated_sky")
-    val phase29 = infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2.0 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 29_000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "sky_drift_29s"
-    )
-    val phase37 = infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2.0 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 37_000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "sky_drift_37s"
-    )
-    val phase43 = infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2.0 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 43_000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "sky_drift_43s"
-    )
+    val phase29State: State<Float>
+    val phase37State: State<Float>
+    val phase43State: State<Float>
+    if (reducedMotion) {
+        phase29State = remember { mutableFloatStateOf(0.65f) }
+        phase37State = remember { mutableFloatStateOf(1.9f) }
+        phase43State = remember { mutableFloatStateOf(3.2f) }
+    } else {
+        val infiniteTransition = rememberInfiniteTransition(label = "mark_animated_sky")
+        phase29State = infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2.0 * PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 29_000, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "sky_drift_29s"
+        )
+        phase37State = infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2.0 * PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 37_000, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "sky_drift_37s"
+        )
+        phase43State = infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2.0 * PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 43_000, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "sky_drift_43s"
+        )
+    }
 
     Box(
         modifier = modifier.drawBehind {
             val c = latestColors.value
             val skyP = latestSkyProgress.value.coerceIn(0f, 1f)
-            val t1 = phase29.value
-            val t2 = phase37.value
-            val t3 = phase43.value
+            val t1 = phase29State.value
+            val t2 = phase37State.value
+            val t3 = phase43State.value
 
             val w = size.width
             val h = size.height
             val maxDim = size.maxDimension
 
-            val zenithTop = if (c.isDark) Color(0xFF0A0618) else Color(0xFFE7DFD7)
-            val zenithMid = if (c.isDark) Color(0xFF150C2E) else Color(0xFFF3ECE6)
-            val zenithBottom = if (c.isDark) Color(0xFF211444) else Color(0xFFFAF7F4)
+            val zenithTop = if (c.isDark) Color(0xFF090A0D) else Color(0xFFEFEAE2)
+            val zenithMid = if (c.isDark) Color(0xFF0D0E12) else Color(0xFFF3EFE8)
+            val zenithBottom = if (c.isDark) Color(0xFF111318) else Color(0xFFF7F4EF)
 
             // 1. Base vertical sky gradient transitioning smoothly toward zenith
             drawRect(
@@ -128,9 +141,9 @@ fun MarkAnimatedSkyBackdrop(
             )
 
             val wash3Color = if (c.isDark) {
-                c.accentViolet.copy(alpha = 0.16f + 0.06f * skyP)
+                c.opticalNavy.copy(alpha = 0.16f + 0.06f * skyP)
             } else {
-                c.accentCyan.copy(alpha = 0.075f + 0.03f * skyP)
+                c.accentPrimary.copy(alpha = 0.045f + 0.02f * skyP)
             }
             val wash3Center = Offset(
                 x = w * (0.52f + 0.18f * cos(t3) * sin(t1 * 0.5f)),
@@ -163,7 +176,7 @@ fun MarkAnimatedSkyBackdrop(
                     val shimmer = 0.78f + 0.22f * sin(t1 + i * 1.13f)
                     val starAlpha = (0.14f + (i % 4) * 0.075f) * fieldAlpha * shimmer
                     drawCircle(
-                        color = Color.White.copy(alpha = starAlpha),
+                        color = c.inkPrimary.copy(alpha = starAlpha),
                         radius = r,
                         center = Offset(x, y)
                     )

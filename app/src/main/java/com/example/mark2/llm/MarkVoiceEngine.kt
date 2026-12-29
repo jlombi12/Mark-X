@@ -1,17 +1,27 @@
 package com.example.mark2.llm
 
+import android.Manifest
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.PlaybackParams
+import android.os.Build
+import android.os.Bundle
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech as AndroidTts
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import android.util.Log
+import androidx.core.content.ContextCompat
 import com.example.mark2.core.MarkConfig
 import com.example.mark2.data.MarkPreferences
-import com.example.mark2.data.StationVoiceProfile
+import com.example.mark2.data.VaultStorageManager
 import com.example.mark2.domain.MarkStation
 import com.google.mediapipe.tasks.audio.texttospeech.SynthesisOptions
 import com.google.mediapipe.tasks.audio.texttospeech.TextToSpeech as MediaPipeTts
@@ -21,14 +31,18 @@ import com.google.mediapipe.tasks.core.Delegate
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.Locale
 import java.util.UUID
@@ -39,6 +53,8 @@ import kotlin.math.abs
 object MarkVoiceEngine {
     private const val TAG = "MarkVoiceEngine"
     private const val DEFAULT_SAMPLE_RATE = 24_000
+    const val DEFAULT_VOICE_ID = "am_michael"
+    const val ONBOARDING_VOICE_SAMPLE_LINE = "Hi, I'm Mark. I'll keep your day calm and organized."
 
     data class VoicePreset(
         val id: String,
@@ -132,6 +148,48 @@ object MarkVoiceEngine {
         VoicePreset("hm_psi", "Psi (HI)", "Hindi", "Male", "C", "Deep Hindi")
     )
 
+    val ONBOARDING_VOICE_PRESETS: List<VoicePreset> = listOfNotNull(
+        AVAILABLE_VOICES.firstOrNull { it.id == "am_michael" },
+        AVAILABLE_VOICES.firstOrNull { it.id == "af_heart" },
+        AVAILABLE_VOICES.firstOrNull { it.id == "bm_george" },
+        AVAILABLE_VOICES.firstOrNull { it.id == "af_bella" }
+    )
+
+    /**
+     * Deterministically resolves a valid non-blank voice ID, always falling back to
+     * [DEFAULT_VOICE_ID] (or the first available voice) so Mark never stays silent when
+     * no voice was explicitly selected yet.
+     */
+    fun resolveEffectiveVoiceId(
+        requestedVoiceId: String?,
+        stationOverrideVoiceId: String? = null,
+        availableVoiceIds: Collection<String> = AVAILABLE_VOICES.map { it.id }
+    ): String {
+        val candidateSet = availableVoiceIds.filter { it.isNotBlank() }
+        val fallback = when {
+            candidateSet.isEmpty() -> DEFAULT_VOICE_ID
+            DEFAULT_VOICE_ID in candidateSet -> DEFAULT_VOICE_ID
+            else -> candidateSet.first()
+        }
+        val overrideClean = stationOverrideVoiceId?.trim().orEmpty()
+        if (overrideClean.isNotEmpty() && (candidateSet.isEmpty() || overrideClean in candidateSet)) {
+            return overrideClean
+        }
+        val requestedClean = requestedVoiceId?.trim().orEmpty()
+        if (requestedClean.isNotEmpty() && (candidateSet.isEmpty() || requestedClean in candidateSet)) {
+            return requestedClean
+        }
+        return fallback
+    }
+
+    fun isDeviceAudioMuted(context: Context): Boolean = runCatching {
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return@runCatching false
+        val ringerMuted = audioManager.ringerMode == AudioManager.RINGER_MODE_SILENT ||
+            audioManager.ringerMode == AudioManager.RINGER_MODE_VIBRATE
+        val mediaVolumeZero = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) == 0
+        ringerMuted || mediaVolumeZero
+    }.getOrDefault(false)
+
     data class StationVoiceTone(
         val speedOffset: Float,
         val pitchOffset: Float,
@@ -198,7 +256,10 @@ object MarkVoiceEngine {
         val saved = prefs.stationVoiceProfiles[station.stationId]
         val defaultTone = defaultToneForStation(station)
 
-        val resolvedVoice = saved?.voiceOverride?.takeIf { it.isNotBlank() } ?: prefs.ttsVoiceId.ifBlank { "am_michael" }
+        val resolvedVoice = resolveEffectiveVoiceId(
+            requestedVoiceId = prefs.ttsVoiceId,
+            stationOverrideVoiceId = saved?.voiceOverride
+        )
         val speedOffset = if (prefs.ttsVaryAgentTones) (saved?.speedOffset ?: defaultTone.speedOffset) else 0f
         val pitchOffset = if (prefs.ttsVaryAgentTones) (saved?.pitchOffset ?: defaultTone.pitchOffset) else 0f
 
@@ -215,18 +276,39 @@ object MarkVoiceEngine {
         )
     }
 
+    data class SpeechCaptionProgress(
+        val utteranceId: String = "",
+        val text: String = "",
+        val words: List<String> = emptyList(),
+        val activeWordIndex: Int = -1,
+        val isSpeaking: Boolean = false,
+        val completed: Boolean = false
+    )
+
+    data class SlideSpeechState(
+        val isListening: Boolean = false,
+        val partialText: String = "",
+        val rmsLevel: Float = 0f,
+        val elapsedSeconds: Int = 0,
+        val statusMessage: String = ""
+    )
+
     private data class SpeechTask(
         val streamGeneration: Long,
         val text: String,
-        val params: ResolvedSpeechParams
+        val params: ResolvedSpeechParams,
+        val utteranceId: String = ""
     )
 
     private val ttsDispatcher = Executors.newSingleThreadExecutor { r ->
         Thread(r, "MarkVoice-Kokoro").apply { isDaemon = true }
     }.asCoroutineDispatcher()
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var appContextRef: Context? = null
+    @Volatile
+    private var androidTtsInitDeferred: CompletableDeferred<Boolean> = CompletableDeferred()
     private var preferredModelRef: String = "kokoro_int8_gpu_fp16.litertlm"
 
     private var kokoroTts: MediaPipeTts? = null
@@ -239,6 +321,11 @@ object MarkVoiceEngine {
     private var isAndroidTtsReady = false
     private var activeAudioTrack: AudioTrack? = null
 
+    private var slideRecognizer: SpeechRecognizer? = null
+    private var slideSpeechTimerJob: Job? = null
+    private var slideFinalCallback: ((String) -> Unit)? = null
+    private var slideLastPartial: String = ""
+
     private val speechQueue = Channel<SpeechTask>(Channel.UNLIMITED)
     private val streamGeneration = AtomicLong(0L)
     private var consumerStarted = false
@@ -248,6 +335,11 @@ object MarkVoiceEngine {
     val voiceBackendStatus: StateFlow<String> = _voiceBackendStatus.asStateFlow()
 
     private val _isSpeaking = MutableStateFlow(false)
+    private val _captionProgress = MutableStateFlow(SpeechCaptionProgress())
+    val captionProgress: StateFlow<SpeechCaptionProgress> = _captionProgress.asStateFlow()
+
+    private val _slideSpeechState = MutableStateFlow(SlideSpeechState())
+    val slideSpeechState: StateFlow<SlideSpeechState> = _slideSpeechState.asStateFlow()
     val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
 
     private val _discoveredModelVoices = MutableStateFlow<List<String>>(emptyList())
@@ -258,62 +350,54 @@ object MarkVoiceEngine {
         "oz.", "lb.", "lbs.", "tsp.", "tbsp.", "pt.", "qt.", "min.", "hr.", "hrs.", "approx."
     )
 
-    fun initialize(context: Context, preferredModelName: String = "kokoro_int8_gpu_fp16.litertlm") {
+    fun initialize(context: Context, preferredModelName: String = MarkConfig.DEFAULT_TTS_MODEL) {
         appContextRef = context.applicationContext
         preferredModelRef = preferredModelName
         startConsumerIfNeeded()
         initAndroidTtsFallback(context.applicationContext)
 
-        val foundFile = resolveKokoroFile(preferredModelName)
+        val foundHandle = ModelStorageManager.resolveTtsModelHandle(appContextRef, preferredModelName)
+        if (foundHandle != null) {
+            kokoroFailedSignature = null
+        }
         if (kokoroTts == null) {
-            _voiceBackendStatus.value = if (foundFile != null) {
-                "Kokoro Ready (Lazy Load) • ${foundFile.name}"
+            _voiceBackendStatus.value = if (foundHandle != null) {
+                "Kokoro Ready (Lazy Load) • ${foundHandle.fileName}"
             } else {
-                "Offline Neural TTS Ready (Drop kokoro_int8_gpu_fp16.litertlm in Models/)"
+                "Offline Neural TTS Ready (Drop ${MarkConfig.DEFAULT_TTS_MODEL} in ${VaultStorageManager.currentModelsLocationLabel()})"
             }
         }
+    }
+
+    /**
+     * Resolves a local TTS model across the unified [MarkConfig.canonicalModelSearchDirs] priority
+     * order (Models/ > 10_System/models > legacy 01_System/models).
+     */
+    fun resolveLocalTtsModelFile(
+        preferredModelName: String = MarkConfig.DEFAULT_TTS_MODEL,
+        searchDirs: List<File> = MarkConfig.canonicalModelSearchDirs()
+    ): File? {
+        val candidates = ModelStorageManager.discoverLocalFileHandles(searchDirs)
+            .mapNotNull { it.directFile }
+            .filter { file ->
+                val n = file.name.lowercase(Locale.US)
+                n.endsWith(".litertlm") &&
+                    (n.contains("kokoro") || n.contains("phonon") || n.contains("pocket") || n.contains("tts"))
+            }
+        return candidates.firstOrNull { it.name.equals(preferredModelName, ignoreCase = true) }
+            ?: candidates.firstOrNull()
     }
 
     fun discoverTtsModels(): List<String> {
-        val dirs = listOf(
-            MarkConfig.MODELS_DIR,
-            File(MarkConfig.VAULT_ROOT, "01_System/models"),
-            File("/sdcard/Download")
-        )
-        val found = mutableSetOf<String>()
-        dirs.forEach { dir ->
-            if (dir.exists()) {
-                dir.listFiles()?.forEach { f ->
-                    val n = f.name.lowercase(Locale.US)
-                    if (f.isFile && n.endsWith(".litertlm") &&
-                        (n.contains("kokoro") || n.contains("phonon") || n.contains("pocket") || n.contains("tts"))
-                    ) {
-                        found.add(f.name)
-                    }
-                }
+        return ModelStorageManager.discoverStoredModels(appContextRef)
+            .map { it.fileName }
+            .filter { name ->
+                val n = name.lowercase(Locale.US)
+                n.endsWith(".litertlm") &&
+                    (n.contains("kokoro") || n.contains("phonon") || n.contains("pocket") || n.contains("tts"))
             }
-        }
-        return found.sorted()
-    }
-
-    private fun resolveKokoroFile(preferredName: String): File? {
-        val dirs = listOf(
-            MarkConfig.MODELS_DIR,
-            File(MarkConfig.VAULT_ROOT, "01_System/models"),
-            File("/sdcard/Download")
-        )
-        for (dir in dirs) {
-            if (!dir.exists()) continue
-            val exact = File(dir, preferredName)
-            if (exact.exists() && exact.isFile) return exact
-            val match = dir.listFiles()?.firstOrNull {
-                val n = it.name.lowercase(Locale.US)
-                it.isFile && n.endsWith(".litertlm") &&
-                        (n.contains("kokoro") || n.contains("phonon") || n.contains("pocket") || n.contains("tts"))
-            }
-            if (match != null) return match
-        }
-        return null
+            .distinct()
+            .sorted()
     }
 
     private suspend fun ensureKokoroLoaded(
@@ -322,14 +406,14 @@ object MarkVoiceEngine {
         preferredDelegate: String
     ): MediaPipeTts? = withContext(ttsDispatcher) {
         val ctx = appContextRef ?: return@withContext null
-        val modelFile = resolveKokoroFile(preferredModelRef) ?: return@withContext null
+        val modelHandle = ModelStorageManager.resolveTtsModelHandle(ctx, preferredModelRef) ?: return@withContext null
 
         val quantizedRate = (kotlin.math.round(speakingRate * 20f) / 20f).coerceIn(0.60f, 1.60f)
-        val wantsCpu = preferredDelegate.equals("CPU", true) || !modelFile.name.contains("gpu", ignoreCase = true)
+        val wantsCpu = preferredDelegate.equals("CPU", true) || !modelHandle.fileName.contains("gpu", ignoreCase = true)
         val targetDelegateName = if (wantsCpu) "CPU" else "GPU"
 
         val alreadyMatches = kokoroTts != null &&
-                loadedKokoroFileName == modelFile.name &&
+                loadedKokoroFileName == modelHandle.fileName &&
                 abs(loadedSpeakingRate - quantizedRate) < 0.01f &&
                 loadedDelegateName == targetDelegateName
 
@@ -337,7 +421,7 @@ object MarkVoiceEngine {
             return@withContext kokoroTts
         }
 
-        val sig = "${modelFile.name}|$quantizedRate|$targetDelegateName"
+        val sig = "${modelHandle.fileName}|$quantizedRate|$targetDelegateName"
         if (kokoroFailedSignature == sig && kokoroTts == null) {
             return@withContext null
         }
@@ -347,12 +431,16 @@ object MarkVoiceEngine {
 
         val cacheDir = File(ctx.cacheDir, "kokoro_tts_cache").apply { mkdirs() }.absolutePath
         val delegatesToTry = if (wantsCpu) listOf(Delegate.CPU) else listOf(Delegate.GPU, Delegate.CPU)
+        val directReadable = modelHandle.directFile?.takeIf { ModelStorageManager.canOpenPosixRead(it) }
 
-        for (delegate in delegatesToTry) {
-            try {
+        suspend fun tryInit(
+            delegate: Delegate,
+            configureSource: (com.google.mediapipe.tasks.core.BaseOptions.Builder) -> com.google.mediapipe.tasks.core.BaseOptions.Builder,
+            cleanupOnFail: () -> Unit = {}
+        ): MediaPipeTts? {
+            return try {
                 _voiceBackendStatus.value = "Loading Kokoro (${delegate.name} @ ${String.format(Locale.US, "%.2f", quantizedRate)}x)..."
-                val baseOptions = BaseOptions.builder()
-                    .setModelAssetPath(modelFile.absolutePath)
+                val baseOptions = configureSource(BaseOptions.builder())
                     .setDelegate(delegate)
                     .build()
 
@@ -366,7 +454,7 @@ object MarkVoiceEngine {
                 )
                 val tts = MediaPipeTts.create(options)
                 kokoroTts = tts
-                loadedKokoroFileName = modelFile.name
+                loadedKokoroFileName = modelHandle.fileName
                 loadedSpeakingRate = quantizedRate
                 loadedDelegateName = delegate.name
                 kokoroFailedSignature = null
@@ -384,9 +472,78 @@ object MarkVoiceEngine {
                 }
 
                 _voiceBackendStatus.value = "Kokoro-82M (${delegate.name}) • ${String.format(Locale.US, "%.2f", quantizedRate)}x"
-                return@withContext tts
+                tts
             } catch (e: Exception) {
+                cleanupOnFail()
                 Log.w(TAG, "Kokoro init failed on ${delegate.name}: ${e.message}", e)
+                null
+            }
+        }
+
+        if (directReadable != null) {
+            val verify = runCatching { ModelIntegrityVerifier.verifyOrPinModel(directReadable) }
+                .getOrElse { err ->
+                    ModelIntegrityVerifier.VerificationResult(false, 0L, "", err.message ?: "Unreadable")
+                }
+            if (!verify.ok) {
+                Log.e(TAG, "Kokoro TTS integrity check failed for ${modelHandle.fileName}: ${verify.status}")
+                kokoroFailedSignature = sig
+                _voiceBackendStatus.value = "Offline Neural TTS Fallback"
+                return@withContext null
+            }
+            for (delegate in delegatesToTry) {
+                tryInit(delegate, { it.setModelAssetPath(directReadable.absolutePath) })?.let { return@withContext it }
+            }
+        } else if (modelHandle.contentUri != null) {
+            val uriVerify = runCatching {
+                ModelIntegrityVerifier.verifyOrPinUri(
+                    context = ctx,
+                    fileName = modelHandle.fileName,
+                    uri = modelHandle.contentUri,
+                    sizeBytes = modelHandle.sizeBytes,
+                    lastModifiedMs = modelHandle.lastModifiedMs
+                )
+            }.getOrElse { err ->
+                ModelIntegrityVerifier.VerificationResult(false, 0L, "", err.message ?: "Unreadable")
+            }
+            if (!uriVerify.ok) {
+                Log.e(TAG, "Kokoro TTS URI integrity check failed for ${modelHandle.fileName}: ${uriVerify.status}")
+                kokoroFailedSignature = sig
+                _voiceBackendStatus.value = "Offline Neural TTS Fallback"
+                return@withContext null
+            }
+            // Prefer zero-copy file descriptor on SAF URIs.
+            for (delegate in delegatesToTry) {
+                val pfd = ModelStorageManager.openReadOnlyFileDescriptor(ctx, modelHandle) ?: continue
+                var detached = false
+                val result = tryInit(
+                    delegate = delegate,
+                    configureSource = { builder ->
+                        val fd = pfd.detachFd()
+                        detached = true
+                        builder.setModelAssetFileDescriptor(fd)
+                    },
+                    cleanupOnFail = {
+                        if (!detached) runCatching { pfd.close() }
+                    }
+                )
+                if (result != null) return@withContext result
+            }
+
+            // Fallback: stage into disposable runtime cache if FD init failed.
+            val staged = ModelStorageManager.resolveReadablePathForNativeEngine(ctx, modelHandle)
+            val stagedVerify = if (staged != null && staged.exists()) {
+                runCatching { ModelIntegrityVerifier.verifyOrPinModel(staged) }
+                    .getOrElse { err ->
+                        ModelIntegrityVerifier.VerificationResult(false, 0L, "", err.message ?: "Unreadable")
+                    }
+            } else {
+                ModelIntegrityVerifier.VerificationResult(false, 0L, "", "Missing staged file")
+            }
+            if (staged != null && staged.exists() && stagedVerify.ok) {
+                for (delegate in delegatesToTry) {
+                    tryInit(delegate, { it.setModelAssetPath(staged.absolutePath) })?.let { return@withContext it }
+                }
             }
         }
 
@@ -397,12 +554,16 @@ object MarkVoiceEngine {
 
     private fun initAndroidTtsFallback(appContext: Context) {
         if (androidTts != null) return
+        val deferred = CompletableDeferred<Boolean>()
+        androidTtsInitDeferred = deferred
         androidTts = AndroidTts(appContext) { status ->
-            if (status == AndroidTts.SUCCESS) {
+            val ok = status == AndroidTts.SUCCESS
+            if (ok) {
                 androidTts?.language = Locale.US
                 selectBestOfflineNeuralVoice(androidTts)
                 isAndroidTtsReady = true
             }
+            if (!deferred.isCompleted) deferred.complete(ok)
         }
     }
 
@@ -487,6 +648,44 @@ object MarkVoiceEngine {
         }
     }
 
+    /**
+     * Speaks a short guided prompt while emitting live word-level highlighting progress
+     * via [captionProgress] and signaling completion once playback finishes naturally.
+     */
+    fun speakWithWordTracking(
+        text: String,
+        station: MarkStation,
+        preferences: MarkPreferences,
+        respectDeviceMute: Boolean = false
+    ): String {
+        beginNewStream()
+        val utteranceId = "cap_${UUID.randomUUID().toString().take(8)}"
+        val cleaned = cleanTextForSpeech(text)
+        val words = cleaned.split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (words.isEmpty() || (respectDeviceMute && appContextRef?.let { isDeviceAudioMuted(it) } == true)) {
+            _captionProgress.value = SpeechCaptionProgress(
+                utteranceId = utteranceId,
+                text = cleaned.ifBlank { text },
+                words = words,
+                activeWordIndex = words.lastIndex,
+                isSpeaking = false,
+                completed = true
+            )
+            return utteranceId
+        }
+        _captionProgress.value = SpeechCaptionProgress(
+            utteranceId = utteranceId,
+            text = cleaned,
+            words = words,
+            activeWordIndex = 0,
+            isSpeaking = true,
+            completed = false
+        )
+        val params = resolveSpeechParams(station, preferences)
+        speechQueue.trySend(SpeechTask(streamGeneration.get(), cleaned, params, utteranceId = utteranceId))
+        return utteranceId
+    }
+
     // Backward-compatible overloads
     fun feedStreamingVisibleText(fullVisibleSoFar: String, station: MarkStation, voiceId: String, baseSpeed: Float) {
         feedStreamingVisibleText(fullVisibleSoFar, station, MarkPreferences(ttsVoiceId = voiceId, ttsSpeed = baseSpeed))
@@ -514,10 +713,15 @@ object MarkVoiceEngine {
             activeAudioTrack = null
         }
         _isSpeaking.value = false
+        val currentCap = _captionProgress.value
+        if (currentCap.isSpeaking) {
+            _captionProgress.value = currentCap.copy(isSpeaking = false, completed = false)
+        }
     }
 
     fun shutdown() {
         stopSpeaking()
+        cancelSlideSpeechRecognition()
         runCatching { kokoroTts?.close() }
         kokoroTts = null
         loadedKokoroFileName = null
@@ -526,6 +730,234 @@ object MarkVoiceEngine {
         runCatching { androidTts?.shutdown() }
         androidTts = null
         isAndroidTtsReady = false
+    }
+
+    // --- TAP-ONLY LIVE SPEECH RECOGNITION FOR PROJECT CREATOR SLIDESHOW ---
+
+    /**
+     * Starts live Android SpeechRecognizer transcription (preferring on-device offline STT)
+     * with a 25-second safety cap. Must only be triggered by explicit user tap.
+     * Streams partial words directly into [onPartialText] and delivers the final string to [onFinalText].
+     */
+    fun startSlideSpeechRecognition(
+        context: Context,
+        maxDurationSeconds: Int = OfflineAudioRecorder.PROJECT_CREATOR_MAX_SECONDS,
+        onPartialText: (String) -> Unit,
+        onFinalText: (String) -> Unit,
+        onFallbackToRawAudio: () -> Unit,
+        onErrorMessage: (String) -> Unit
+    ): Boolean {
+        val hasPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasPerm) {
+            val msg = "Microphone permission denied — allow mic access or type below."
+            _slideSpeechState.value = SlideSpeechState(isListening = false, statusMessage = msg)
+            onErrorMessage(msg)
+            return false
+        }
+
+        stopSpeaking()
+        cancelSlideSpeechRecognition()
+
+        val appCtx = context.applicationContext
+        val safeMaxSec = maxDurationSeconds.coerceIn(1, OfflineAudioRecorder.PROJECT_CREATOR_MAX_SECONDS)
+
+        mainScope.launch {
+            val recognizer = runCatching {
+                when {
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                        SpeechRecognizer.isOnDeviceRecognitionAvailable(appCtx) -> {
+                        SpeechRecognizer.createOnDeviceSpeechRecognizer(appCtx)
+                    }
+                    SpeechRecognizer.isRecognitionAvailable(appCtx) -> {
+                        SpeechRecognizer.createSpeechRecognizer(appCtx)
+                    }
+                    else -> null
+                }
+            }.getOrNull()
+
+            if (recognizer == null) {
+                onFallbackToRawAudio()
+                return@launch
+            }
+
+            slideRecognizer = recognizer
+            slideFinalCallback = onFinalText
+            slideLastPartial = ""
+            _slideSpeechState.value = SlideSpeechState(
+                isListening = true,
+                partialText = "",
+                rmsLevel = 0f,
+                elapsedSeconds = 0,
+                statusMessage = "Listening... speak now (tap to stop)"
+            )
+
+            slideSpeechTimerJob?.cancel()
+            slideSpeechTimerJob = mainScope.launch {
+                val startMs = System.currentTimeMillis()
+                while (isActive && _slideSpeechState.value.isListening) {
+                    delay(250L)
+                    val elapsed = ((System.currentTimeMillis() - startMs) / 1000L).toInt()
+                    val current = _slideSpeechState.value
+                    if (current.elapsedSeconds != elapsed) {
+                        _slideSpeechState.value = current.copy(elapsedSeconds = elapsed)
+                    }
+                    if (elapsed >= safeMaxSec) {
+                        stopSlideSpeechRecognition(deliverPartialIfAny = true)
+                        break
+                    }
+                }
+            }
+
+            recognizer.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {
+                    _slideSpeechState.value = _slideSpeechState.value.copy(
+                        isListening = true,
+                        statusMessage = "Listening... speak now (tap to stop)"
+                    )
+                }
+
+                override fun onBeginningOfSpeech() {}
+
+                override fun onRmsChanged(rmsdB: Float) {
+                    val norm = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+                    if (_slideSpeechState.value.isListening) {
+                        _slideSpeechState.value = _slideSpeechState.value.copy(rmsLevel = norm)
+                    }
+                }
+
+                override fun onBufferReceived(buffer: ByteArray?) {}
+
+                override fun onEndOfSpeech() {
+                    if (_slideSpeechState.value.isListening) {
+                        _slideSpeechState.value = _slideSpeechState.value.copy(
+                            statusMessage = "Finishing transcription..."
+                        )
+                    }
+                }
+
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val match = partialResults
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        ?.trim()
+                        .orEmpty()
+                    if (match.isNotBlank()) {
+                        slideLastPartial = match
+                        _slideSpeechState.value = _slideSpeechState.value.copy(partialText = match)
+                        onPartialText(match)
+                    }
+                }
+
+                override fun onResults(results: Bundle?) {
+                    val finalMatch = results
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        ?.trim()
+                        .orEmpty()
+                        .ifBlank { slideLastPartial }
+                    cleanupSlideRecognizerOnMain()
+                    if (finalMatch.isNotBlank()) {
+                        _slideSpeechState.value = SlideSpeechState(
+                            isListening = false,
+                            partialText = finalMatch,
+                            statusMessage = ""
+                        )
+                        onFinalText(finalMatch)
+                    } else {
+                        val msg = "No speech heard — tap the mic to try again or type below."
+                        _slideSpeechState.value = SlideSpeechState(isListening = false, statusMessage = msg)
+                        onErrorMessage(msg)
+                    }
+                }
+
+                override fun onError(error: Int) {
+                    val salvaged = slideLastPartial.trim()
+                    cleanupSlideRecognizerOnMain()
+                    if (salvaged.isNotBlank()) {
+                        _slideSpeechState.value = SlideSpeechState(
+                            isListening = false,
+                            partialText = salvaged,
+                            statusMessage = ""
+                        )
+                        onFinalText(salvaged)
+                        return
+                    }
+                    when (error) {
+                        SpeechRecognizer.ERROR_NO_MATCH,
+                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                            val msg = "No speech heard — tap the mic to try again or type below."
+                            _slideSpeechState.value = SlideSpeechState(isListening = false, statusMessage = msg)
+                            onErrorMessage(msg)
+                        }
+                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                            val msg = "Microphone permission needed — allow access or type below."
+                            _slideSpeechState.value = SlideSpeechState(isListening = false, statusMessage = msg)
+                            onErrorMessage(msg)
+                        }
+                        else -> {
+                            _slideSpeechState.value = SlideSpeechState(isListening = false, statusMessage = "")
+                            onFallbackToRawAudio()
+                        }
+                    }
+                }
+
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2_000L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2_000L)
+            }
+            runCatching { recognizer.startListening(intent) }.onFailure { err ->
+                Log.w(TAG, "SpeechRecognizer.startListening failed: ${err.message}", err)
+                cleanupSlideRecognizerOnMain()
+                onFallbackToRawAudio()
+            }
+        }
+        return true
+    }
+
+    fun stopSlideSpeechRecognition(deliverPartialIfAny: Boolean = false) {
+        mainScope.launch {
+            val active = slideRecognizer
+            val salvaged = slideLastPartial.trim()
+            val callback = slideFinalCallback
+            if (active != null && !deliverPartialIfAny) {
+                runCatching { active.stopListening() }
+                return@launch
+            }
+            cleanupSlideRecognizerOnMain()
+            _slideSpeechState.value = SlideSpeechState(isListening = false, partialText = salvaged)
+            if (deliverPartialIfAny && salvaged.isNotBlank()) {
+                callback?.invoke(salvaged)
+            }
+        }
+    }
+
+    fun cancelSlideSpeechRecognition() {
+        mainScope.launch {
+            cleanupSlideRecognizerOnMain()
+            _slideSpeechState.value = SlideSpeechState(isListening = false)
+        }
+    }
+
+    private fun cleanupSlideRecognizerOnMain() {
+        slideSpeechTimerJob?.cancel()
+        slideSpeechTimerJob = null
+        slideFinalCallback = null
+        slideLastPartial = ""
+        slideRecognizer?.let { rec ->
+            runCatching { rec.cancel() }
+            runCatching { rec.destroy() }
+        }
+        slideRecognizer = null
     }
 
     // --- FIFO PLAYBACK WORKER ---
@@ -553,15 +985,38 @@ object MarkVoiceEngine {
                             voiceId = p.voiceId,
                             relativeTrackSpeed = p.relativeTrackSpeed,
                             effectivePitch = p.effectivePitch,
-                            expectedGeneration = task.streamGeneration
+                            expectedGeneration = task.streamGeneration,
+                            captionUtteranceId = task.utteranceId
                         )
                         if (!played && task.streamGeneration == streamGeneration.get()) {
                             val combinedSpeed = (p.kokoroBaseSpeed * p.relativeTrackSpeed).coerceIn(0.60f, 1.80f)
-                            speakWithAndroidTtsBlocking(task.text, combinedSpeed, p.effectivePitch, task.streamGeneration)
+                            speakWithAndroidTtsBlocking(
+                                text = task.text,
+                                speed = combinedSpeed,
+                                pitch = p.effectivePitch,
+                                expectedGeneration = task.streamGeneration,
+                                captionUtteranceId = task.utteranceId
+                            )
                         }
                     } else {
                         val combinedSpeed = (p.kokoroBaseSpeed * p.relativeTrackSpeed).coerceIn(0.60f, 1.80f)
-                        speakWithAndroidTtsBlocking(task.text, combinedSpeed, p.effectivePitch, task.streamGeneration)
+                        speakWithAndroidTtsBlocking(
+                            text = task.text,
+                            speed = combinedSpeed,
+                            pitch = p.effectivePitch,
+                            expectedGeneration = task.streamGeneration,
+                            captionUtteranceId = task.utteranceId
+                        )
+                    }
+                    if (task.utteranceId.isNotEmpty() && task.streamGeneration == streamGeneration.get()) {
+                        val current = _captionProgress.value
+                        if (current.utteranceId == task.utteranceId) {
+                            _captionProgress.value = current.copy(
+                                activeWordIndex = current.words.lastIndex,
+                                isSpeaking = false,
+                                completed = true
+                            )
+                        }
                     }
                 } catch (e: Exception) {
                     Log.e(TAG, "Speech synthesis error: ${e.message}", e)
@@ -580,13 +1035,21 @@ object MarkVoiceEngine {
         voiceId: String,
         relativeTrackSpeed: Float,
         effectivePitch: Float,
-        expectedGeneration: Long
+        expectedGeneration: Long,
+        captionUtteranceId: String = ""
     ): Boolean = withContext(ttsDispatcher) {
         return@withContext try {
-            val synthOpts = SynthesisOptions(voiceId, null)
-            val result = tts.synthesize(text, synthOpts)
+            val safeVoice = resolveEffectiveVoiceId(
+                requestedVoiceId = voiceId,
+                availableVoiceIds = _discoveredModelVoices.value.ifEmpty { AVAILABLE_VOICES.map { it.id } }
+            )
+            var result = runCatching { tts.synthesize(text, SynthesisOptions(safeVoice, null)) }.getOrNull()
+            if ((result == null || result.samples.isEmpty()) && safeVoice != DEFAULT_VOICE_ID) {
+                val fallbackVoice = _discoveredModelVoices.value.firstOrNull() ?: DEFAULT_VOICE_ID
+                result = runCatching { tts.synthesize(text, SynthesisOptions(fallbackVoice, null)) }.getOrNull()
+            }
             if (streamGeneration.get() != expectedGeneration) return@withContext true
-            val samples = result.samples
+            val samples = result?.samples ?: return@withContext false
             if (samples.isEmpty()) return@withContext false
 
             playPcm16(
@@ -594,7 +1057,11 @@ object MarkVoiceEngine {
                 sampleRate = result.sampleRateHz.takeIf { it > 0 } ?: DEFAULT_SAMPLE_RATE,
                 relativeSpeed = relativeTrackSpeed,
                 pitch = effectivePitch,
-                expectedGeneration = expectedGeneration
+                expectedGeneration = expectedGeneration,
+                captionUtteranceId = captionUtteranceId,
+                captionWords = if (captionUtteranceId.isNotEmpty()) {
+                    text.split(Regex("\\s+")).filter { it.isNotBlank() }
+                } else emptyList()
             )
             true
         } catch (e: Exception) {
@@ -612,7 +1079,9 @@ object MarkVoiceEngine {
         sampleRate: Int,
         relativeSpeed: Float,
         pitch: Float,
-        expectedGeneration: Long
+        expectedGeneration: Long,
+        captionUtteranceId: String = "",
+        captionWords: List<String> = emptyList()
     ) {
         val pcm16 = ShortArray(floatSamples.size) { i ->
             (floatSamples[i].coerceIn(-1.0f, 1.0f) * 32767.0f).toInt().toShort()
@@ -664,10 +1133,22 @@ object MarkVoiceEngine {
             track.play()
             var offset = 0
             val chunk = 2048
+            var lastEmittedWord = -1
             while (offset < pcm16.size && streamGeneration.get() == expectedGeneration) {
                 val count = minOf(chunk, pcm16.size - offset)
                 track.write(pcm16, offset, count, AudioTrack.WRITE_BLOCKING)
                 offset += count
+                if (captionUtteranceId.isNotEmpty() && captionWords.isNotEmpty() && pcm16.isNotEmpty()) {
+                    val progress = (offset.toFloat() / pcm16.size.toFloat()).coerceIn(0f, 1f)
+                    val wordIdx = (progress * captionWords.size).toInt().coerceIn(0, captionWords.lastIndex)
+                    if (wordIdx != lastEmittedWord) {
+                        lastEmittedWord = wordIdx
+                        val current = _captionProgress.value
+                        if (current.utteranceId == captionUtteranceId) {
+                            _captionProgress.value = current.copy(activeWordIndex = wordIdx, isSpeaking = true)
+                        }
+                    }
+                }
             }
         } finally {
             runCatching {
@@ -682,16 +1163,43 @@ object MarkVoiceEngine {
         text: String,
         speed: Float,
         pitch: Float,
-        expectedGeneration: Long
+        expectedGeneration: Long,
+        captionUtteranceId: String = ""
     ) {
         val tts = androidTts ?: return
+        if (!isAndroidTtsReady) {
+            withTimeoutOrNull(2500L) { androidTtsInitDeferred.await() }
+        }
         if (!isAndroidTtsReady || streamGeneration.get() != expectedGeneration) return
 
         val done = CompletableDeferred<Unit>()
         val utteranceId = "mark_${UUID.randomUUID()}"
+        val captionWords = if (captionUtteranceId.isNotEmpty()) {
+            text.split(Regex("\\s+")).filter { it.isNotBlank() }
+        } else emptyList()
+        val wordStarts = if (captionWords.isNotEmpty()) {
+            val starts = mutableListOf<Int>()
+            var cursor = 0
+            for (word in captionWords) {
+                val idx = text.indexOf(word, cursor)
+                val resolved = if (idx >= 0) idx else cursor
+                starts.add(resolved)
+                cursor = (resolved + word.length).coerceAtMost(text.length)
+            }
+            starts
+        } else emptyList()
 
         tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(id: String?) {}
+            override fun onRangeStart(id: String?, start: Int, end: Int, frame: Int) {
+                if (id == utteranceId && captionUtteranceId.isNotEmpty() && wordStarts.isNotEmpty()) {
+                    val idx = wordStarts.indexOfLast { it <= start }.coerceIn(0, captionWords.lastIndex)
+                    val current = _captionProgress.value
+                    if (current.utteranceId == captionUtteranceId) {
+                        _captionProgress.value = current.copy(activeWordIndex = idx, isSpeaking = true)
+                    }
+                }
+            }
             override fun onDone(id: String?) {
                 if (id == utteranceId && !done.isCompleted) done.complete(Unit)
             }

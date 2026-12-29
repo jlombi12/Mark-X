@@ -29,6 +29,91 @@ data class TaskItem(
     val leadTimeDays: Int = 0
 )
 
+/**
+ * Continuous effort weight codec (`0.0..10.0`) with backwards-compatible mapping
+ * from legacy `"light"` / `"medium"` / `"heavy"` labels (`2.0`, `4.0`, `6.0`).
+ */
+object EffortWeightCodec {
+    const val MIN_WEIGHT = 0.0f
+    const val MAX_WEIGHT = 10.0f
+    const val DEFAULT_LIGHT_WEIGHT = 2.0f
+    const val DEFAULT_MEDIUM_WEIGHT = 4.0f
+    const val DEFAULT_HEAVY_WEIGHT = 6.0f
+
+    fun clamp(value: Float): Float =
+        if (value.isFinite()) value.coerceIn(MIN_WEIGHT, MAX_WEIGHT) else DEFAULT_LIGHT_WEIGHT
+
+    fun roundToTenth(value: Float): Float =
+        (kotlin.math.round(clamp(value) * 10f) / 10f).coerceIn(MIN_WEIGHT, MAX_WEIGHT)
+
+    fun parseWeight(
+        rawWeight: String?,
+        explicitValue: Float? = null,
+        defaultValue: Float = DEFAULT_LIGHT_WEIGHT
+    ): Float {
+        if (explicitValue != null && explicitValue.isFinite()) {
+            return clamp(explicitValue)
+        }
+        val clean = rawWeight?.trim()?.lowercase(java.util.Locale.US).orEmpty()
+        clean.toFloatOrNull()?.takeIf { it.isFinite() }?.let { return clamp(it) }
+        return when (clean) {
+            "heavy", "high" -> DEFAULT_HEAVY_WEIGHT
+            "medium", "med" -> DEFAULT_MEDIUM_WEIGHT
+            "light", "low" -> DEFAULT_LIGHT_WEIGHT
+            else -> clamp(defaultValue)
+        }
+    }
+
+    fun bucketLabel(value: Float): String {
+        val v = clamp(value)
+        return when {
+            v <= 3.3f -> "light"
+            v < 5.8f -> "medium"
+            else -> "heavy"
+        }
+    }
+
+    fun formatWeight(value: Float): String =
+        String.format(java.util.Locale.US, "%.1f", roundToTenth(value))
+
+    /**
+     * Plain-English duration estimate anchored at `< 10 min` (0.0) · `~45 min` (5.0) · `2+ hrs` (10.0).
+     */
+    fun estimateTimeLabel(value: Float): String {
+        val v = roundToTenth(value)
+        return when {
+            v <= 1.0f -> "<10m"
+            v < 2.5f -> "~15m"
+            v < 3.8f -> "~30m"
+            v < 5.6f -> "~45m"
+            v < 6.8f -> "~1h"
+            v < 8.5f -> "~1.5h"
+            v < 9.4f -> "~2h"
+            else -> "2h+"
+        }
+    }
+
+    fun formatWeightWithTime(value: Float): String =
+        "${formatWeight(value)} · ${estimateTimeLabel(value)}"
+
+    fun formatCompactNumber(value: Double): String {
+        val safe = if (value.isFinite()) value.coerceAtLeast(0.0) else 0.0
+        val rounded = kotlin.math.round(safe)
+        return if (kotlin.math.abs(safe - rounded) < 0.05) {
+            rounded.toInt().toString()
+        } else {
+            String.format(java.util.Locale.US, "%.1f", safe)
+        }
+    }
+}
+
+enum class ChoreRecurrencePreset(val label: String) {
+    WEEKLY("Weekly"),
+    BIWEEKLY("Bi-weekly"),
+    MONTHLY("Monthly"),
+    EVERY_X_DAYS("Every X days")
+}
+
 @Serializable
 data class ChoreItem(
     val title: String = "",
@@ -38,8 +123,110 @@ data class ChoreItem(
     @SerialName("anchor_day") val anchorDay: String = "None",
     @SerialName("assigned_day") val assignedDay: String = "Tue",
     @SerialName("last_completed") val lastCompleted: String = "",
-    @SerialName("next_due") val nextDue: String = ""
-)
+    @SerialName("next_due") val nextDue: String = "",
+    val location: String = "IN_HOUSE", // "IN_HOUSE" | "OUT_OF_HOUSE"
+    val weight: String = "light", // legacy "light" | "medium" | "heavy" or decimal string
+    @SerialName("weight_value") val weightValue: Float? = null,
+    @SerialName("weight_confirmed") val weightConfirmed: Boolean = false
+) {
+    fun isOutOfHouse(): Boolean {
+        val loc = location.trim().uppercase(java.util.Locale.US)
+        return loc == "OUT_OF_HOUSE" || loc == "ERRAND" || loc == "OUT"
+    }
+
+    fun resolvedWeightValue(): Float =
+        EffortWeightCodec.parseWeight(
+            rawWeight = weight,
+            explicitValue = weightValue,
+            defaultValue = EffortWeightCodec.DEFAULT_LIGHT_WEIGHT
+        )
+
+    fun normalizedWeight(): String = EffortWeightCodec.bucketLabel(resolvedWeightValue())
+
+    fun withWeightValue(value: Float, confirmed: Boolean = true): ChoreItem {
+        val safe = EffortWeightCodec.roundToTenth(value)
+        return copy(
+            weight = EffortWeightCodec.bucketLabel(safe),
+            weightValue = safe,
+            weightConfirmed = confirmed
+        )
+    }
+
+    fun recurrencePreset(): ChoreRecurrencePreset {
+        val unit = intervalUnit.trim().lowercase(java.util.Locale.US)
+        val freq = frequency.trim().lowercase(java.util.Locale.US)
+        return when {
+            unit.startsWith("month") || freq.contains("month") -> ChoreRecurrencePreset.MONTHLY
+            unit.contains("bi") || freq.contains("biweek") || freq.contains("every_2_week") ||
+                (unit.startsWith("week") && intervalCount == 2) -> ChoreRecurrencePreset.BIWEEKLY
+            unit.startsWith("day") || unit == "today" || unit == "daily" || freq.contains("day") ->
+                ChoreRecurrencePreset.EVERY_X_DAYS
+            else -> ChoreRecurrencePreset.WEEKLY
+        }
+    }
+
+    fun recurrenceLabel(): String = when (recurrencePreset()) {
+        ChoreRecurrencePreset.WEEKLY -> if (intervalCount <= 1) "Weekly" else "Every $intervalCount wks"
+        ChoreRecurrencePreset.BIWEEKLY -> "Bi-weekly"
+        ChoreRecurrencePreset.MONTHLY -> if (intervalCount <= 1) "Monthly" else "Every $intervalCount mos"
+        ChoreRecurrencePreset.EVERY_X_DAYS -> if (intervalCount <= 1) "Daily" else "Every $intervalCount days"
+    }
+
+    fun withRecurrence(preset: ChoreRecurrencePreset, customDays: Int = 3): ChoreItem = when (preset) {
+        ChoreRecurrencePreset.WEEKLY -> copy(
+            frequency = "every_1_weeks",
+            intervalCount = 1,
+            intervalUnit = "Weeks"
+        )
+        ChoreRecurrencePreset.BIWEEKLY -> copy(
+            frequency = "every_2_weeks",
+            intervalCount = 2,
+            intervalUnit = "Weeks"
+        )
+        ChoreRecurrencePreset.MONTHLY -> copy(
+            frequency = "every_1_months",
+            intervalCount = 1,
+            intervalUnit = "Months"
+        )
+        ChoreRecurrencePreset.EVERY_X_DAYS -> {
+            val safeDays = customDays.coerceIn(1, 365)
+            copy(
+                frequency = "every_${safeDays}_days",
+                intervalCount = safeDays,
+                intervalUnit = "Days"
+            )
+        }
+    }
+
+    companion object {
+        fun formatIntervalPhrase(intervalCount: Int, intervalUnit: String): String {
+            val count = intervalCount.coerceAtLeast(1)
+            val raw = intervalUnit.trim().lowercase(java.util.Locale.US)
+            val singular = when {
+                raw.startsWith("day") || raw == "daily" -> "day"
+                raw.startsWith("week") -> "week"
+                raw.startsWith("month") -> "month"
+                raw.endsWith("s") && raw.length > 1 -> raw.dropLast(1)
+                raw.isNotBlank() -> raw
+                else -> "week"
+            }
+            return "$count ${if (count == 1) singular else "${singular}s"}"
+        }
+    }
+}
+
+fun normalizeHabitName(raw: String): String {
+    val collapsed = raw.trim().replace(Regex("\\s+"), " ")
+    if (collapsed.isEmpty()) return ""
+    val locale = java.util.Locale.getDefault()
+    return collapsed.split(" ").joinToString(" ") { word ->
+        word.split("-").joinToString("-") { segment ->
+            segment.lowercase(locale).replaceFirstChar { ch ->
+                if (ch.isLowerCase()) ch.titlecase(locale) else ch.toString()
+            }
+        }
+    }
+}
 
 @Serializable
 data class HabitItem(
@@ -50,8 +237,12 @@ data class HabitItem(
     @SerialName("iso_week")
     val isoWeek: String = "",
     @SerialName("last_week_count")
-    val lastWeekCount: Int = 0
-)
+    val lastWeekCount: Int = 0,
+    @SerialName("reminder_time")
+    val reminderTime: String = ""
+) {
+    fun normalizedDisplayName(): String = normalizeHabitName(name)
+}
 
 @Serializable
 data class FollowupItem(
@@ -141,7 +332,15 @@ data class MarkPreferences(
     @SerialName("calendar_work_shift_keyword") val calendarWorkShiftKeyword: String = "",
     @SerialName("last_iso_week_rollover") val lastIsoWeekRollover: String = "",
     @SerialName("theme_mode") val themeMode: String = "SYSTEM",
-    @SerialName("offline_hard_gate") val offlineHardGate: Boolean = false
+    @SerialName("offline_hard_gate") val offlineHardGate: Boolean = false,
+    @SerialName("allow_web_lookup") val allowWebLookup: Boolean = false,
+    @SerialName("enable_kitchen_pack") val enableKitchenPack: Boolean = false,
+    @SerialName("enable_health_pack") val enableHealthPack: Boolean = false,
+    @SerialName("enable_desk_pack") val enableDeskPack: Boolean = false,
+    @SerialName("show_today_briefings") val showTodayBriefings: Boolean = true,
+    @SerialName("use_work_schedule_file") val useWorkScheduleFile: Boolean = true,
+    @SerialName("spoken_in_app_captions") val spokenInAppCaptions: Boolean = true,
+    @SerialName("horizon_tier_overrides") val horizonTierOverrides: Map<String, String> = emptyMap()
 )
 
 /**
@@ -181,7 +380,7 @@ sealed interface InjectedCard {
     @SerialName("proposal")
     data class Proposal(
         val proposalId: String,
-        val type: String,
+        @SerialName("proposal_type") val type: String,
         val title: String,
         val rationale: String,
         val actionLabel: String = "Approve",
@@ -333,16 +532,53 @@ data class HorizonRadarItem(
     val title: String = "",
     val dateIso: String = "",
     val daysOut: Int = 0,
-    val tier: String = "ROUTINE", // "HIGH_LEAD" | "PREP_HEAVY" | "ROUTINE"
+    val tier: String = TIER_NORMAL, // "HIGH_LEAD" | "PREP_HEAVY" | "ROUTINE"
     val leadThresholds: List<Int> = listOf(1),
     val activeThresholdDays: Int? = null,
     val sourceType: String = "CALENDAR", // "CALENDAR" | "TASK"
     val note: String = ""
-)
+) {
+    companion object {
+        const val TIER_NORMAL = "ROUTINE"
+        const val TIER_NEEDS_PREP = "PREP_HEAVY"
+        const val TIER_EARLY_HEADS_UP = "HIGH_LEAD"
+
+        val ALL_TIERS: List<String> = listOf(TIER_NORMAL, TIER_NEEDS_PREP, TIER_EARLY_HEADS_UP)
+
+        fun normalizeTier(raw: String): String {
+            val clean = raw.trim().uppercase(java.util.Locale.US)
+            return when {
+                clean == TIER_EARLY_HEADS_UP || clean.contains("EARLY") || clean.contains("HIGH") -> TIER_EARLY_HEADS_UP
+                clean == TIER_NEEDS_PREP || clean.contains("PREP") -> TIER_NEEDS_PREP
+                else -> TIER_NORMAL
+            }
+        }
+
+        fun plainEnglishTierLabel(tier: String): String = when (normalizeTier(tier)) {
+            TIER_EARLY_HEADS_UP -> "Early Heads-Up"
+            TIER_NEEDS_PREP -> "Needs Prep"
+            else -> "Normal"
+        }
+
+        fun thresholdsForTier(tier: String): List<Int> = when (normalizeTier(tier)) {
+            TIER_EARLY_HEADS_UP -> listOf(14, 7, 3, 1)
+            TIER_NEEDS_PREP -> listOf(7, 2, 1)
+            else -> listOf(1)
+        }
+
+        fun tierDescription(tier: String): String = when (normalizeTier(tier)) {
+            TIER_EARLY_HEADS_UP -> "14, 7, 3 & 1 day before"
+            TIER_NEEDS_PREP -> "7, 2 & 1 day before"
+            else -> "1 day before"
+        }
+    }
+}
 
 @Serializable
 data class AlertLedger(
-    val firedKeys: Map<String, Long> = emptyMap()
+    val firedKeys: Map<String, Long> = emptyMap(),
+    @SerialName("last_morning_brief_date_iso") val lastMorningBriefDateIso: String = "",
+    @SerialName("last_squeeze_prompt_week") val lastSqueezePromptWeek: String = ""
 )
 
 @Serializable
@@ -426,8 +662,55 @@ data class OdysseusProject(
     val notes: String = "",
     val linkedBriefPaths: List<String> = emptyList(),
     val linkedArtifactIds: List<String> = emptyList(),
-    val updatedAt: Long = System.currentTimeMillis()
-)
+    val updatedAt: Long = System.currentTimeMillis(),
+    @SerialName("pillar_id") val pillarId: String = "",
+    @SerialName("folder_slug") val folderSlug: String = "",
+    val summary: String = "",
+    val milestones: List<ProjectMilestone> = emptyList(),
+    @SerialName("pinned_notes") val pinnedNotes: List<ProjectPinnedNoteRef> = emptyList(),
+    val trackers: List<ProjectTrackerMetric> = emptyList(),
+    @SerialName("effort_weight") val effortWeight: String = "medium",
+    @SerialName("effort_weight_value") val effortWeightValue: Float? = null,
+    val deadlines: List<ProjectDeadline> = emptyList()
+) {
+    fun progressFraction(): Float {
+        if (milestones.isEmpty()) {
+            return if (status.equals("DONE", ignoreCase = true)) 1f else 0f
+        }
+        val done = milestones.count { it.completed }
+        return (done.toFloat() / milestones.size.toFloat()).coerceIn(0f, 1f)
+    }
+
+    fun resolvedNextStep(): String =
+        milestones.firstOrNull { !it.completed }?.text?.trim().orEmpty()
+            .ifBlank { nextMilestone.trim() }
+
+    fun resolvedEffortWeightValue(): Float =
+        EffortWeightCodec.parseWeight(
+            rawWeight = effortWeight,
+            explicitValue = effortWeightValue,
+            defaultValue = EffortWeightCodec.DEFAULT_MEDIUM_WEIGHT
+        )
+
+    fun resolvedNextStepWeightValue(): Float {
+        val nextOpen = milestones.firstOrNull { !it.completed }
+        val stepWeight = nextOpen?.weightValue
+        if (stepWeight != null && stepWeight.isFinite()) {
+            return EffortWeightCodec.clamp(stepWeight)
+        }
+        return resolvedEffortWeightValue()
+    }
+
+    fun isNextStepWeightConfirmed(): Boolean {
+        val nextOpen = milestones.firstOrNull { !it.completed }
+        return nextOpen?.weightConfirmed == true
+    }
+
+    fun isOnFinalMilestone(): Boolean =
+        !status.equals("DONE", ignoreCase = true) &&
+            milestones.size >= 2 &&
+            milestones.count { !it.completed } == 1
+}
 
 @Serializable
 data class OdysseusProfile(
@@ -454,7 +737,9 @@ data class BriefSpec(
     val pillarId: String = "",
     val projectTitle: String = "",
     val sourceHints: List<String> = emptyList(),
-    val queueItemId: String = ""
+    val queueItemId: String = "",
+    val projectId: String = "",
+    val pillarTitle: String = ""
 )
 
 @Serializable
@@ -524,19 +809,17 @@ data class WellnessCheckInsData(
 @Serializable
 data class WorkspaceUiStateData(
     @SerialName("page_list_view") val pageListView: Map<String, Boolean> = emptyMap(),
-    @SerialName("experimental_fridge_enabled") val experimentalFridgeEnabled: Boolean = false,
     @SerialName("onboarding_completed") val onboardingCompleted: Boolean = false
 ) {
     /**
-     * Kitchen defaults to clean Bento/List layout unless [experimentalFridgeEnabled]
-     * is explicitly opted into (OFF by default on fresh installs and legacy state files).
+     * Kitchen always uses the clean Bento/List layout.
      */
-    fun isKitchenListView(): Boolean = !experimentalFridgeEnabled
+    fun isKitchenListView(): Boolean = true
 
     fun isPageListView(pageKey: String): Boolean {
         val normalized = pageKey.trim().uppercase(java.util.Locale.US)
         return if (normalized == "KITCHEN") {
-            isKitchenListView()
+            true
         } else {
             pageListView[normalized] == true
         }
@@ -558,30 +841,273 @@ data class OnboardingIntakeSubmission(
     val firstDeskPillarSubtitle: String = "",
     val firstHabitName: String = "",
     val firstHabitTargetPerWeek: Int = 5,
-    val preferredGroceryStore: String = ""
+    val firstHabitReminderTime: String = "",
+    val preferredGroceryStore: String = "",
+    val selectedEmbedModel: String = "",
+    val userName: String = "",
+    val userRoleSummary: String = "",
+    val starterHabits: List<String> = emptyList(),
+    val starterGoals: List<String> = emptyList(),
+    val starterChores: List<String> = emptyList(),
+    val favoriteGroceryStores: List<String> = emptyList()
+)
+
+data class MarkdownChecklistEntry(
+    val lineIndex: Int,
+    val text: String,
+    val checked: Boolean,
+    val groupHeader: String = ""
+)
+
+data class MarkdownChecklistGroup(
+    val header: String,
+    val items: List<MarkdownChecklistEntry>
+)
+
+data class ParsedMarkdownList(
+    val title: String,
+    val ungroupedItems: List<MarkdownChecklistEntry>,
+    val groups: List<MarkdownChecklistGroup>
+) {
+    val allItems: List<MarkdownChecklistEntry>
+        get() = ungroupedItems + groups.flatMap { it.items }
+
+    val openCount: Int
+        get() = allItems.count { !it.checked }
+
+    val totalCount: Int
+        get() = allItems.size
+
+    val groupHeaders: List<String>
+        get() = groups.map { it.header }
+}
+
+data class VaultChecklistDocument(
+    val file: java.io.File,
+    val relativePath: String,
+    val parsed: ParsedMarkdownList,
+    val lastModifiedMs: Long
 )
 
 /**
- * Random-encounter agent Post-It note placed on the Kitchen refrigerator door,
- * stored in `10_System/state/fridge_postits.json` inside a [VersionedStateEnvelope] (`schema_version = 1`).
+ * Pure, line-surgical codec for Markdown checklist files with optional `##` store/sub-group headers.
+ * Preserves arbitrary user Markdown prose, YAML frontmatter, and manual edits without crashing.
  */
-@Serializable
-data class FridgePostIt(
-    val id: String,
-    @SerialName("agent_id") val agentId: String,
-    @SerialName("agent_label") val agentLabel: String,
-    @SerialName("accent_key") val accentKey: String,
-    val message: String,
-    @SerialName("created_at_epoch_ms") val createdAtEpochMs: Long,
-    @SerialName("expires_at_epoch_ms") val expiresAtEpochMs: Long,
-    val dismissed: Boolean = false
-)
+object VaultMarkdownListCodec {
+    private val CHECKLIST_LINE_REGEX = Regex("""^(\s*[-*+]\s*\[)([ xX])(]\s*)(.*)$""")
+    private val H2_REGEX = Regex("""^##\s+(.+)$""")
+    private val H1_REGEX = Regex("""^#\s+(.+)$""")
 
-@Serializable
-data class FridgePostItsData(
-    val notes: List<FridgePostIt> = emptyList(),
-    @SerialName("last_roll_at_epoch_ms") val lastRollAtEpochMs: Long = 0L,
-    @SerialName("created_today_count") val createdTodayCount: Int = 0,
-    @SerialName("last_roll_iso_date") val lastRollIsoDate: String = "",
-    @SerialName("last_tidy_notice") val lastTidyNotice: String? = null
-)
+    private fun frontmatterEndIndex(lines: List<String>): Int {
+        if (lines.isEmpty() || lines[0].trim() != "---") return -1
+        for (i in 1 until lines.size) {
+            if (lines[i].trim() == "---") return i
+        }
+        return -1
+    }
+
+    fun parse(rawMarkdown: String, fallbackTitle: String): ParsedMarkdownList {
+        val lines = rawMarkdown.lines()
+        val fmEnd = frontmatterEndIndex(lines)
+        var title = fallbackTitle.trim().ifBlank { "List" }
+        val ungrouped = mutableListOf<MarkdownChecklistEntry>()
+        val groupOrder = mutableListOf<String>()
+        val groupItems = LinkedHashMap<String, MutableList<MarkdownChecklistEntry>>()
+        var currentGroup: String? = null
+
+        for (index in lines.indices) {
+            if (index <= fmEnd) continue
+            val line = lines[index]
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) continue
+
+            val h1Match = H1_REGEX.find(trimmed)
+            if (h1Match != null && !trimmed.startsWith("##")) {
+                title = h1Match.groupValues[1].trim().ifBlank { title }
+                continue
+            }
+
+            val h2Match = H2_REGEX.find(trimmed)
+            if (h2Match != null) {
+                val header = h2Match.groupValues[1].trim()
+                if (header.isNotEmpty()) {
+                    val existingKey = groupOrder.firstOrNull { it.equals(header, ignoreCase = true) }
+                    if (existingKey == null) {
+                        groupOrder.add(header)
+                        groupItems[header] = mutableListOf()
+                        currentGroup = header
+                    } else {
+                        currentGroup = existingKey
+                    }
+                }
+                continue
+            }
+
+            val itemMatch = CHECKLIST_LINE_REGEX.find(line)
+            if (itemMatch != null) {
+                val isChecked = itemMatch.groupValues[2].equals("x", ignoreCase = true)
+                val text = itemMatch.groupValues[4].trim()
+                if (text.isNotEmpty()) {
+                    val entry = MarkdownChecklistEntry(
+                        lineIndex = index,
+                        text = text,
+                        checked = isChecked,
+                        groupHeader = currentGroup.orEmpty()
+                    )
+                    if (currentGroup == null) {
+                        ungrouped.add(entry)
+                    } else {
+                        groupItems.getOrPut(currentGroup) { mutableListOf() }.add(entry)
+                    }
+                }
+            }
+        }
+
+        val groups = groupOrder.map { header ->
+            MarkdownChecklistGroup(
+                header = header,
+                items = groupItems[header].orEmpty()
+            )
+        }
+        return ParsedMarkdownList(
+            title = title,
+            ungroupedItems = ungrouped,
+            groups = groups
+        )
+    }
+
+    fun toggleItemAtLine(rawMarkdown: String, lineIndex: Int): String {
+        val lines = rawMarkdown.lines().toMutableList()
+        if (lineIndex !in lines.indices) return rawMarkdown
+        val match = CHECKLIST_LINE_REGEX.find(lines[lineIndex]) ?: return rawMarkdown
+        val nextMark = if (match.groupValues[2].equals("x", ignoreCase = true)) " " else "x"
+        lines[lineIndex] = "${match.groupValues[1]}$nextMark${match.groupValues[3]}${match.groupValues[4]}"
+        return lines.joinToString("\n")
+    }
+
+    fun deleteItemAtLine(rawMarkdown: String, lineIndex: Int): String {
+        val lines = rawMarkdown.lines().toMutableList()
+        if (lineIndex !in lines.indices) return rawMarkdown
+        if (!CHECKLIST_LINE_REGEX.matches(lines[lineIndex])) return rawMarkdown
+        lines.removeAt(lineIndex)
+        return lines.joinToString("\n")
+    }
+
+    fun addItem(
+        rawMarkdown: String,
+        itemText: String,
+        groupHeader: String = "",
+        defaultTitle: String = ""
+    ): String {
+        val cleanItem = itemText.trim().replace("\n", " ")
+        if (cleanItem.isEmpty()) return rawMarkdown
+        val newLine = "- [ ] $cleanItem"
+        val cleanGroup = groupHeader.trim()
+
+        val base = if (rawMarkdown.isBlank() && defaultTitle.isNotBlank()) {
+            "# ${defaultTitle.trim()}\n"
+        } else {
+            rawMarkdown
+        }
+        val lines = base.lines().toMutableList()
+        val fmEnd = frontmatterEndIndex(lines)
+
+        if (cleanGroup.isEmpty()) {
+            // Insert after last ungrouped checklist line before first ## header, or right after # Title
+            val firstH2Idx = (fmEnd + 1 until lines.size).firstOrNull {
+                H2_REGEX.matches(lines[it].trim())
+            } ?: lines.size
+            val lastUngroupedItemIdx = (fmEnd + 1 until firstH2Idx).lastOrNull {
+                CHECKLIST_LINE_REGEX.matches(lines[it])
+            }
+            if (lastUngroupedItemIdx != null) {
+                lines.add(lastUngroupedItemIdx + 1, newLine)
+            } else {
+                val h1Idx = (fmEnd + 1 until firstH2Idx).firstOrNull {
+                    H1_REGEX.matches(lines[it].trim()) && !lines[it].trim().startsWith("##")
+                }
+                val insertAt = when {
+                    h1Idx != null -> h1Idx + 1
+                    fmEnd >= 0 -> fmEnd + 1
+                    else -> 0
+                }
+                lines.add(insertAt, newLine)
+                if (firstH2Idx < lines.size && insertAt + 1 < lines.size && lines[insertAt + 1].isNotBlank()) {
+                    lines.add(insertAt + 1, "")
+                }
+            }
+            return lines.joinToString("\n")
+        }
+
+        // Group header requested: locate matching ## header (case-insensitive)
+        val headerIdx = (fmEnd + 1 until lines.size).firstOrNull { idx ->
+            val m = H2_REGEX.find(lines[idx].trim())
+            m != null && m.groupValues[1].trim().equals(cleanGroup, ignoreCase = true)
+        }
+        if (headerIdx != null) {
+            val nextH2Idx = (headerIdx + 1 until lines.size).firstOrNull { idx ->
+                H2_REGEX.matches(lines[idx].trim())
+            } ?: lines.size
+            val lastItemInSection = (headerIdx + 1 until nextH2Idx).lastOrNull { idx ->
+                CHECKLIST_LINE_REGEX.matches(lines[idx])
+            }
+            if (lastItemInSection != null) {
+                lines.add(lastItemInSection + 1, newLine)
+            } else {
+                lines.add(headerIdx + 1, newLine)
+            }
+            return lines.joinToString("\n")
+        }
+
+        // Append a new ## group section
+        while (lines.isNotEmpty() && lines.last().isBlank()) {
+            lines.removeAt(lines.lastIndex)
+        }
+        if (lines.isNotEmpty()) lines.add("")
+        lines.add("## $cleanGroup")
+        lines.add(newLine)
+        return lines.joinToString("\n") + "\n"
+    }
+
+    fun addGroupHeader(
+        rawMarkdown: String,
+        groupHeader: String,
+        defaultTitle: String = ""
+    ): String {
+        val cleanGroup = groupHeader.trim().replace("\n", " ")
+        if (cleanGroup.isEmpty()) return rawMarkdown
+        val base = if (rawMarkdown.isBlank() && defaultTitle.isNotBlank()) {
+            "# ${defaultTitle.trim()}\n"
+        } else {
+            rawMarkdown
+        }
+        val lines = base.lines().toMutableList()
+        val fmEnd = frontmatterEndIndex(lines)
+        val exists = (fmEnd + 1 until lines.size).any { idx ->
+            val m = H2_REGEX.find(lines[idx].trim())
+            m != null && m.groupValues[1].trim().equals(cleanGroup, ignoreCase = true)
+        }
+        if (exists) return rawMarkdown
+        while (lines.isNotEmpty() && lines.last().isBlank()) {
+            lines.removeAt(lines.lastIndex)
+        }
+        if (lines.isNotEmpty()) lines.add("")
+        lines.add("## $cleanGroup")
+        return lines.joinToString("\n") + "\n"
+    }
+
+    fun createNewListMarkdown(
+        title: String,
+        initialGroups: List<String> = emptyList()
+    ): String = buildString {
+        val cleanTitle = title.trim().ifBlank { "New List" }
+        appendLine("---")
+        appendLine("mark_type: list")
+        appendLine("---")
+        appendLine("# $cleanTitle")
+        initialGroups.map { it.trim() }.filter { it.isNotEmpty() }.distinct().forEach { group ->
+            appendLine()
+            appendLine("## $group")
+        }
+    }
+}

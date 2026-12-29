@@ -1,6 +1,7 @@
 package com.example.mark2.domain
 
 import com.example.mark2.core.MarkConfig
+import com.example.mark2.core.MarkNotificationHelper
 import com.example.mark2.data.FollowupItem
 import com.example.mark2.data.ProposalItem
 import com.example.mark2.data.VaultFileStore
@@ -329,12 +330,15 @@ object LibrarianRouter {
             ?.take(5)
             .orEmpty()
 
+        val pendingFollowups = mutableListOf<FollowupItem>()
+        val digestEntries = mutableListOf<MarkNotificationHelper.LibrarianDigestEntry>()
+
         for (noteFile in inboxNotes) {
             if (LlmEngine.isForegroundRequested()) break
             val content = VaultFileStore.readTextSafe(noteFile).trim()
             if (content.length < 12) continue
-            val title = noteFile.nameWithoutExtension.replace('_', ' ')
-            when (val decision = routeNote(title, content)) {
+            val humanTitle = humanizeNoteTitle(noteFile.name, content)
+            when (val decision = routeNote(humanTitle, content)) {
                 is RouteDecision.AutoRoute -> {
                     val destDir = VaultFileStore.resolveWithinRoot(MarkConfig.VAULT_ROOT, decision.topFolder)
                         ?: continue
@@ -348,13 +352,13 @@ object LibrarianRouter {
                             ActivityLogStore.recordActivity(
                                 station = "LIBRARIAN",
                                 action = "auto_route_note",
-                                summary = "Auto-routed '${noteFile.name}' to ${decision.topFolder}",
+                                summary = "Auto-routed '$humanTitle' to ${consumerFolderLabel(decision.topFolder)}",
                                 affectedFiles = listOf("00_Inbox/${noteFile.name}", "${decision.topFolder}/${destFile.name}"),
                                 undoSnapshotId = snapId
                             )
                             actionsTaken++
                             if (decision.topFolder == FOLDER_PROJECTS) {
-                                detectAndQueueProjectCluster(title, content, repository, projectsDir, destFile.name)
+                                detectAndQueueProjectCluster(humanTitle, content, repository, projectsDir, destFile.name)
                             }
                         }
                     }
@@ -363,20 +367,37 @@ object LibrarianRouter {
                     val sourceKey = "librarian_clarify:${noteFile.name}"
                     val alreadyAsked = repository.followups.value.any { it.source == sourceKey }
                     if (!alreadyAsked) {
-                        repository.addFollowup(
+                        val topLabel = consumerFolderLabel(decision.topFolder)
+                        val runnerLabel = consumerFolderLabel(decision.runnerUpFolder)
+                        pendingFollowups.add(
                             FollowupItem(
-                                question = "Where should I file '${noteFile.nameWithoutExtension}'? ${decision.prompt}",
+                                question = "Where should I file \"$humanTitle\" — $topLabel or $runnerLabel?",
                                 source = sourceKey,
-                                relatedTask = noteFile.name,
+                                relatedTask = humanTitle,
                                 kind = "folder_clarification",
                                 inputType = "TEXT_INPUT",
                                 created = todayIso
+                            )
+                        )
+                        digestEntries.add(
+                            MarkNotificationHelper.LibrarianDigestEntry(
+                                humanTitle = humanTitle,
+                                topFolderLabel = topLabel,
+                                runnerUpFolderLabel = runnerLabel
                             )
                         )
                         actionsTaken++
                     }
                 }
             }
+        }
+
+        if (pendingFollowups.isNotEmpty()) {
+            repository.addLibrarianFollowupBatch(
+                items = pendingFollowups,
+                digestEntries = digestEntries,
+                notify = true
+            )
         }
 
         // Also check the newest note in 02_Ideas_Goals_Projects for consolidation clusters
@@ -426,6 +447,84 @@ object LibrarianRouter {
         FOLDER_LIBRARY -> "04_Library"
         FOLDER_WORK -> "05_Work"
         else -> folder
+    }
+
+    /**
+     * Plain-English folder label for user-facing follow-ups and notifications
+     * (never exposing numeric prefixes like `02_Ideas_Goals_P`).
+     */
+    fun consumerFolderLabel(folder: String): String = when (folder) {
+        FOLDER_PROJECTS -> "Ideas & Projects"
+        FOLDER_LIFE_ADMIN -> "Life Admin"
+        FOLDER_LIBRARY -> "Library"
+        FOLDER_WORK -> "Work"
+        else -> folder
+            .replaceFirst(Regex("""^\d+_"""), "")
+            .replace('_', ' ')
+            .trim()
+            .ifBlank { "Notes" }
+    }
+
+    /**
+     * Derives a clean human note title from markdown heading, filename (stripping timestamp prefixes
+     * such as `20261020_132559_Capture.md`), or the first readable content line.
+     */
+    fun humanizeNoteTitle(fileNameOrTitle: String, markdownContent: String = ""): String {
+        val bodyLines = markdownContent.lines().toMutableList()
+        // Skip optional YAML frontmatter
+        if (bodyLines.firstOrNull()?.trim() == "---") {
+            val endIdx = bodyLines.drop(1).indexOfFirst { it.trim() == "---" }
+            if (endIdx >= 0) {
+                repeat(endIdx + 2) { if (bodyLines.isNotEmpty()) bodyLines.removeAt(0) }
+            }
+        }
+        val heading = bodyLines
+            .map { it.trim() }
+            .firstOrNull { it.startsWith("# ") && it.length > 2 }
+            ?.removePrefix("# ")
+            ?.trim()
+        if (!heading.isNullOrBlank()) {
+            return truncateHumanTitle(heading)
+        }
+
+        val strippedName = fileNameOrTitle
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .removeSuffix(".md")
+            .removeSuffix(".txt")
+            .replaceFirst(Regex("""^\d{8}[_-]\d{4,6}[_-]?"""), "")
+            .replaceFirst(Regex("""^\d{4}-\d{2}-\d{2}[_-]?"""), "")
+            .replace('_', ' ')
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+
+        val isGeneric = strippedName.isBlank() ||
+            strippedName.lowercase(Locale.US) in setOf("capture", "note", "quick note", "untitled", "inbox")
+        if (!isGeneric) {
+            return truncateHumanTitle(strippedName)
+        }
+
+        val firstLine = bodyLines
+            .map { line ->
+                line.trim()
+                    .replaceFirst(Regex("""^[-*+]\s+(\[[ xX]]\s+)?"""), "")
+                    .replaceFirst(Regex("""^#+\s*"""), "")
+                    .replace(Regex("""[*_`]+"""), "")
+                    .trim()
+            }
+            .firstOrNull { it.isNotBlank() && !it.startsWith("---") }
+        if (!firstLine.isNullOrBlank()) {
+            return truncateHumanTitle(firstLine)
+        }
+        return "Untitled note"
+    }
+
+    private fun truncateHumanTitle(raw: String, maxChars: Int = 52): String {
+        val clean = raw.replace(Regex("""\s+"""), " ").trim()
+        if (clean.length <= maxChars) return clean
+        val cut = clean.take(maxChars)
+        val lastSpace = cut.lastIndexOf(' ')
+        return if (lastSpace >= maxChars / 2) "${cut.take(lastSpace).trimEnd()}…" else "${cut.trimEnd()}…"
     }
 
     internal fun scoreByKeywords(text: String): Map<String, Float> {

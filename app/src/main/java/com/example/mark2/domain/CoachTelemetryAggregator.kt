@@ -10,7 +10,7 @@ import kotlin.math.roundToInt
 
 /**
  * Deterministic Coach Telemetry Commis (0 LLM calls).
- * Aggregates Samsung Health / Health Connect data, manual body baselines, 7-day habits,
+ * Aggregates Health Connect data, manual body baselines, 7-day habits,
  * qualitative planned meals from Meal_Plan.md (strictly NO calorie/macro fabrication),
  * shift load, and deterministic recovery/load pattern alerts into coach_telemetry.json.
  */
@@ -78,7 +78,7 @@ object CoachTelemetryAggregator {
             health.avgSleepHours in 0.1..6.3 && health.lastNightSleepHours in 0.1..6.0 -> {
                 val avgStr = String.format(Locale.US, "%.1f", health.avgSleepHours)
                 val lastStr = String.format(Locale.US, "%.1f", health.lastNightSleepHours)
-                "Low sleep trend (${avgStr}h 7d avg, ${lastStr}h last night) across $workShiftCount shift(s) this week." to
+                "Low sleep trend (${avgStr}h 7d avg, ${lastStr}h last night) across $workShiftCount busy day(s) this week." to
                     "evidence-based sleep recovery and easy aerobic pacing after short sleep"
             }
             health.totalDistanceMiles >= 20.0 || health.sevenDayRunCount >= 5 -> {
@@ -92,8 +92,8 @@ object CoachTelemetryAggregator {
             }
             workShiftCount >= 5 && health.avgSleepHours in 0.1..6.7 -> {
                 val avgStr = String.format(Locale.US, "%.1f", health.avgSleepHours)
-                "Dense shift week ($workShiftCount work shifts in 7d window) with ${avgStr}h avg sleep." to
-                    "sustainable endurance training and recovery habits during heavy shift schedules"
+                "Busy week ($workShiftCount scheduled days in 7d window) with ${avgStr}h avg sleep." to
+                    "sustainable endurance training and recovery habits during busy schedules"
             }
             else -> null to ""
         }
@@ -148,7 +148,7 @@ object CoachTelemetryAggregator {
             if (telemetry.steps7d > 0L) bodyParts.add("${telemetry.steps7d} steps (7d)")
             if (telemetry.activeCalories7d > 0) bodyParts.add("${telemetry.activeCalories7d} active kcal (7d)")
             appendLine("- Body & Activity: ${bodyParts.joinToString(" • ")}")
-            appendLine("- 7d Habit Completion: ${telemetry.habitCompletionPct7d}% | Work Shifts (±3d window): ${telemetry.workShiftsInWindow}")
+            appendLine("- 7d Habit Completion: ${telemetry.habitCompletionPct7d}% | Scheduled Days (±3d window): ${telemetry.workShiftsInWindow}")
             if (telemetry.plannedMealsToday.isNotEmpty()) {
                 appendLine("- Planned Meals on Deck (qualitative only — do NOT estimate calories/macros): ${telemetry.plannedMealsToday.take(4).joinToString(", ")}")
             }

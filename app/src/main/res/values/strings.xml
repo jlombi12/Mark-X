@@ -1,3 +1,9 @@
 <resources>
     <string name="app_name">Mark</string>
+    <string name="widget_quick_capture_label">Mark Quick Capture</string>
+    <string name="widget_quick_capture_desc">1-tap note or voice thought to Mark</string>
+    <string name="widget_quick_capture_hint">Drop a note to Mark…</string>
+    <string name="widget_quick_capture_mic_desc">Speak a voice note to Mark</string>
+    <string name="qs_tile_quick_note">Quick Note to Mark</string>
+    <string name="share_to_mark_label">Save to Mark</string>
 </resources>

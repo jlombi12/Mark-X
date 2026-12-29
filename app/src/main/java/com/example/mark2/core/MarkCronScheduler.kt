@@ -7,19 +7,25 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import androidx.work.CoroutineWorker
+import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.OutOfQuotaPolicy
+import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
-import com.example.mark2.data.InjectedCard
+import com.example.mark2.data.AlertLedger
 import com.example.mark2.data.ProposalItem
 import com.example.mark2.data.VaultFileStore
 import com.example.mark2.data.VaultListRotator
 import com.example.mark2.data.VaultRepository
+import com.example.mark2.data.VaultStorageManager
+import com.example.mark2.domain.DayPhase
+import com.example.mark2.domain.GeofenceArrivalEngine
 import com.example.mark2.domain.MarkStation
 import com.example.mark2.domain.Planner
 import com.example.mark2.domain.ProposalEngine
+import com.example.mark2.domain.SchedulePhaseResolver
 import com.example.mark2.domain.SituationCompiler
 import com.example.mark2.domain.StationContextBuilder
 import com.example.mark2.domain.TemporalCompass
@@ -27,7 +33,6 @@ import com.example.mark2.domain.agent.skills.MarkStationToolFactory
 import com.example.mark2.domain.agent.skills.ToolTurnTracker
 import com.example.mark2.llm.ContextTier
 import com.example.mark2.llm.LlmEngine
-import com.example.mark2.worker.SousChefEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -36,15 +41,18 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.text.SimpleDateFormat
+import java.time.Clock
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.ZoneId
 import java.time.format.TextStyle
+import java.time.temporal.WeekFields
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 @Serializable
 data class CronJobItem(
@@ -69,9 +77,102 @@ object MarkCronScheduler {
 
     const val ACTION_RUN_CRON = "com.example.mark2.ACTION_RUN_CRON"
     const val KEY_FORCE_JOB_ID = "FORCE_JOB_ID"
+    const val PERIODIC_SAFETY_WORK_NAME = "MarkX_PeriodicCronAndGeofenceSafetyNet"
     private const val CRON_REQUEST_CODE = 88421
     private const val MAX_SELF_CREATED_JOBS = 12
     private val ioLock = Any()
+    private val morningBriefLock = Any()
+    private val windowDedupeLock = Any()
+
+    @Volatile
+    var defaultClock: Clock = Clock.systemDefaultZone()
+
+    /**
+     * Computes a deterministic execution window key for [job] using injectable [clock]
+     * so every cron schedule type enforces once-per-window deduplication.
+     */
+    fun computeWindowKey(job: CronJobItem, clock: Clock = defaultClock): String {
+        val today = LocalDate.now(clock)
+        return when (job.scheduleType.trim().uppercase(Locale.US)) {
+            "WEEKLY" -> {
+                val wf = WeekFields.ISO
+                val week = today.get(wf.weekOfWeekBasedYear())
+                val weekYear = today.get(wf.weekBasedYear())
+                String.format(Locale.US, "%04d-W%02d", weekYear, week)
+            }
+            "ONCE" -> "${job.dayOfWeek.trim().ifBlank { today.toString() }}@${job.timeHhmm.trim()}"
+            else -> today.toString()
+        }
+    }
+
+    fun windowLedgerKey(job: CronJobItem, clock: Clock = defaultClock): String =
+        "cron:${job.id}:${computeWindowKey(job, clock)}"
+
+    /**
+     * Pure once-per-window deduplication predicate for any cron job.
+     */
+    fun shouldSkipJobInWindow(
+        job: CronJobItem,
+        ledger: AlertLedger,
+        clock: Clock = defaultClock,
+        isManualForce: Boolean = false
+    ): Boolean {
+        if (isManualForce) return false
+        val key = windowLedgerKey(job, clock)
+        return ledger.firedKeys.containsKey(key)
+    }
+
+    /**
+     * Atomically checks and claims the current execution window for [job] in `alert_ledger.json`.
+     * Returns `false` if this job already fired in the active window.
+     */
+    fun tryClaimJobWindow(
+        job: CronJobItem,
+        repository: VaultRepository,
+        clock: Clock = defaultClock,
+        isManualForce: Boolean = false
+    ): Boolean = synchronized(windowDedupeLock) {
+        if (isManualForce) return@synchronized true
+        val ledger = repository.loadAlertLedger()
+        if (shouldSkipJobInWindow(job, ledger, clock, isManualForce = false)) {
+            return@synchronized false
+        }
+        val nowMs = clock.millis()
+        val cutoff = nowMs - 60L * 86_400_000L
+        val updatedKeys = ledger.firedKeys
+            .filterValues { it >= cutoff }
+            .toMutableMap()
+        updatedKeys[windowLedgerKey(job, clock)] = nowMs
+        repository.saveAlertLedger(ledger.copy(firedKeys = updatedKeys))
+        true
+    }
+
+    /**
+     * Pure once-per-day deduplication predicate for MORNING_BRIEF notifications.
+     */
+    fun shouldSkipMorningBriefToday(
+        ledger: AlertLedger,
+        clock: Clock = defaultClock,
+        isManualForce: Boolean = false
+    ): Boolean = !isManualForce && ledger.lastMorningBriefDateIso == LocalDate.now(clock).toString()
+
+    /**
+     * Atomically checks and records today's MORNING_BRIEF send in alert_ledger.json so Mark
+     * never posts duplicate Good Morning briefs on the same calendar day.
+     */
+    fun tryClaimMorningBriefForToday(
+        repository: VaultRepository,
+        clock: Clock = defaultClock,
+        isManualForce: Boolean = false
+    ): Boolean = synchronized(morningBriefLock) {
+        val ledger = repository.loadAlertLedger()
+        if (shouldSkipMorningBriefToday(ledger, clock, isManualForce)) {
+            return@synchronized false
+        }
+        val todayIso = LocalDate.now(clock).toString()
+        repository.saveAlertLedger(ledger.copy(lastMorningBriefDateIso = todayIso))
+        true
+    }
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -106,7 +207,8 @@ object MarkCronScheduler {
     fun ensureDefaultJobsAndArm(
         context: Context,
         workSchedule: Map<String, String> = emptyMap(),
-        scheduleOverrides: Map<String, String> = emptyMap()
+        scheduleOverrides: Map<String, String> = emptyMap(),
+        clock: Clock = defaultClock
     ) {
         val existing = loadJobs().toMutableList()
         var changed = false
@@ -120,20 +222,20 @@ object MarkCronScheduler {
                 timeHhmm = "08:30",
                 actionMode = "MORNING_BRIEF",
                 conditionGate = "ALWAYS",
-                payload = "Send daily morning check-in with shift, synced calendar events, tasks, and chores.",
+                payload = "Send daily morning check-in with schedule, synced calendar events, tasks, and chores.",
                 respectShiftQuiet = false,
                 createdBy = "system",
                 enabled = true
             ),
             CronJobItem(
                 id = "job_chief_proposal_sweep",
-                title = "Chief of Staff Proposal Sweep",
+                title = "Daily Plan Check",
                 station = "MAIN",
                 scheduleType = "DAILY",
                 timeHhmm = "09:15",
                 actionMode = "PROPOSAL_SCAN",
                 conditionGate = "ALWAYS",
-                payload = "Scan shifts, synced calendar collisions, benched tasks, and meal gaps; pitch 1-tap proposals only if actionable.",
+                payload = "Scan schedule, synced calendar collisions, benched tasks, and meal gaps; pitch 1-tap proposals only if actionable.",
                 respectShiftQuiet = true,
                 createdBy = "system",
                 enabled = true
@@ -174,7 +276,7 @@ object MarkCronScheduler {
             changed = true
         }
 
-        val now = System.currentTimeMillis()
+        val now = clock.millis()
         val refreshed = existing.map { job ->
             if (job.enabled && job.nextRunAt <= 0L) {
                 changed = true
@@ -183,11 +285,11 @@ object MarkCronScheduler {
         }
 
         if (changed) saveJobs(refreshed)
-        armNextAlarm(context, refreshed)
+        armNextAlarm(context, refreshed, clock)
     }
 
     fun addOrUpdateJob(
-        context: Context,
+        context: Context?,
         title: String,
         station: String,
         scheduleType: String,
@@ -198,7 +300,8 @@ object MarkCronScheduler {
         payload: String = "",
         createdBy: String = "mark",
         workSchedule: Map<String, String> = emptyMap(),
-        scheduleOverrides: Map<String, String> = emptyMap()
+        scheduleOverrides: Map<String, String> = emptyMap(),
+        clock: Clock = defaultClock
     ): CronJobItem? {
         val current = loadJobs().toMutableList()
         val markCreatedCount = current.count { it.createdBy == "mark" && it.enabled }
@@ -212,7 +315,7 @@ object MarkCronScheduler {
         val normStation = MarkStation.fromId(station).stationId
         val normTime = normalizeTimeHhmm(timeHhmm, normType)
         val normGate = normalizeGate(conditionGate)
-        val now = System.currentTimeMillis()
+        val now = clock.millis()
 
         val draft = CronJobItem(
             id = if (existingIdx >= 0) current[existingIdx].id else "job_${UUID.randomUUID().toString().take(8)}",
@@ -233,7 +336,7 @@ object MarkCronScheduler {
 
         if (existingIdx >= 0) current[existingIdx] = scheduled else current.add(scheduled)
         saveJobs(current)
-        armNextAlarm(context, current)
+        context?.let { armNextAlarm(it, current) }
         return scheduled
     }
 
@@ -262,7 +365,7 @@ object MarkCronScheduler {
         }
     }
 
-    fun armNextAlarm(context: Context, jobsInput: List<CronJobItem>? = null) {
+    fun armNextAlarm(context: Context, jobsInput: List<CronJobItem>? = null, clock: Clock = defaultClock) {
         val jobs = (jobsInput ?: loadJobs()).filter { it.enabled && it.nextRunAt > 0L }
         val soonest = jobs.minByOrNull { it.nextRunAt } ?: return
 
@@ -277,7 +380,7 @@ object MarkCronScheduler {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val triggerAt = soonest.nextRunAt.coerceAtLeast(System.currentTimeMillis() + 5_000L)
+        val triggerAt = soonest.nextRunAt.coerceAtLeast(clock.millis() + 5_000L)
         val canExact = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             alarmManager.canScheduleExactAlarms()
         } else true
@@ -300,13 +403,27 @@ object MarkCronScheduler {
         )
     }
 
+    /**
+     * Enqueues a lightweight 15-minute WorkManager safety net so cron jobs and local
+     * geofence arrival checks remain reliable across Doze, vault switches, and reboots.
+     */
+    fun schedulePeriodicSafetyNet(context: Context) {
+        val periodic = PeriodicWorkRequestBuilder<MarkCronWorker>(15, TimeUnit.MINUTES).build()
+        WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+            PERIODIC_SAFETY_WORK_NAME,
+            ExistingPeriodicWorkPolicy.KEEP,
+            periodic
+        )
+    }
+
     fun toggleJobEnabled(
         context: Context,
         jobId: String,
         workSchedule: Map<String, String> = emptyMap(),
-        scheduleOverrides: Map<String, String> = emptyMap()
+        scheduleOverrides: Map<String, String> = emptyMap(),
+        clock: Clock = defaultClock
     ): List<CronJobItem> {
-        val now = System.currentTimeMillis()
+        val now = clock.millis()
         val updated = loadJobs().map { job ->
             if (job.id == jobId) {
                 val nextEnabled = !job.enabled
@@ -317,7 +434,7 @@ object MarkCronScheduler {
             } else job
         }
         saveJobs(updated)
-        armNextAlarm(context, updated)
+        armNextAlarm(context, updated, clock)
         return updated
     }
 
@@ -345,6 +462,8 @@ object MarkCronScheduler {
         val targetTime = parseLocalTime(job.timeHhmm)
 
         return when (job.scheduleType.uppercase(Locale.US)) {
+            "ON_ARRIVAL" -> 0L
+
             "ONCE" -> {
                 val targetDate = runCatching { LocalDate.parse(job.dayOfWeek.trim()) }.getOrNull()
                     ?: nowZdt.toLocalDate()
@@ -428,7 +547,7 @@ object MarkCronScheduler {
             "POST_SHIFT" -> {
                 val offsetMins = job.timeHhmm.toIntOrNull()?.coerceIn(10, 180) ?: 30
                 val baseDate = nowZdt.toLocalDate()
-                // Start at -1 so an active overnight shift (e.g. 12pm-1am) catches tonight's shift-end
+                // Start at -1 so a cross-midnight block catches tonight's end time
                 for (offset in -1L..14L) {
                     val d = baseDate.plusDays(offset)
                     val short = d.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.US)
@@ -516,7 +635,12 @@ class MarkCronBootReceiver : BroadcastReceiver() {
             Intent.ACTION_TIME_CHANGED,
             Intent.ACTION_TIMEZONE_CHANGED,
             AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED -> {
-                MarkCronScheduler.ensureDefaultJobsAndArm(context)
+                val appCtx = context.applicationContext
+                MarkConfig.init(appCtx)
+                VaultStorageManager.init(appCtx)
+                MarkCronScheduler.ensureDefaultJobsAndArm(appCtx)
+                MarkCronScheduler.schedulePeriodicSafetyNet(appCtx)
+                MarkCronScheduler.enqueueImmediateCronExecution(appCtx)
             }
         }
     }
@@ -539,19 +663,21 @@ class MarkCronWorker(
         val repository = VaultRepository.getInstance(applicationContext)
         repository.awaitInitialized()
         repository.syncAndroidCalendar(daysBack = 1, daysAhead = 30)
+        val clock = MarkCronScheduler.defaultClock
         runCatching {
-            Planner(repository).autoApproveExpiredProposals()
-            repository.refreshHorizonRadar(notifyNewMilestones = true)
+            Planner(repository, clock).autoApproveExpiredProposals()
+            repository.refreshHorizonRadar(notifyNewMilestones = true, clock = clock)
+            GeofenceArrivalEngine.checkAndDeliverArrivals(applicationContext, repository, clock)
         }
 
-        val workSchedule = repository.workSchedule.value
-        val overrides = repository.scheduleOverrides.value
-        val now = System.currentTimeMillis()
+        val workSchedule = repository.effectiveWorkSchedule()
+        val overrides = repository.effectiveScheduleOverrides()
+        val now = clock.millis()
         val graceWindowMs = 2L * 60L * 1000L
 
         val jobs = MarkCronScheduler.loadJobs().toMutableList()
         if (jobs.isEmpty()) {
-            MarkCronScheduler.ensureDefaultJobsAndArm(applicationContext, workSchedule, overrides)
+            MarkCronScheduler.ensureDefaultJobsAndArm(applicationContext, workSchedule, overrides, clock)
             return@withContext Result.success()
         }
 
@@ -570,21 +696,33 @@ class MarkCronWorker(
         }
 
         val snap = TemporalCompass.evaluateNow(applicationContext, workSchedule, overrides)
+        val nowCal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone(clock.zone)).apply {
+            timeInMillis = now
+        }
+        val currentDayPhase = SchedulePhaseResolver.resolveCurrentPhase(
+            workSchedule = workSchedule,
+            now = nowCal,
+            scheduleOverrides = overrides
+        ).phase
         var mutated = false
 
         for (i in jobs.indices) {
             val job = jobs[i]
-            if (!job.enabled || job.nextRunAt <= 0L) continue
+            if (!job.enabled || job.scheduleType.equals("ON_ARRIVAL", ignoreCase = true) || job.nextRunAt <= 0L) continue
             if (job.nextRunAt > now + graceWindowMs) continue
             if (job.lastRunAt > 0L && (now - job.lastRunAt) < 5L * 60L * 1000L) continue
 
-            val quietBlocked = job.respectShiftQuiet && snap.phaseName == "ACTIVE_BLOCK"
+            val quietBlocked = job.respectShiftQuiet && (
+                snap.phaseName == "ACTIVE_BLOCK" || currentDayPhase == DayPhase.SLEEP_WINDOW
+            )
             val statusResult = if (quietBlocked) {
-                "Skipped (shift quiet)"
+                if (currentDayPhase == DayPhase.SLEEP_WINDOW) "Skipped (sleep quiet)" else "Skipped (shift quiet)"
             } else {
                 val (gatePassed, gateReason) = evaluateConditionGate(job.conditionGate, repository, snap)
                 if (!gatePassed) {
                     "Skipped ($gateReason)"
+                } else if (!MarkCronScheduler.tryClaimJobWindow(job, repository, clock, isManualForce = false)) {
+                    "Skipped (already ran in this window)"
                 } else {
                     runCatching {
                         executeCronJob(job, repository, workSchedule, overrides, isManualForce = false)
@@ -666,8 +804,8 @@ class MarkCronWorker(
         overrides: Map<String, String>,
         isManualForce: Boolean
     ): String {
-        val station = MarkStation.fromId(job.station)
-        val today = LocalDate.now()
+        val clock = MarkCronScheduler.defaultClock
+        val today = LocalDate.now(clock)
         val todayIso = today.toString()
         val todayShort = today.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.US)
 
@@ -676,10 +814,10 @@ class MarkCronWorker(
                 // Promote durable active memories BEFORE nightly rotation/pruning
                 runCatching { com.example.mark2.domain.CoreMemoryManager.promoteDurableActiveMemories(repository) }
                 VaultListRotator.runFullSweep(forceClearChecked = false)
-                val planner = Planner(repository)
+                val planner = Planner(repository, clock)
                 planner.runDailyOdysseusRollover()
                 repository.syncAndroidCalendar(daysBack = 1, daysAhead = 30)
-                repository.refreshHorizonRadar(notifyNewMilestones = true)
+                repository.refreshHorizonRadar(notifyNewMilestones = false, clock = clock)
                 runCatching {
                     com.example.mark2.domain.CoachTelemetryAggregator.refresh(repository, today)
                     planner.compileStationSitreps(today)
@@ -702,7 +840,7 @@ class MarkCronWorker(
                     "Pitched ${created.size} proposal(s)"
                 } else {
                     if (isManualForce) {
-                        val clearMsg = "Chief of Staff sweep complete — no shift collisions, stuck backlogs, or meal-plan gaps detected."
+                        val clearMsg = "All clear today — your schedule, tasks, and meals look good."
                         repository.appendAiProactiveMessage(MarkStation.MAIN.sessionFileName, clearMsg, MarkStation.MAIN.title)
                     }
                     "Board clear (0 proposals)"
@@ -728,8 +866,11 @@ class MarkCronWorker(
             }
 
             "MORNING_BRIEF" -> {
+                if (!MarkCronScheduler.tryClaimMorningBriefForToday(repository, clock, isManualForce)) {
+                    return "Skipped (morning brief already sent today)"
+                }
                 VaultListRotator.runFullSweep(forceClearChecked = false)
-                val planner = Planner(repository)
+                val planner = Planner(repository, clock)
                 planner.runDailyOdysseusRollover()
                 runCatching {
                     com.example.mark2.domain.CoachTelemetryAggregator.refresh(repository, today)
@@ -761,9 +902,10 @@ class MarkCronWorker(
                             preferences = prefs
                         )
                     }
-                val todayTaskCount = repository.activeTasks.value
+                val todayTasks = repository.activeTasks.value
                     .filter { !it.completed && !it.isBenched }
-                    .count { it.scheduledDate == todayIso || (it.scheduledDate.isBlank() && it.assignedDay.equals(todayShort, true)) }
+                    .filter { it.scheduledDate == todayIso || (it.scheduledDate.isBlank() && it.assignedDay.equals(todayShort, true)) }
+                    .map { it.title }
 
                 val briefText = if (LlmEngine.isChatModelLoaded) {
                     runCatching { planner.generateMorningRoutine() }
@@ -771,79 +913,76 @@ class MarkCronWorker(
                         ?.takeIf { it.isNotBlank() && !it.contains("Model offline", true) }
                 } else null
 
-                val finalMessage = briefText ?: buildString {
-                    append("Good morning ($todayShort")
-                    append(if (isOff) " — Off Day" else " — Shift: ${briefCard.shiftText}")
-                    append("). ")
-                    val evCount = todayEvents.size
-                    val choreCount = briefCard.chores.size
-                    if (evCount == 0 && todayTaskCount == 0 && choreCount == 0) {
-                        append("Your board is clear today.")
-                    } else {
-                        val evLabel = if (evCount == 1) "calendar event" else "calendar events"
-                        val taskLabel = if (todayTaskCount == 1) "task" else "tasks"
-                        val choreLabel = if (choreCount == 1) "chore" else "chores"
-                        append("Verified brief attached: $evCount $evLabel • $todayTaskCount $taskLabel • $choreCount $choreLabel.")
-                    }
-                }
+                val hasSchedule = StationContextBuilder.hasConfiguredSchedule(repository)
+                val finalMessage = briefText ?: MarkFriendVoice.formatMorningBriefFallback(
+                    todayShort = todayShort,
+                    hasSchedule = hasSchedule,
+                    isOffDay = isOff,
+                    shiftText = briefCard.shiftText,
+                    eventTitles = todayEvents.map { it.title },
+                    taskTitles = todayTasks,
+                    choreTitles = briefCard.chores,
+                    clock = clock
+                )
 
                 repository.appendAiProactiveMessage(
-                    sessionId = station.sessionFileName,
+                    sessionId = MarkStation.MAIN.sessionFileName,
                     markText = finalMessage,
-                    title = station.title,
+                    title = MarkStation.MAIN.title,
                     injectedCards = listOf(briefCard)
                 )
                 MarkNotificationHelper.notifyAgentMessage(
                     context = applicationContext,
-                    station = station,
-                    sessionId = station.sessionFileName,
+                    station = MarkStation.MAIN,
+                    sessionId = MarkStation.MAIN.sessionFileName,
                     latestMessage = finalMessage,
-                    isTimeSensitive = true
+                    isTimeSensitive = true,
+                    clock = clock
                 )
-                "Sent verified morning brief"
+                "Sent morning brief"
             }
 
             "MEAL_PREP_CHECK" -> {
                 val totalPlanned = repository.mealPlan.value.lines().count { it.trim().startsWith("- [ ]") }
 
                 if (totalPlanned < 5 || isManualForce) {
-                    val countPhrase = when (totalPlanned) {
-                        0 -> "no meals planned yet"
-                        1 -> "only 1 meal planned"
-                        else -> "$totalPlanned meals planned"
-                    }
-                    val nudge = "Off-day kitchen check: you have $countPhrase in Meal_Plan.md. Reply here if you want dinner ideas from your inventory so we can stage the grocery list."
+                    val nudge = MarkFriendVoice.formatMealPlanCheck(totalPlanned, clock)
                     repository.appendAiProactiveMessage(
-                        sessionId = MarkStation.SOUS_CHEF.sessionFileName,
+                        sessionId = MarkStation.MAIN.sessionFileName,
                         markText = nudge,
-                        title = MarkStation.SOUS_CHEF.title
+                        title = MarkStation.MAIN.title
                     )
                     MarkNotificationHelper.notifyAgentMessage(
                         context = applicationContext,
-                        station = MarkStation.SOUS_CHEF,
-                        sessionId = MarkStation.SOUS_CHEF.sessionFileName,
-                        latestMessage = nudge
+                        station = MarkStation.MAIN,
+                        sessionId = MarkStation.MAIN.sessionFileName,
+                        latestMessage = nudge,
+                        clock = clock
                     )
-                    "Sent Sous Chef nudge ($totalPlanned meals)"
+                    "Sent kitchen meal-plan nudge ($totalPlanned meals)"
                 } else {
                     "Skipped (already at $totalPlanned meals)"
                 }
             }
 
             "STATION_PROMPT", "LLM_PROMPT" -> {
-                val situation = SituationCompiler.compileForStation(station, repository, today)
-                val tracker = ToolTurnTracker(station)
+                val execStation = MarkStation.MAIN
+                val situation = SituationCompiler.compileForStation(execStation, repository, today)
+                val tracker = ToolTurnTracker(execStation)
                 val tools = MarkStationToolFactory.buildToolsForStation(
                     context = applicationContext,
-                    station = station,
+                    station = execStation,
                     repository = repository,
                     tracker = tracker,
                     pointerIndex = situation.pointerIndex
                 )
-                val sysPrefix = StationContextBuilder.buildStaticPrefixForStation(station)
+                val sysPrefix = StationContextBuilder.buildStaticPrefixForStation(
+                    station = execStation,
+                    hasConfiguredSchedule = StationContextBuilder.hasConfiguredSchedule(repository)
+                )
                 val liveTail = StationContextBuilder.buildLiveContextTailForStation(
                     context = applicationContext,
-                    station = station,
+                    station = execStation,
                     repository = repository,
                     userMessage = job.payload,
                     compiledSituation = situation,
@@ -858,39 +997,41 @@ class MarkCronWorker(
                             LlmEngine.generateChat(
                                 prompt = "$liveTail\n\n[SCHEDULED AUTOMATION: ${job.title}]\n${job.payload}",
                                 systemInstruction = sysPrefix,
-                                enableThinking = (station != MarkStation.MAIN),
+                                enableThinking = false,
                                 tools = tools
                             )
                         )
                     }.getOrDefault(fallbackText)
                 } else {
-                    "$fallbackText (Model offline — open Mark to run live)"
+                    "$fallbackText — open Mark whenever you want to run this live."
                 }
 
                 repository.appendAiProactiveMessage(
-                    sessionId = station.sessionFileName,
+                    sessionId = MarkStation.MAIN.sessionFileName,
                     markText = reply,
-                    title = station.title,
+                    title = MarkStation.MAIN.title,
                     injectedCards = tracker.injectedCards
                 )
                 MarkNotificationHelper.notifyAgentMessage(
                     context = applicationContext,
-                    station = station,
-                    sessionId = station.sessionFileName,
-                    latestMessage = reply
+                    station = MarkStation.MAIN,
+                    sessionId = MarkStation.MAIN.sessionFileName,
+                    latestMessage = reply,
+                    clock = clock
                 )
-                if (LlmEngine.isChatModelLoaded) "Ran station prompt (${tracker.toolTraces.size} tools)" else "Sent offline fallback"
+                if (LlmEngine.isChatModelLoaded) "Ran scheduled prompt (${tracker.toolTraces.size} tools)" else "Sent offline fallback"
             }
 
             else -> { // REMINDER_TEXT
                 val text = MarkReminderScheduler.formatFiredReminderText(job.title, job.payload)
-                repository.appendAiProactiveMessage(station.sessionFileName, text, station.title)
+                repository.appendAiProactiveMessage(MarkStation.MAIN.sessionFileName, text, MarkStation.MAIN.title)
                 MarkNotificationHelper.notifyAgentMessage(
                     context = applicationContext,
-                    station = station,
-                    sessionId = station.sessionFileName,
+                    station = MarkStation.MAIN,
+                    sessionId = MarkStation.MAIN.sessionFileName,
                     latestMessage = text,
-                    isTimeSensitive = true
+                    isTimeSensitive = true,
+                    clock = clock
                 )
                 "Sent reminder"
             }

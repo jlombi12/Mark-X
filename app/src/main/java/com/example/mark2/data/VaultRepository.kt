@@ -3,13 +3,15 @@ package com.example.mark2.data
 import android.content.Context
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
 import android.os.FileObserver
 import android.provider.OpenableColumns
 import com.example.mark2.core.MarkConfig
 import com.example.mark2.core.MarkNotificationHelper
 import com.example.mark2.core.MarkSecretStore
+import com.example.mark2.core.ScheduleTimeFormatter
 import com.example.mark2.core.SearchApiKeys
+import com.example.mark2.llm.LlmEngine
+import com.example.mark2.llm.ModelDownloadManager
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -18,8 +20,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -29,7 +29,10 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.text.SimpleDateFormat
+import java.time.DayOfWeek
 import java.time.LocalDate
+import java.time.YearMonth
+import java.time.format.TextStyle
 import java.time.temporal.WeekFields
 import java.util.Date
 import java.util.Locale
@@ -39,7 +42,8 @@ import java.util.regex.Pattern
 class VaultRepository internal constructor(
     private val appContext: Context? = null,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
-    private val watchFiles: Boolean = false
+    private val watchFiles: Boolean = false,
+    private val clock: java.time.Clock = java.time.Clock.systemDefaultZone()
 ) {
     private val json = Json {
         ignoreUnknownKeys = true
@@ -80,10 +84,13 @@ class VaultRepository internal constructor(
     private val _artifacts = MutableStateFlow<List<PrepArtifact>>(emptyList())
     val artifacts: StateFlow<List<PrepArtifact>> = _artifacts.asStateFlow()
 
-    private val activeMemoryFile = MarkConfig.ACTIVE_MEMORY_JSON
-    private val entityCardsFile = MarkConfig.ENTITY_CARDS_JSON
-    private val todayBoardManifestFile = MarkConfig.TODAY_BOARD_MANIFEST_JSON
-    private val greetingPlaybookFile = MarkConfig.GREETING_PLAYBOOK_JSON
+    private val activeMemoryFile: File get() = MarkConfig.ACTIVE_MEMORY_JSON
+    private val entityCardsFile: File get() = MarkConfig.ENTITY_CARDS_JSON
+    private val todayBoardManifestFile: File get() = MarkConfig.TODAY_BOARD_MANIFEST_JSON
+    private val greetingPlaybookFile: File get() = MarkConfig.GREETING_PLAYBOOK_JSON
+
+    private val _workspaceReloadEpoch = MutableStateFlow(0)
+    val workspaceReloadEpoch: StateFlow<Int> = _workspaceReloadEpoch.asStateFlow()
 
     private val _activeMemories = MutableStateFlow<List<ActiveMemoryItem>>(emptyList())
     val activeMemories: StateFlow<List<ActiveMemoryItem>> = _activeMemories.asStateFlow()
@@ -121,33 +128,14 @@ class VaultRepository internal constructor(
     private val _workspaceListViewModes = MutableStateFlow<Map<String, Boolean>>(emptyMap())
     val workspaceListViewModes: StateFlow<Map<String, Boolean>> = _workspaceListViewModes.asStateFlow()
 
-    private val _experimentalFridgeEnabled = MutableStateFlow(false)
-    val experimentalFridgeEnabled: StateFlow<Boolean> = _experimentalFridgeEnabled.asStateFlow()
-
     private val _onboardingCompleted = MutableStateFlow(true)
     val onboardingCompleted: StateFlow<Boolean> = _onboardingCompleted.asStateFlow()
 
     private val _shouldAutoShowOnboarding = MutableStateFlow(false)
     val shouldAutoShowOnboarding: StateFlow<Boolean> = _shouldAutoShowOnboarding.asStateFlow()
 
-    private val _fridgePostIts = MutableStateFlow(FridgePostItsData())
-    val fridgePostIts: StateFlow<FridgePostItsData> = _fridgePostIts.asStateFlow()
-
     private val _deskPillars = MutableStateFlow<List<DeskPillar>>(emptyList())
     val deskPillars: StateFlow<List<DeskPillar>> = _deskPillars.asStateFlow()
-
-    private val _portfolioSnapshot = MutableStateFlow(PortfolioSnapshot())
-    val portfolioSnapshot: StateFlow<PortfolioSnapshot> = _portfolioSnapshot.asStateFlow()
-
-    private val _deskSectorReports = MutableStateFlow<List<DeskSectorReport>>(emptyList())
-    val deskSectorReports: StateFlow<List<DeskSectorReport>> = _deskSectorReports.asStateFlow()
-
-    private val _isPortfolioRefreshing = MutableStateFlow(false)
-    val isPortfolioRefreshing: StateFlow<Boolean> = _isPortfolioRefreshing.asStateFlow()
-
-    private val portfolioRefreshMutex = Mutex()
-    private val deskSectorReporter =
-        com.example.mark2.domain.DeskSectorReporter(MarkConfig.DESK_SECTOR_REPORTS_JSON)
 
     private val _stationSitreps = MutableStateFlow<List<StationSitrep>>(emptyList())
     val stationSitreps: StateFlow<List<StationSitrep>> = _stationSitreps.asStateFlow()
@@ -183,8 +171,14 @@ class VaultRepository internal constructor(
     private val _deviceCalendarEvents = MutableStateFlow<List<DeviceCalendarEvent>>(emptyList())
     val deviceCalendarEvents: StateFlow<List<DeviceCalendarEvent>> = _deviceCalendarEvents.asStateFlow()
 
+    private val _monthDeviceEventsCache = MutableStateFlow<Map<String, List<DeviceCalendarEvent>>>(emptyMap())
+    val monthDeviceEventsCache: StateFlow<Map<String, List<DeviceCalendarEvent>>> = _monthDeviceEventsCache.asStateFlow()
+
     private val _availableCalendars = MutableStateFlow<List<DeviceCalendarInfo>>(emptyList())
     val availableCalendars: StateFlow<List<DeviceCalendarInfo>> = _availableCalendars.asStateFlow()
+
+    private val _calendarPermissionGranted = MutableStateFlow(false)
+    val calendarPermissionGranted: StateFlow<Boolean> = _calendarPermissionGranted.asStateFlow()
 
     private val _sparks = MutableStateFlow<List<SparkItem>>(emptyList())
     val sparks: StateFlow<List<SparkItem>> = _sparks.asStateFlow()
@@ -342,18 +336,15 @@ class VaultRepository internal constructor(
                     when (path) {
                         "wellness_checkins.json" -> reloadWellnessCheckIns()
                         "workspace_ui_state.json" -> reloadWorkspaceUiState()
-                        "fridge_postits.json" -> reloadFridgePostIts()
                         "desk_pillars.json" -> reloadDeskPillars()
-                        "portfolio.json" -> reloadPortfolioSnapshot()
-                        "desk_sector_reports.json" -> reloadDeskSectorReports()
                     }
                 }
             }
         }
     }
 
-    private fun hasExternalStorageAccess(): Boolean =
-        runCatching { Environment.isExternalStorageManager() }.getOrDefault(false)
+    private fun hasLocalStorageAccess(): Boolean =
+        appContext != null
 
     private fun stopFileObservers() {
         if (!observersStarted) return
@@ -380,24 +371,31 @@ class VaultRepository internal constructor(
 
     init {
         // Bind WebSearchClient Offline Hard-Gate to live preferences before any network call
-        com.example.mark2.domain.WebSearchClient.offlineGateProvider = { _preferences.value.offlineHardGate }
+        com.example.mark2.domain.WebSearchClient.offlineGateProvider = {
+            _preferences.value.offlineHardGate || !_preferences.value.allowWebLookup
+        }
+        // Keep one-time model downloads strictly decoupled from allowWebLookup
+        ModelDownloadManager.offlineHardGateProvider = {
+            _preferences.value.offlineHardGate
+        }
         // Hydrate encrypted app-private API keys immediately (does not require external storage permission)
         appContext?.let { ctx ->
+            _calendarPermissionGranted.value = AndroidCalendarBridge.hasFullPermissions(ctx)
             scope.launch(Dispatchers.IO) {
                 runCatching { MarkSecretStore.loadSearchKeys(ctx) }
             }
         }
-        if (hasExternalStorageAccess()) {
+        if (hasLocalStorageAccess()) {
             onStoragePermissionGranted()
         }
     }
 
     /**
-     * Deterministically awaits completion of the initial disk reload once external storage
-     * permission is available. Safe to call repeatedly from background workers or Activity startup.
+     * Deterministically awaits completion of the initial disk reload once app-private storage
+     * is available. Safe to call repeatedly from background workers or Activity startup.
      */
     suspend fun awaitInitialized() {
-        if (!hasExternalStorageAccess()) return
+        if (!hasLocalStorageAccess()) return
         if (!startupInitiated.get()) {
             onStoragePermissionGranted()
         }
@@ -405,11 +403,195 @@ class VaultRepository internal constructor(
     }
 
     /**
+     * Resets every in-memory workspace StateFlow to a genuinely blank new-user state.
+     * Does NOT touch on-device AI model files or loaded [LlmEngine] weights.
+     */
+    fun clearAllInMemoryWorkspaceState() {
+        _activeTasks.value = emptyList()
+        _chores.value = emptyList()
+        _habits.value = emptyList()
+        _groceries.value = emptyList()
+        _workSchedule.value = emptyMap()
+        _scheduleOverrides.value = emptyMap()
+        _followups.value = emptyList()
+        _proposals.value = emptyList()
+        _artifacts.value = emptyList()
+        _activeMemories.value = emptyList()
+        _entityCards.value = emptyList()
+        _memoryConflicts.value = emptyList()
+        _syncConflicts.value = emptyList()
+        _todayBoardManifest.value = null
+        _greetingPlaybook.value = defaultGreetingPlaybook()
+        _horizonRadar.value = emptyList()
+        _healthSnapshot.value = HealthSnapshot()
+        _coachSuggestions.value = emptyList()
+        _coachTelemetry.value = CoachTelemetrySnapshot()
+        _wellnessCheckIns.value = emptyMap()
+        _workspaceListViewModes.value = emptyMap()
+        _deskPillars.value = emptyList()
+        _stationSitreps.value = emptyList()
+        _persistentTrackers.value = emptyList()
+        _odysseusProfile.value = OdysseusProfile()
+        _editorialQueue.value = emptyList()
+        _athleticsLogEntries.value = emptyList()
+        _projectNotes.value = emptyList()
+        _odysseusBriefs.value = emptyList()
+        _groceryRunTodayDate.value = null
+        _calendarEvents.value = emptyList()
+        clearMonthCalendarCache()
+        _sparks.value = emptyList()
+        _preferences.value = buildDefaultPreferences(embedModel = MarkConfig.UNIVERSAL_EMBED_MODEL)
+        synchronized(chatSessionsLock) {
+            _chatSessions.value = emptyList()
+            _activeSessionId.value = null
+            _recentSession.value = emptyList()
+        }
+        _activeStation.value = com.example.mark2.domain.MarkStation.MAIN
+        _markSoul.value = ""
+        _mealPlan.value = ""
+        _householdInventory.value = emptyList()
+        _zonedInventory.value = emptyList()
+        _storeGroupedGroceries.value = emptyList()
+        _interactionLedger.value = emptyList()
+        _recentMutations.value = emptyMap()
+    }
+
+    /**
+     * Executes a complete Fresh Workspace Reload (1 Folder = 1 User Profile):
+     * 1. Stops file observers and wipes all in-memory workspace state, undo snapshots,
+     *    vector/search indexes, Room FTS index, conversation KV cache, and workspace preferences.
+     * 2. Clears the local mirror while strictly preserving on-device AI model files and loaded weights.
+     * 3. Hydrates and re-indexes strictly from the newly active folder (empty folder = blank new user).
+     */
+    suspend fun executeFreshWorkspaceReload(
+        syncFromSaf: Boolean = true,
+        clearMirrorBeforeSync: Boolean = true
+    ) = withContext(Dispatchers.IO) {
+        stopFileObservers()
+        clearAllInMemoryWorkspaceState()
+
+        com.example.mark2.data.synapse.VectorSearch.resetForWorkspaceSwitch(deleteDiskCache = true)
+        com.example.mark2.domain.VaultUndoManager.clearInMemorySnapshots()
+        com.example.mark2.domain.OdysseusEngine.clearStaleStartupState()
+        runCatching { LlmEngine.clearConversationCache() }
+        VaultStorageManager.clearWorkspacePreferences(appContext)
+
+        appContext?.let { ctx ->
+            runCatching {
+                com.example.mark2.data.synapse.SynapseDatabase
+                    .getDatabase(ctx)
+                    .synapseDao()
+                    .clearAllNotes()
+            }
+        }
+
+        if (syncFromSaf && VaultStorageManager.hasVaultAccess(appContext)) {
+            if (clearMirrorBeforeSync) {
+                VaultStorageManager.clearVaultMirrorPreservingModels(MarkConfig.VAULT_ROOT)
+            }
+            MarkConfig.ensureDirectoriesExist()
+            VaultStorageManager.syncFromSafToLocal(MarkConfig.VAULT_ROOT, cleanMirrorFirst = false)
+            VaultStorageManager.ensureCanonicalSafDirectories()
+        } else {
+            MarkConfig.ensureDirectoriesExist()
+        }
+
+        reloadAllVaultState()
+        com.example.mark2.domain.SavedPlacesManager.reloadPlacesFromDisk()
+        refreshHorizonRadar(notifyNewMilestones = false)
+
+        appContext?.let { ctx ->
+            runCatching {
+                com.example.mark2.core.MarkCronScheduler.ensureDefaultJobsAndArm(
+                    context = ctx,
+                    workSchedule = effectiveWorkSchedule(),
+                    scheduleOverrides = effectiveScheduleOverrides(),
+                    clock = clock
+                )
+                com.example.mark2.core.MarkCronScheduler.schedulePeriodicSafetyNet(ctx)
+            }
+            runCatching {
+                val db = com.example.mark2.data.synapse.SynapseDatabase.getDatabase(ctx)
+                com.example.mark2.data.synapse.VaultIndexer(db).syncVaultIndex()
+            }
+        }
+
+        ModelDownloadManager.refreshLocalScanOnly(appContext)
+        _workspaceReloadEpoch.value = _workspaceReloadEpoch.value + 1
+        restartFileObservers()
+    }
+
+    /**
+     * Executes a clean Fresh Workspace Reload when the user picks a new SAF vault folder,
+     * keeping the on-device AI model completely intact across folder switches.
+     */
+    fun onVaultTreeUriGranted(uri: Uri) {
+        scope.launch(Dispatchers.IO) {
+            if (!VaultStorageManager.hasVaultAccess(appContext)) return@launch
+            if (!startupInitiated.get()) {
+                startupInitiated.set(true)
+            }
+            executeFreshWorkspaceReload(syncFromSaf = true, clearMirrorBeforeSync = true)
+            initialLoadComplete.complete(Unit)
+            val ctx = appContext
+            if (ctx != null && !LlmEngine.isChatModelLoaded) {
+                val preferredChat = VaultStorageManager.selectedChatModelName.value
+                    ?: MarkConfig.DEFAULT_CHAT_MODEL
+                LlmEngine.warmUpIfIdle(
+                    context = ctx,
+                    chatModelName = preferredChat,
+                    embedModelName = MarkConfig.UNIVERSAL_EMBED_MODEL
+                )
+            }
+        }
+    }
+
+    private suspend fun reloadAllVaultState() {
+        MarkConfig.ensureDirectoriesExist()
+        reloadPreferences()
+        reloadTasks()
+        reloadChores()
+        reloadHabits()
+        reloadFollowups()
+        reloadCalendarEvents()
+        syncAndroidCalendar()
+        reloadSparks()
+        reloadChatSessions()
+        seedAgentStations()
+        reloadGroceries()
+        reloadMealPlan()
+        reloadInventory()
+        reloadWorkSchedule()
+        reloadMarkSoul()
+        reloadProposals()
+        reloadArtifacts()
+        reloadActiveMemories()
+        reloadEntityCards()
+        reloadMemoryConflicts()
+        refreshSyncConflicts()
+        reloadTodayBoardManifest()
+        reloadGreetingPlaybook()
+        reloadHealthSnapshot()
+        reloadCoachSuggestions()
+        reloadCoachTelemetry()
+        reloadWellnessCheckIns()
+        reloadWorkspaceUiState()
+        reloadDeskPillars()
+        reloadStationSitreps()
+        reloadPersistentTrackers()
+        reloadOdysseusProfile()
+        reloadEditorialQueue()
+        reloadAthleticsLog()
+        reloadProjectNotes()
+        reloadOdysseusBriefs()
+    }
+
+    /**
      * Safely initializes vault directories, runs startup migrations/reloads once, and restarts all 6
-     * [FileObserver]s (when [watchFiles] is enabled) once [Environment.isExternalStorageManager] is granted.
+     * [FileObserver]s (when [watchFiles] is enabled) once scoped folder access is granted.
      */
     fun onStoragePermissionGranted() {
-        if (!hasExternalStorageAccess()) return
+        if (!hasLocalStorageAccess()) return
         if (!startupInitiated.compareAndSet(false, true)) return
         MarkConfig.ensureDirectoriesExist()
         // Hydrate chat sessions synchronously first so cold-start notification taps never see an empty list
@@ -421,6 +603,8 @@ class VaultRepository internal constructor(
                 appContext?.let { ctx ->
                     runCatching { MarkSecretStore.loadSearchKeys(ctx) }
                 }
+                VaultStorageManager.syncFromSafToLocal(MarkConfig.VAULT_ROOT)
+                VaultStorageManager.ensureCanonicalSafDirectories()
                 VaultListRotator.runFullSweep(forceClearChecked = false)
                 repairAndSanitizeVaultOnStartup()
                 reloadPreferences()
@@ -451,11 +635,8 @@ class VaultRepository internal constructor(
                 reloadCoachTelemetry()
                 reloadWellnessCheckIns()
                 reloadWorkspaceUiState()
-                reloadFridgePostIts()
                 reloadDeskPillars()
                 evaluateOnboardingAutoTrigger()
-                reloadPortfolioSnapshot()
-                reloadDeskSectorReports()
                 reloadStationSitreps()
                 reloadPersistentTrackers()
                 reloadOdysseusProfile()
@@ -515,9 +696,10 @@ class VaultRepository internal constructor(
 
     private fun reloadHabits() {
         val loaded = loadJsonListSafe<HabitItem>(MarkConfig.HABITS_JSON)
-        val (rolled, changed) = applyIsoWeekRolloverToHabits(loaded)
+        val (normalized, normChanged) = normalizeHabitList(loaded)
+        val (rolled, weekChanged) = applyIsoWeekRolloverToHabits(normalized)
         _habits.value = rolled
-        if (changed) {
+        if (normChanged || weekChanged) {
             saveJsonSafe(MarkConfig.HABITS_JSON, rolled)
         }
     }
@@ -545,16 +727,11 @@ class VaultRepository internal constructor(
                     file.name.startsWith("Odysseus_", ignoreCase = true) &&
                     file.name.endsWith(".md", ignoreCase = true) ->
                     reloadOdysseusBriefs()
-                parentName == MarkConfig.FOLDER_ARTIFACTS.name ->
-                    reloadArtifacts()
                 parentName == MarkConfig.STATE_DIR.name -> scope.launch {
                     when (file.name) {
                         "wellness_checkins.json" -> reloadWellnessCheckIns()
                         "workspace_ui_state.json" -> reloadWorkspaceUiState()
-                        "fridge_postits.json" -> reloadFridgePostIts()
                         "desk_pillars.json" -> reloadDeskPillars()
-                        "portfolio.json" -> reloadPortfolioSnapshot()
-                        "desk_sector_reports.json" -> reloadDeskSectorReports()
                     }
                 }
                 else -> when (file.name) {
@@ -586,6 +763,14 @@ class VaultRepository internal constructor(
                     "odysseus_profile.json" -> reloadOdysseusProfile()
                     "editorial_queue.json" -> reloadEditorialQueue()
                     "Athletics_Log.md" -> reloadAthleticsLog()
+                    "cron_jobs.json" -> appContext?.let { ctx ->
+                        runCatching {
+                            com.example.mark2.core.MarkCronScheduler.armNextAlarm(
+                                ctx,
+                                com.example.mark2.core.MarkCronScheduler.loadJobs()
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -770,12 +955,7 @@ class VaultRepository internal constructor(
 
     private suspend fun reloadPreferences() {
         if (!MarkConfig.PREFERENCES_JSON.exists()) {
-            val isTablet = Build.MODEL.contains("SM-X", ignoreCase = true) ||
-                    Build.MODEL.contains("Tab", ignoreCase = true)
-            val initial = MarkPreferences(
-                powerMode = if (isTablet) "QUALITY" else "PERFORMANCE",
-                embedModel = if (isTablet) MarkConfig.TABLET_EMBED_MODEL else MarkConfig.PHONE_EMBED_MODEL
-            )
+            val initial = buildDefaultPreferences(embedModel = MarkConfig.UNIVERSAL_EMBED_MODEL)
             _preferences.value = initial
             savePreferences(initial)
             return
@@ -824,7 +1004,10 @@ class VaultRepository internal constructor(
         _groceries.value = parseMarkdownChecklist(MarkConfig.GROCERY_FILE)
 
         val file = MarkConfig.GROCERY_FILE
-        if (!file.exists()) return
+        if (!file.exists()) {
+            _storeGroupedGroceries.value = emptyList()
+            return
+        }
 
         val lines = VaultFileStore.readTextSafe(file).lines()
         val storeItems = mutableListOf<StoreGroupedGroceryItem>()
@@ -884,7 +1067,10 @@ class VaultRepository internal constructor(
         _householdInventory.value = parseMarkdownChecklist(MarkConfig.INVENTORY_FILE)
 
         val file = MarkConfig.INVENTORY_FILE
-        if (!file.exists()) return
+        if (!file.exists()) {
+            _zonedInventory.value = emptyList()
+            return
+        }
 
         val lines = VaultFileStore.readTextSafe(file).lines()
         val zonedItems = mutableListOf<InventoryZoneItem>()
@@ -953,12 +1139,24 @@ class VaultRepository internal constructor(
         }
     }
 
+    fun effectiveWorkSchedule(): Map<String, String> =
+        if (_preferences.value.useWorkScheduleFile) _workSchedule.value else emptyMap()
+
+    fun effectiveScheduleOverrides(): Map<String, String> =
+        if (_preferences.value.useWorkScheduleFile) _scheduleOverrides.value else emptyMap()
+
     private fun reloadWorkSchedule() {
         val parsedSched = mutableMapOf(
             "Mon" to "Off", "Tue" to "Off", "Wed" to "Off",
             "Thu" to "Off", "Fri" to "Off", "Sat" to "Off", "Sun" to "Off"
         )
         val parsedOverrides = mutableMapOf<String, String>()
+
+        if (!_preferences.value.useWorkScheduleFile) {
+            _workSchedule.value = emptyMap()
+            _scheduleOverrides.value = emptyMap()
+            return
+        }
 
         if (!MarkConfig.SCHEDULE_FILE.exists()) {
             _workSchedule.value = parsedSched
@@ -1089,43 +1287,8 @@ class VaultRepository internal constructor(
         _proposals.value = loadJsonListSafe(file)
     }
 
-    private fun resolveArtifactFile(rawPath: String): File? {
-        val trimmed = rawPath.trim()
-        if (trimmed.isEmpty()) return null
-        val artifactsRoot = MarkConfig.FOLDER_ARTIFACTS
-        val rawFile = File(trimmed)
-        if (rawFile.isAbsolute) {
-            val canonicalRoot = runCatching { artifactsRoot.canonicalFile.toPath() }.getOrNull() ?: return null
-            val canonicalTarget = runCatching { rawFile.canonicalFile.toPath() }.getOrNull() ?: return null
-            if (!canonicalTarget.startsWith(canonicalRoot) || canonicalTarget == canonicalRoot) return null
-            val rel = canonicalRoot.relativize(canonicalTarget).toString().replace('\\', '/')
-            return VaultFileStore.resolveWithinRoot(artifactsRoot, rel)
-        }
-        val normalizedRel = trimmed.removePrefix("${artifactsRoot.name}/")
-        return VaultFileStore.resolveWithinRoot(artifactsRoot, normalizedRel)
-    }
-
     private fun reloadArtifacts() {
-        val file = MarkConfig.PREP_ARTIFACTS_JSON
-        val loaded = loadJsonListSafe<PrepArtifact>(file).map { artifact ->
-            if (artifact.filePath.isNotBlank()) {
-                val diskFile = resolveArtifactFile(artifact.filePath)
-                if (diskFile != null && diskFile.exists() && diskFile.isFile) {
-                    val diskHtml = VaultFileStore.readTextSafe(diskFile)
-                    if (diskHtml.isNotBlank()) {
-                        return@map artifact.copy(
-                            artifactType = "WEB_APP",
-                            htmlContent = diskHtml,
-                            filePath = diskFile.absolutePath
-                        )
-                    }
-                } else if (diskFile == null) {
-                    return@map artifact.copy(filePath = "")
-                }
-            }
-            artifact
-        }
-        _artifacts.value = loaded
+        _artifacts.value = loadJsonListSafe(MarkConfig.PREP_ARTIFACTS_JSON)
     }
 
     private fun reloadHealthSnapshot() {
@@ -1175,18 +1338,19 @@ class VaultRepository internal constructor(
     }
 
     fun loadAllActiveMemoriesRaw(): List<ActiveMemoryItem> =
-        loadJsonListSafe(activeMemoryFile)
+        loadJsonListSafe(MarkConfig.ACTIVE_MEMORY_JSON)
 
     private fun reloadActiveMemories() {
-        val loaded = loadJsonListSafe<ActiveMemoryItem>(activeMemoryFile)
+        val targetFile = MarkConfig.ACTIVE_MEMORY_JSON
+        val loaded = loadJsonListSafe<ActiveMemoryItem>(targetFile)
         val now = System.currentTimeMillis()
         val live = loaded.filterNot { it.isExpired(now) }
         _activeMemories.value = live
-        if (live.size != loaded.size && activeMemoryFile.exists()) {
+        if (live.size != loaded.size && targetFile.exists()) {
             scope.launch(Dispatchers.IO) {
                 runCatching {
                     VaultFileStore.atomicWriteText(
-                        file = activeMemoryFile,
+                        file = targetFile,
                         content = json.encodeToString(live),
                         allowShrinkToEmpty = true
                     )
@@ -1370,7 +1534,9 @@ class VaultRepository internal constructor(
         }
         val mergedMap = defaults.phrasesByPhase.toMutableMap()
         parsed.phrasesByPhase.forEach { (k, v) ->
-            val cleaned = v.map { it.trim() }.filter { it.isNotBlank() }
+            val cleaned = v
+                .map { it.trim() }
+                .filter { it.isNotBlank() && !it.contains("in service", ignoreCase = true) }
             if (cleaned.isNotEmpty()) mergedMap[k] = cleaned
         }
         _greetingPlaybook.value = parsed.copy(phrasesByPhase = mergedMap)
@@ -1537,14 +1703,12 @@ class VaultRepository internal constructor(
         val now = System.currentTimeMillis()
         val live = items.filterNot { it.isExpired(now) }
         _activeMemories.value = live
-        scope.launch(Dispatchers.IO) {
-            runCatching {
-                VaultFileStore.atomicWriteText(
-                    file = activeMemoryFile,
-                    content = json.encodeToString(live),
-                    allowShrinkToEmpty = true
-                )
-            }
+        runCatching {
+            VaultFileStore.atomicWriteText(
+                file = MarkConfig.ACTIVE_MEMORY_JSON,
+                content = json.encodeToString(live),
+                allowShrinkToEmpty = true
+            )
         }
         recordFileMutation("active_memory.json")
     }
@@ -1869,20 +2033,120 @@ class VaultRepository internal constructor(
 
     fun saveChores(chores: List<ChoreItem>) {
         _chores.value = chores
-        saveJsonSafe(MarkConfig.CHORES_JSON, chores)
+        saveJsonSafeAllowEmpty(MarkConfig.CHORES_JSON, chores)
+    }
+
+    private fun normalizeHabitList(raw: List<HabitItem>): Pair<List<HabitItem>, Boolean> {
+        if (raw.isEmpty()) return emptyList<HabitItem>() to false
+        var changed = false
+        val merged = LinkedHashMap<String, HabitItem>()
+        for (item in raw) {
+            val cleanName = normalizeHabitName(item.name)
+            if (cleanName.isBlank()) {
+                changed = true
+                continue
+            }
+            val cleanTime = item.reminderTime.trim().let { t ->
+                if (t.isBlank()) ""
+                else ScheduleTimeFormatter.parseTimeString(t)?.let { (h, m) ->
+                    ScheduleTimeFormatter.formatCanonical24h(h, m)
+                } ?: t
+            }
+            if (cleanName != item.name || cleanTime != item.reminderTime) {
+                changed = true
+            }
+            val key = cleanName.lowercase(Locale.US)
+            val existing = merged[key]
+            if (existing == null) {
+                merged[key] = item.copy(name = cleanName, reminderTime = cleanTime)
+            } else {
+                changed = true
+                val combinedDays = (existing.daysLogged + item.daysLogged).distinct()
+                merged[key] = existing.copy(
+                    daysLogged = combinedDays,
+                    target = maxOf(existing.target, item.target).coerceIn(1, 7),
+                    reminderTime = existing.reminderTime.ifBlank { cleanTime },
+                    isoWeek = existing.isoWeek.ifBlank { item.isoWeek }
+                )
+            }
+        }
+        return merged.values.toList() to changed
     }
 
     fun saveHabits(habits: List<HabitItem>) {
-        _habits.value = habits
-        saveJsonSafe(MarkConfig.HABITS_JSON, habits)
+        val normalized = normalizeHabitList(habits).first
+        _habits.value = normalized
+        saveJsonSafe(MarkConfig.HABITS_JSON, normalized)
     }
 
-    fun addHabit(name: String, target: Int = 7) {
-        val clean = name.trim()
+    fun addHabit(name: String, target: Int = 7, reminderTime: String = "") {
+        val clean = normalizeHabitName(name)
         if (clean.isBlank()) return
+        val cleanTarget = target.coerceIn(1, 7)
+        val cleanTime = reminderTime.trim().let { t ->
+            if (t.isBlank()) ""
+            else ScheduleTimeFormatter.parseTimeString(t)?.let { (h, m) ->
+                ScheduleTimeFormatter.formatCanonical24h(h, m)
+            }.orEmpty()
+        }
+        val currentWeek = currentIsoWeekKey()
         val existing = _habits.value
-        if (existing.any { it.name.equals(clean, ignoreCase = true) }) return
-        saveHabits(existing + HabitItem(name = clean, target = target.coerceIn(1, 7)))
+        val existingIdx = existing.indexOfFirst { it.name.equals(clean, ignoreCase = true) }
+        val updated = if (existingIdx >= 0) {
+            existing.mapIndexed { idx, habit ->
+                if (idx == existingIdx) {
+                    habit.copy(
+                        name = clean,
+                        target = cleanTarget,
+                        reminderTime = if (cleanTime.isNotBlank()) cleanTime else habit.reminderTime,
+                        isoWeek = habit.isoWeek.ifBlank { currentWeek }
+                    )
+                } else habit
+            }
+        } else {
+            existing + HabitItem(
+                name = clean,
+                target = cleanTarget,
+                isoWeek = currentWeek,
+                reminderTime = cleanTime
+            )
+        }
+        saveHabits(updated)
+    }
+
+    fun updateHabitSchedule(
+        originalName: String,
+        newName: String = originalName,
+        target: Int,
+        reminderTime: String
+    ) {
+        val cleanOriginal = normalizeHabitName(originalName)
+        val cleanNew = normalizeHabitName(newName).ifBlank { cleanOriginal }
+        if (cleanNew.isBlank()) return
+        val cleanTarget = target.coerceIn(1, 7)
+        val cleanTime = reminderTime.trim().let { t ->
+            if (t.isBlank()) ""
+            else ScheduleTimeFormatter.parseTimeString(t)?.let { (h, m) ->
+                ScheduleTimeFormatter.formatCanonical24h(h, m)
+            }.orEmpty()
+        }
+        val existing = _habits.value
+        val matched = existing.any { it.name.equals(cleanOriginal, ignoreCase = true) }
+        val updated = if (matched) {
+            existing.map { habit ->
+                if (habit.name.equals(cleanOriginal, ignoreCase = true)) {
+                    habit.copy(name = cleanNew, target = cleanTarget, reminderTime = cleanTime)
+                } else habit
+            }
+        } else {
+            existing + HabitItem(
+                name = cleanNew,
+                target = cleanTarget,
+                isoWeek = currentIsoWeekKey(),
+                reminderTime = cleanTime
+            )
+        }
+        saveHabits(updated)
     }
 
     fun saveFollowups(items: List<FollowupItem>) {
@@ -1890,41 +2154,78 @@ class VaultRepository internal constructor(
         saveJsonSafe(MarkConfig.FOLLOWUPS_JSON, items)
     }
 
-    fun addFollowup(item: FollowupItem) {
-        createFollowupChatSession(
-            title = item.relatedTask.ifBlank { "Follow-up" }.take(30),
-            openingQuestion = item.question,
-            referenceContext = "Task: ${item.relatedTask} | Kind: ${item.kind} | Source: ${item.source}"
+    fun addFollowup(item: FollowupItem, notify: Boolean = true) {
+        val existing = _followups.value
+        val dedupeKey = item.source.trim()
+        val updated = if (dedupeKey.isNotBlank() && existing.any { it.source == dedupeKey }) {
+            existing.map { if (it.source == dedupeKey) item else it }
+        } else {
+            (existing.filterNot { it.id == item.id } + item).takeLast(50)
+        }
+        saveFollowups(updated)
+
+        // Single-voice Chief-of-Staff routing: append once to Mark's main thread and emit at most ONE notification.
+        appendAiProactiveMessage(
+            sessionId = com.example.mark2.domain.MarkStation.MAIN.sessionFileName,
+            markText = item.question,
+            title = com.example.mark2.domain.MarkStation.MAIN.title
         )
-        val ctx = appContext ?: return
-        val channelId = "mark_followups"
-        val notificationManager = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = android.app.NotificationChannel(
-                channelId,
-                "Mark Follow-ups",
-                android.app.NotificationManager.IMPORTANCE_HIGH
-            ).apply {
-                description = "Clarifications and follow-ups from Mark"
+        if (notify) {
+            appContext?.let { ctx ->
+                MarkNotificationHelper.notifyAgentMessage(
+                    context = ctx,
+                    station = com.example.mark2.domain.MarkStation.MAIN,
+                    sessionId = com.example.mark2.domain.MarkStation.MAIN.sessionFileName,
+                    latestMessage = item.question,
+                    clock = clock
+                )
             }
-            notificationManager.createNotificationChannel(channel)
         }
-        val intent = android.content.Intent(ctx, com.example.mark2.ui.MainActivity::class.java).apply {
-            flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK
-            putExtra("EXTRA_OPEN_CHAT_CATALOG", true)
+    }
+
+    /**
+     * Persists multiple ambiguous librarian follow-ups and sends ONE calm batched digest through Mark
+     * (never flooding the user with per-file alerts or raw filenames).
+     */
+    fun addLibrarianFollowupBatch(
+        items: List<FollowupItem>,
+        digestEntries: List<MarkNotificationHelper.LibrarianDigestEntry>,
+        notify: Boolean = true
+    ): String {
+        if (items.isEmpty()) return ""
+        val existing = _followups.value.toMutableList()
+        var addedAny = false
+        for (item in items) {
+            val dupIdx = if (item.source.isNotBlank()) existing.indexOfFirst { it.source == item.source } else -1
+            if (dupIdx >= 0) {
+                existing[dupIdx] = item
+            } else {
+                existing.add(item)
+                addedAny = true
+            }
         }
-        val pendingIntent = android.app.PendingIntent.getActivity(
-            ctx, 0, intent, android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
-        )
-        val notification = androidx.core.app.NotificationCompat.Builder(ctx, channelId)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle("Mark: Follow-up needed")
-            .setContentText(item.question)
-            .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
-            .setAutoCancel(true)
-            .setContentIntent(pendingIntent)
-            .build()
-        notificationManager.notify(item.id.hashCode(), notification)
+        saveFollowups(existing.takeLast(50))
+
+        val digestText = MarkNotificationHelper.formatLibrarianFollowupDigest(digestEntries)
+        if (digestText.isNotBlank() && addedAny) {
+            appendAiProactiveMessage(
+                sessionId = com.example.mark2.domain.MarkStation.MAIN.sessionFileName,
+                markText = digestText,
+                title = com.example.mark2.domain.MarkStation.MAIN.title
+            )
+            if (notify) {
+                appContext?.let { ctx ->
+                    MarkNotificationHelper.notifyAgentMessage(
+                        context = ctx,
+                        station = com.example.mark2.domain.MarkStation.MAIN,
+                        sessionId = com.example.mark2.domain.MarkStation.MAIN.sessionFileName,
+                        latestMessage = digestText,
+                        clock = clock
+                    )
+                }
+            }
+        }
+        return digestText
     }
 
     fun saveCalendarEvents(events: List<CalendarEventItem>) {
@@ -1941,11 +2242,42 @@ class VaultRepository internal constructor(
 
     // --- 2-WAY ANDROID CALENDAR SYNC (GOOGLE + SAMSUNG CALENDAR, 30-DAY HORIZON) ---
 
+    fun refreshCalendarPermissionState() {
+        val ctx = appContext ?: return
+        _calendarPermissionGranted.value = AndroidCalendarBridge.hasFullPermissions(ctx)
+    }
+
+    fun clearMonthCalendarCache() {
+        _monthDeviceEventsCache.value = emptyMap()
+    }
+
+    fun ensureMonthCalendarLoaded(yearMonth: YearMonth, forceRefresh: Boolean = false) {
+        val key = yearMonth.toString()
+        if (!forceRefresh && _monthDeviceEventsCache.value.containsKey(key)) return
+        val ctx = appContext ?: return
+        val prefs = _preferences.value
+        if (!prefs.calendarSyncEnabled || !AndroidCalendarBridge.hasReadPermission(ctx)) {
+            _monthDeviceEventsCache.value = _monthDeviceEventsCache.value + (key to emptyList())
+            return
+        }
+        val allowedIds = prefs.calendarReadIds.toSet()
+        scope.launch(Dispatchers.IO) {
+            val fetched = AndroidCalendarBridge.fetchEventsForMonthGrid(
+                context = ctx,
+                yearMonth = yearMonth,
+                allowedCalendarIds = allowedIds
+            )
+            _monthDeviceEventsCache.value = _monthDeviceEventsCache.value + (key to fetched)
+        }
+    }
+
     fun syncAndroidCalendar(daysBack: Int = 1, daysAhead: Int = 30) {
         val ctx = appContext ?: return
+        refreshCalendarPermissionState()
         if (!AndroidCalendarBridge.hasReadPermission(ctx)) {
             _availableCalendars.value = emptyList()
             _deviceCalendarEvents.value = emptyList()
+            clearMonthCalendarCache()
             return
         }
         val calendars = AndroidCalendarBridge.listCalendars(ctx)
@@ -1954,6 +2286,7 @@ class VaultRepository internal constructor(
         val prefs = _preferences.value
         if (!prefs.calendarSyncEnabled) {
             _deviceCalendarEvents.value = emptyList()
+            clearMonthCalendarCache()
             return
         }
 
@@ -1964,6 +2297,7 @@ class VaultRepository internal constructor(
             daysAhead = daysAhead,
             allowedCalendarIds = allowedIds
         )
+        clearMonthCalendarCache()
     }
 
     // --- 30-DAY HORIZON RADAR & ALERT LEDGER ---
@@ -1986,14 +2320,30 @@ class VaultRepository internal constructor(
         }
     }
 
-    fun refreshHorizonRadar(notifyNewMilestones: Boolean = false): List<HorizonRadarItem> {
-        val items = com.example.mark2.domain.Planner(this).scanHorizonRadar(LocalDate.now())
+    fun refreshHorizonRadar(
+        notifyNewMilestones: Boolean = false,
+        clock: java.time.Clock = this.clock
+    ): List<HorizonRadarItem> {
+        val items = com.example.mark2.domain.Planner(this, clock).scanHorizonRadar(LocalDate.now(clock))
         _horizonRadar.value = items
 
-        if (notifyNewMilestones && items.isNotEmpty()) {
+        val isSleepWindow = if (notifyNewMilestones) {
+            val nowCal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone(clock.zone)).apply {
+                timeInMillis = clock.millis()
+            }
+            com.example.mark2.domain.SchedulePhaseResolver.resolveCurrentPhase(
+                workSchedule = effectiveWorkSchedule(),
+                now = nowCal,
+                scheduleOverrides = effectiveScheduleOverrides()
+            ).phase == com.example.mark2.domain.DayPhase.SLEEP_WINDOW
+        } else {
+            false
+        }
+
+        if (notifyNewMilestones && !isSleepWindow && items.isNotEmpty()) {
             val ledger = loadAlertLedger()
             val updatedKeys = ledger.firedKeys.toMutableMap()
-            val nowMs = System.currentTimeMillis()
+            val nowMs = clock.millis()
             val newlyTriggered = mutableListOf<HorizonRadarItem>()
 
             for (item in items) {
@@ -2009,31 +2359,26 @@ class VaultRepository internal constructor(
                 // Prune ledger entries older than 60 days to keep alert_ledger.json compact
                 val cutoff = nowMs - 60L * 86_400_000L
                 val pruned = updatedKeys.filterValues { it >= cutoff }
-                saveAlertLedger(AlertLedger(firedKeys = pruned))
+                saveAlertLedger(ledger.copy(firedKeys = pruned))
                 recordFileMutation("alert_ledger.json")
 
-                val opsStation = com.example.mark2.domain.MarkStation.OPS
                 val summaryLines = newlyTriggered.take(3).joinToString(" • ") { item ->
-                    val timing = when (item.daysOut) {
-                        0 -> "today"
-                        1 -> "tomorrow"
-                        else -> "in ${item.daysOut}d (${item.dateIso})"
-                    }
-                    "${item.title} $timing"
+                    formatHorizonRadarItemPhrase(item.title, item.daysOut, item.dateIso)
                 }
-                val alertMsg = "Horizon Radar (${newlyTriggered.size}): $summaryLines."
+                val alertMsg = com.example.mark2.core.MarkFriendVoice.formatHorizonRadarAlert(summaryLines)
                 appendAiProactiveMessage(
-                    sessionId = opsStation.sessionFileName,
+                    sessionId = com.example.mark2.domain.MarkStation.MAIN.sessionFileName,
                     markText = alertMsg,
-                    title = opsStation.title
+                    title = com.example.mark2.domain.MarkStation.MAIN.title
                 )
                 appContext?.let { ctx ->
                     MarkNotificationHelper.notifyAgentMessage(
                         context = ctx,
-                        station = opsStation,
-                        sessionId = opsStation.sessionFileName,
+                        station = com.example.mark2.domain.MarkStation.MAIN,
+                        sessionId = com.example.mark2.domain.MarkStation.MAIN.sessionFileName,
                         latestMessage = alertMsg,
-                        isTimeSensitive = false
+                        isTimeSensitive = false,
+                        clock = clock
                     )
                 }
             }
@@ -2108,8 +2453,7 @@ class VaultRepository internal constructor(
             defaultProvider = { WorkspaceUiStateData() }
         )
         val data = envelope.data
-        _experimentalFridgeEnabled.value = data.experimentalFridgeEnabled
-        _workspaceListViewModes.value = data.pageListView + ("KITCHEN" to data.isKitchenListView())
+        _workspaceListViewModes.value = data.pageListView + ("KITCHEN" to true)
         _onboardingCompleted.value = data.onboardingCompleted
     }
 
@@ -2201,12 +2545,7 @@ class VaultRepository internal constructor(
 
     fun setWorkspaceListView(pageKey: String, isListView: Boolean) {
         val normalizedKey = pageKey.trim().uppercase(Locale.US)
-        if (normalizedKey.isBlank()) return
-
-        if (normalizedKey == "KITCHEN") {
-            setExperimentalFridgeEnabled(!isListView)
-            return
-        }
+        if (normalizedKey.isBlank() || normalizedKey == "KITCHEN") return
 
         _workspaceListViewModes.value = _workspaceListViewModes.value + (normalizedKey to isListView)
         scope.launch(Dispatchers.IO) {
@@ -2217,29 +2556,7 @@ class VaultRepository internal constructor(
             ) { existing ->
                 existing.copy(pageListView = existing.pageListView + (normalizedKey to isListView))
             }
-            _experimentalFridgeEnabled.value = envelope.data.experimentalFridgeEnabled
-            _workspaceListViewModes.value = envelope.data.pageListView + ("KITCHEN" to envelope.data.isKitchenListView())
-            recordFileMutation("10_System/state/workspace_ui_state.json")
-        }
-    }
-
-    fun setExperimentalFridgeEnabled(enabled: Boolean) {
-        val kitchenListView = !enabled
-        _experimentalFridgeEnabled.value = enabled
-        _workspaceListViewModes.value = _workspaceListViewModes.value + ("KITCHEN" to kitchenListView)
-        scope.launch(Dispatchers.IO) {
-            val envelope = VaultSatelliteStateStore.updateState(
-                file = MarkConfig.WORKSPACE_UI_STATE_JSON,
-                serializer = WorkspaceUiStateData.serializer(),
-                defaultProvider = { WorkspaceUiStateData() }
-            ) { existing ->
-                existing.copy(
-                    experimentalFridgeEnabled = enabled,
-                    pageListView = existing.pageListView + ("KITCHEN" to kitchenListView)
-                )
-            }
-            _experimentalFridgeEnabled.value = envelope.data.experimentalFridgeEnabled
-            _workspaceListViewModes.value = envelope.data.pageListView + ("KITCHEN" to envelope.data.isKitchenListView())
+            _workspaceListViewModes.value = envelope.data.pageListView + ("KITCHEN" to true)
             recordFileMutation("10_System/state/workspace_ui_state.json")
         }
     }
@@ -2247,7 +2564,7 @@ class VaultRepository internal constructor(
     fun isWorkspaceListView(pageKey: String): Boolean {
         val normalized = pageKey.trim().uppercase(Locale.US)
         return if (normalized == "KITCHEN") {
-            !_experimentalFridgeEnabled.value
+            true
         } else {
             _workspaceListViewModes.value[normalized] == true
         }
@@ -2271,9 +2588,12 @@ class VaultRepository internal constructor(
     fun completeOnboarding() {
         _onboardingCompleted.value = true
         _shouldAutoShowOnboarding.value = false
+        VaultStorageManager.setOnboardingCompleted(appContext, true)
         scope.launch(Dispatchers.IO) {
-            markOnboardingCompletedInFile(MarkConfig.WORKSPACE_UI_STATE_JSON)
-            recordFileMutation("10_System/state/workspace_ui_state.json")
+            if (hasLocalStorageAccess()) {
+                markOnboardingCompletedInFile(MarkConfig.WORKSPACE_UI_STATE_JSON)
+                recordFileMutation("10_System/state/workspace_ui_state.json")
+            }
         }
     }
 
@@ -2310,6 +2630,10 @@ class VaultRepository internal constructor(
             )
         }
 
+        if (submission.userName.isNotBlank() || submission.userRoleSummary.isNotBlank()) {
+            saveUserOnboardingProfile(submission.userName, submission.userRoleSummary)
+        }
+
         if (submission.firstDeskPillarTitle.isNotBlank()) {
             addDeskPillar(
                 title = submission.firstDeskPillarTitle,
@@ -2317,122 +2641,117 @@ class VaultRepository internal constructor(
             )
         }
 
+        submission.starterGoals.forEach { rawGoal ->
+            if (rawGoal.isNotBlank()) {
+                persistOnboardingGoal(rawGoal)
+            }
+        }
+
         if (submission.firstHabitName.isNotBlank()) {
             addHabit(
                 name = submission.firstHabitName,
-                target = submission.firstHabitTargetPerWeek
+                target = submission.firstHabitTargetPerWeek,
+                reminderTime = submission.firstHabitReminderTime
             )
         }
 
-        if (submission.preferredGroceryStore.isNotBlank()) {
-            setPreferredGroceryStore(submission.preferredGroceryStore)
+        submission.starterHabits.forEach { habitName ->
+            val clean = habitName.trim()
+            if (clean.isNotBlank()) {
+                addHabit(name = clean, target = submission.firstHabitTargetPerWeek)
+            }
+        }
+
+        submission.starterChores.forEach { choreTitle ->
+            val clean = choreTitle.trim()
+            if (clean.isNotBlank()) {
+                upsertChore(ChoreItem(title = clean, frequency = "weekly", location = "IN_HOUSE"))
+            }
+        }
+
+        val allStores = (listOfNotNull(submission.preferredGroceryStore.takeIf { it.isNotBlank() }) +
+            submission.favoriteGroceryStores.filter { it.isNotBlank() })
+            .map { it.trim() }
+            .distinctBy { it.lowercase(Locale.US) }
+        if (allStores.isNotEmpty()) {
+            setPreferredGroceryStore(allStores.first())
+            allStores.drop(1).forEachIndexed { idx, store ->
+                upsertGroceryPreference(
+                    keyword = "__favorite_store_${idx + 1}__",
+                    preferredItem = "Favorite Store",
+                    category = "Favorite Store",
+                    preferredStore = store
+                )
+            }
+        }
+
+        if (submission.selectedEmbedModel.isNotBlank()) {
+            setEmbedModel(submission.selectedEmbedModel)
         }
 
         completeOnboarding()
     }
 
-    // --- VERSIONED SATELLITE STATE (10_System/state/): RANDOM-ENCOUNTER FRIDGE POST-ITS ---
-
-    private suspend fun reloadFridgePostIts() {
-        val envelope = VaultSatelliteStateStore.readState(
-            file = MarkConfig.FRIDGE_POSTITS_JSON,
-            serializer = FridgePostItsData.serializer(),
-            defaultProvider = { FridgePostItsData() }
-        )
-        _fridgePostIts.value = envelope.data
+    /**
+     * Deterministically saves the user's preferred name and brief role summary into
+     * [MarkConfig.USER_INFO_FILE] without overwriting unrelated sections.
+     */
+    fun saveUserOnboardingProfile(name: String, whatYouDo: String) {
+        val cleanName = name.trim()
+        val cleanRole = whatYouDo.trim()
+        if (cleanName.isBlank() && cleanRole.isBlank()) return
+        val file = MarkConfig.USER_INFO_FILE
+        file.parentFile?.mkdirs()
+        val existing = if (file.exists()) VaultFileStore.readTextSafe(file) else ""
+        val updated = mergeUserOnboardingProfileMarkdown(existing, cleanName, cleanRole)
+        VaultFileStore.atomicWriteText(file, updated, allowShrinkToEmpty = true)
+        recordFileMutation("10_System/User_Information.md")
     }
 
-    fun evaluateFridgePostIts() {
-        scope.launch(Dispatchers.IO) {
-            val today = LocalDate.now()
-            val todayIso = today.toString()
-            val context = com.example.mark2.domain.FridgePostItContext(
-                inventoryItems = _zonedInventory.value,
-                mealPlanText = _mealPlan.value,
-                healthSnapshot = _healthSnapshot.value,
-                coachTelemetry = _coachTelemetry.value,
-                todayWellness = _wellnessCheckIns.value[todayIso] ?: DailyWellnessCheckIn(),
-                workSchedule = _workSchedule.value,
-                scheduleOverrides = _scheduleOverrides.value,
-                activeTasks = _activeTasks.value,
-                calendarEvents = _calendarEvents.value,
-                odysseusBriefsCount = _odysseusBriefs.value.size,
-                editorialQueueCount = _editorialQueue.value.count { it.status == "QUEUED" }
-            )
-
-            var didMutate = false
-            val envelope = VaultSatelliteStateStore.updateState(
-                file = MarkConfig.FRIDGE_POSTITS_JSON,
-                serializer = FridgePostItsData.serializer(),
-                defaultProvider = { FridgePostItsData() }
-            ) { existing ->
-                val result = com.example.mark2.domain.FridgePostItEngine.evaluateOnVisit(
-                    current = existing,
-                    context = context,
-                    nowMs = System.currentTimeMillis(),
-                    today = today
-                )
-                didMutate = result.changed
-                result.data
+    /**
+     * Deterministically classifies an onboarding goal into a Pillar (broad/ongoing) or
+     * starter Project (concrete/finish-line) and persists it immediately.
+     */
+    fun persistOnboardingGoal(rawGoal: String): com.example.mark2.domain.ClassifiedOnboardingGoal? {
+        val clean = rawGoal.trim()
+        if (clean.isBlank()) return null
+        val classified = com.example.mark2.domain.OnboardingGoalClassifier.classify(clean)
+        when (classified.kind) {
+            com.example.mark2.domain.OnboardingGoalKind.PILLAR -> {
+                val alreadyExists = _deskPillars.value.any {
+                    it.title.equals(classified.title, ignoreCase = true)
+                }
+                if (!alreadyExists) {
+                    addDeskPillar(title = classified.title, subtitle = classified.subtitle)
+                }
             }
-            _fridgePostIts.value = envelope.data
-            if (didMutate) {
-                recordFileMutation("10_System/state/fridge_postits.json")
-            }
-        }
-    }
-
-    fun dismissFridgePostIt(id: String) {
-        val cleanId = id.trim()
-        if (cleanId.isBlank()) return
-
-        // Optimistic UI update so 1-tap dismissal feels immediate
-        val current = _fridgePostIts.value
-        _fridgePostIts.value = current.copy(
-            notes = current.notes.map { note ->
-                if (note.id == cleanId) note.copy(dismissed = true) else note
-            }
-        )
-
-        scope.launch(Dispatchers.IO) {
-            val envelope = VaultSatelliteStateStore.updateState(
-                file = MarkConfig.FRIDGE_POSTITS_JSON,
-                serializer = FridgePostItsData.serializer(),
-                defaultProvider = { FridgePostItsData() }
-            ) { existing ->
-                val nowMs = System.currentTimeMillis()
-                existing.copy(
-                    notes = existing.notes
-                        .filter { it.expiresAtEpochMs > nowMs }
-                        .map { note ->
-                            if (note.id == cleanId) note.copy(dismissed = true) else note
-                        }
+            com.example.mark2.domain.OnboardingGoalKind.PROJECT -> {
+                var pillarId = ""
+                if (classified.suggestedPillarTitle.isNotBlank()) {
+                    val existingPillar = _deskPillars.value.firstOrNull {
+                        it.title.equals(classified.suggestedPillarTitle, ignoreCase = true)
+                    }
+                    pillarId = existingPillar?.id
+                        ?: addDeskPillar(
+                            title = classified.suggestedPillarTitle,
+                            subtitle = "Ongoing focus area"
+                        )?.id.orEmpty()
+                }
+                upsertOdysseusProject(
+                    OdysseusProject(
+                        id = "proj_${java.util.UUID.randomUUID().toString().take(8)}",
+                        title = classified.title,
+                        summary = classified.subtitle,
+                        pillarId = pillarId,
+                        status = "ACTIVE"
+                    )
                 )
             }
-            _fridgePostIts.value = envelope.data
-            recordFileMutation("10_System/state/fridge_postits.json")
         }
+        return classified
     }
 
-    fun clearFridgeTidyNotice() {
-        val current = _fridgePostIts.value
-        if (current.lastTidyNotice == null) return
-
-        _fridgePostIts.value = current.copy(lastTidyNotice = null)
-        scope.launch(Dispatchers.IO) {
-            val envelope = VaultSatelliteStateStore.updateState(
-                file = MarkConfig.FRIDGE_POSTITS_JSON,
-                serializer = FridgePostItsData.serializer(),
-                defaultProvider = { FridgePostItsData() }
-            ) { existing ->
-                existing.copy(lastTidyNotice = null)
-            }
-            _fridgePostIts.value = envelope.data
-            recordFileMutation("10_System/state/fridge_postits.json")
-        }
-    }
-
-    // --- VERSIONED SATELLITE STATE (10_System/state/): THE DESK (PILLARS, PORTFOLIO, SECTOR REPORTS) ---
+    // --- VERSIONED SATELLITE STATE (10_System/state/): THE DESK (PILLARS) ---
 
     private suspend fun reloadDeskPillars() {
         val envelope = VaultSatelliteStateStore.readState(
@@ -2447,9 +2766,9 @@ class VaultRepository internal constructor(
         title: String,
         subtitle: String = "",
         accentKey: String = "violet"
-    ) {
+    ): DeskPillar? {
         val cleanTitle = title.trim()
-        if (cleanTitle.isBlank()) return
+        if (cleanTitle.isBlank()) return null
         val cleanSubtitle = subtitle.trim()
         val cleanAccent = accentKey.trim().lowercase(Locale.US).ifBlank { "violet" }
         val nowMs = System.currentTimeMillis()
@@ -2463,10 +2782,8 @@ class VaultRepository internal constructor(
             updatedAtEpochMs = nowMs
         )
 
-        fun applyCreate(pillars: List<DeskPillar>): List<DeskPillar> {
-            if (pillars.size >= 3) return pillars
-            return pillars + newPillar
-        }
+        fun applyCreate(pillars: List<DeskPillar>): List<DeskPillar> =
+            pillars + newPillar
 
         _deskPillars.value = applyCreate(_deskPillars.value)
 
@@ -2481,43 +2798,71 @@ class VaultRepository internal constructor(
             _deskPillars.value = envelope.data.pillars
             recordFileMutation("10_System/state/desk_pillars.json")
         }
+        return newPillar
     }
 
-    private suspend fun reloadPortfolioSnapshot() {
-        val envelope = if (!MarkConfig.PORTFOLIO_JSON.exists()) {
-            VaultSatelliteStateStore.writeState(
-                file = MarkConfig.PORTFOLIO_JSON,
-                serializer = PortfolioSnapshot.serializer(),
-                data = PortfolioSnapshot()
+    fun updateDeskPillar(
+        pillarId: String,
+        title: String,
+        subtitle: String,
+        accentKey: String
+    ) {
+        val cleanId = pillarId.trim()
+        val cleanTitle = title.trim()
+        if (cleanId.isBlank() || cleanTitle.isBlank()) return
+        val cleanSubtitle = subtitle.trim()
+        val cleanAccent = accentKey.trim().lowercase(Locale.US).ifBlank { "violet" }
+        val nowMs = System.currentTimeMillis()
+
+        fun applyUpdate(pillars: List<DeskPillar>): List<DeskPillar> =
+            pillars.map { pillar ->
+                if (pillar.id == cleanId) {
+                    pillar.copy(
+                        title = cleanTitle,
+                        subtitle = cleanSubtitle,
+                        accentKey = cleanAccent,
+                        updatedAtEpochMs = nowMs
+                    )
+                } else pillar
+            }
+
+        _deskPillars.value = applyUpdate(_deskPillars.value)
+
+        scope.launch(Dispatchers.IO) {
+            val updated = updateDeskPillarInFile(
+                file = MarkConfig.DESK_PILLARS_JSON,
+                pillarId = cleanId,
+                title = cleanTitle,
+                subtitle = cleanSubtitle,
+                accentKey = cleanAccent
             )
-        } else {
-            VaultSatelliteStateStore.readState(
-                file = MarkConfig.PORTFOLIO_JSON,
-                serializer = PortfolioSnapshot.serializer(),
-                defaultProvider = { PortfolioSnapshot() }
-            )
+            _deskPillars.value = updated.pillars
+            recordFileMutation("10_System/state/desk_pillars.json")
         }
-        _portfolioSnapshot.value = com.example.mark2.domain.DeskMarketCollector.buildPortfolioSnapshot(
-            holdings = envelope.data.holdings,
-            lastSyncedEpochMs = envelope.data.lastSyncedEpochMs
-        )
     }
 
-    private suspend fun reloadDeskSectorReports() {
-        val envelope = if (!MarkConfig.DESK_SECTOR_REPORTS_JSON.exists()) {
-            VaultSatelliteStateStore.writeState(
-                file = MarkConfig.DESK_SECTOR_REPORTS_JSON,
-                serializer = DeskSectorReportsData.serializer(),
-                data = DeskSectorReportsData()
-            )
-        } else {
-            VaultSatelliteStateStore.readState(
-                file = MarkConfig.DESK_SECTOR_REPORTS_JSON,
-                serializer = DeskSectorReportsData.serializer(),
-                defaultProvider = { DeskSectorReportsData() }
-            )
+    fun deleteDeskPillar(pillarId: String) {
+        val cleanId = pillarId.trim()
+        if (cleanId.isBlank()) return
+
+        _deskPillars.value = _deskPillars.value.filterNot { it.id == cleanId }
+
+        val currentProfile = _odysseusProfile.value
+        if (currentProfile.projects.any { it.pillarId == cleanId }) {
+            val detachedProjects = currentProfile.projects.map { proj ->
+                if (proj.pillarId == cleanId) proj.copy(pillarId = "") else proj
+            }
+            saveOdysseusProfile(currentProfile.copy(projects = detachedProjects))
         }
-        _deskSectorReports.value = envelope.data.reports.map { it.copy(isReadOnly = true) }
+
+        scope.launch(Dispatchers.IO) {
+            val updated = deleteDeskPillarFromFile(
+                file = MarkConfig.DESK_PILLARS_JSON,
+                pillarId = cleanId
+            )
+            _deskPillars.value = updated.pillars
+            recordFileMutation("10_System/state/desk_pillars.json")
+        }
     }
 
     fun togglePillarGoalStep(pillarId: String, stepId: String) {
@@ -2648,228 +2993,6 @@ class VaultRepository internal constructor(
             }
             _deskPillars.value = envelope.data.pillars
             recordFileMutation("10_System/state/desk_pillars.json")
-        }
-    }
-
-    fun upsertPortfolioHolding(
-        symbol: String,
-        name: String,
-        assetType: AssetType,
-        shares: Double
-    ) {
-        val cleanSymbol = com.example.mark2.domain.DeskMarketCollector.normalizeSymbol(symbol)
-        if (cleanSymbol.isBlank() || !shares.isFinite() || shares < 0.0) return
-        val cleanName = name.trim()
-
-        fun applyUpsert(current: PortfolioSnapshot): PortfolioSnapshot {
-            val existing = current.holdings.firstOrNull {
-                com.example.mark2.domain.DeskMarketCollector.normalizeSymbol(it.symbol) == cleanSymbol
-            }
-            val resolvedName = cleanName.ifBlank { existing?.name?.ifBlank { cleanSymbol } ?: cleanSymbol }
-            val updatedHolding = if (existing != null) {
-                val seedCashPrice = assetType == AssetType.CASH_MMF && existing.lastPrice <= 0.0
-                existing.copy(
-                    symbol = cleanSymbol,
-                    name = resolvedName,
-                    assetType = assetType,
-                    shares = shares,
-                    lastPrice = if (seedCashPrice) 1.0 else existing.lastPrice,
-                    previousClose = if (seedCashPrice) 1.0 else existing.previousClose,
-                    isStale = if (seedCashPrice) false else existing.isStale
-                )
-            } else {
-                val isCash = assetType == AssetType.CASH_MMF
-                PortfolioHolding(
-                    symbol = cleanSymbol,
-                    name = resolvedName,
-                    assetType = assetType,
-                    shares = shares,
-                    lastPrice = if (isCash) 1.0 else 0.0,
-                    previousClose = if (isCash) 1.0 else 0.0,
-                    sevenDayHistory = emptyList(),
-                    lastUpdatedEpochMs = 0L,
-                    isStale = !isCash
-                )
-            }
-
-            val nextHoldings = if (existing != null) {
-                current.holdings.map {
-                    if (com.example.mark2.domain.DeskMarketCollector.normalizeSymbol(it.symbol) == cleanSymbol) {
-                        updatedHolding
-                    } else {
-                        it
-                    }
-                }
-            } else {
-                current.holdings + updatedHolding
-            }
-
-            return com.example.mark2.domain.DeskMarketCollector.buildPortfolioSnapshot(
-                holdings = nextHoldings,
-                lastSyncedEpochMs = current.lastSyncedEpochMs
-            )
-        }
-
-        // Optimistic UI update
-        _portfolioSnapshot.value = applyUpsert(_portfolioSnapshot.value)
-
-        scope.launch(Dispatchers.IO) {
-            val envelope = VaultSatelliteStateStore.updateState(
-                file = MarkConfig.PORTFOLIO_JSON,
-                serializer = PortfolioSnapshot.serializer(),
-                defaultProvider = { PortfolioSnapshot() }
-            ) { existing ->
-                applyUpsert(existing)
-            }
-            _portfolioSnapshot.value = envelope.data
-            recordFileMutation("10_System/state/portfolio.json")
-        }
-    }
-
-    fun removePortfolioHolding(symbol: String) {
-        val cleanSymbol = com.example.mark2.domain.DeskMarketCollector.normalizeSymbol(symbol)
-        if (cleanSymbol.isBlank()) return
-
-        fun applyRemove(current: PortfolioSnapshot): PortfolioSnapshot {
-            val remaining = current.holdings.filterNot {
-                com.example.mark2.domain.DeskMarketCollector.normalizeSymbol(it.symbol) == cleanSymbol
-            }
-            return com.example.mark2.domain.DeskMarketCollector.buildPortfolioSnapshot(
-                holdings = remaining,
-                lastSyncedEpochMs = current.lastSyncedEpochMs
-            )
-        }
-
-        // Optimistic UI update
-        _portfolioSnapshot.value = applyRemove(_portfolioSnapshot.value)
-
-        scope.launch(Dispatchers.IO) {
-            val envelope = VaultSatelliteStateStore.updateState(
-                file = MarkConfig.PORTFOLIO_JSON,
-                serializer = PortfolioSnapshot.serializer(),
-                defaultProvider = { PortfolioSnapshot() }
-            ) { existing ->
-                applyRemove(existing)
-            }
-            _portfolioSnapshot.value = envelope.data
-            recordFileMutation("10_System/state/portfolio.json")
-        }
-    }
-
-    fun refreshPortfolioQuotes(
-        onlySymbol: String? = null,
-        forceDailyNav: Boolean = true
-    ) {
-        val normalizedOnly = onlySymbol
-            ?.let { com.example.mark2.domain.DeskMarketCollector.normalizeSymbol(it) }
-            ?.takeIf { it.isNotBlank() }
-
-        // Active-chart intraday polling guard: strictly skip non-EQUITY holdings (daily-NAV funds / CASH_MMF)
-        if (normalizedOnly != null) {
-            val candidate = _portfolioSnapshot.value.holdings.firstOrNull {
-                com.example.mark2.domain.DeskMarketCollector.normalizeSymbol(it.symbol) == normalizedOnly
-            } ?: return
-            if (!com.example.mark2.domain.DeskMarketCollector.isIntradayPollEligible(candidate)) {
-                return
-            }
-        }
-
-        scope.launch(Dispatchers.IO) {
-            portfolioRefreshMutex.withLock {
-                val persistedEnvelope = VaultSatelliteStateStore.readState(
-                    file = MarkConfig.PORTFOLIO_JSON,
-                    serializer = PortfolioSnapshot.serializer(),
-                    defaultProvider = { PortfolioSnapshot() }
-                )
-                val persistedHoldings = persistedEnvelope.data.holdings
-                if (persistedHoldings.isEmpty()) return@withLock
-
-                val nowMs = System.currentTimeMillis()
-                val targets = if (normalizedOnly != null) {
-                    persistedHoldings.filter {
-                        com.example.mark2.domain.DeskMarketCollector.normalizeSymbol(it.symbol) == normalizedOnly &&
-                            com.example.mark2.domain.DeskMarketCollector.isIntradayPollEligible(it)
-                    }
-                } else {
-                    persistedHoldings.filter {
-                        com.example.mark2.domain.DeskMarketCollector.shouldRefreshForSync(
-                            holding = it,
-                            nowEpochMs = nowMs,
-                            forceManual = forceDailyNav
-                        )
-                    }
-                }
-
-                if (targets.isEmpty()) return@withLock
-
-                _isPortfolioRefreshing.value = true
-                try {
-                    // Fetch quotes outside file lock so local portfolio mutations never block on network I/O
-                    val outcomes = com.example.mark2.domain.DeskMarketCollector.fetchQuotesForHoldings(
-                        holdings = targets,
-                        nowEpochMs = nowMs
-                    )
-                    val anySucceeded = outcomes.values.any { it.succeeded }
-
-                    val updatedEnvelope = VaultSatelliteStateStore.updateState(
-                        file = MarkConfig.PORTFOLIO_JSON,
-                        serializer = PortfolioSnapshot.serializer(),
-                        defaultProvider = { PortfolioSnapshot() }
-                    ) { latest ->
-                        val mergedHoldings = latest.holdings.map { holding ->
-                            val key = com.example.mark2.domain.DeskMarketCollector.normalizeSymbol(holding.symbol)
-                            val outcome = outcomes[key]
-                            if (outcome != null) {
-                                holding.copy(
-                                    name = holding.name.ifBlank { outcome.holding.name },
-                                    lastPrice = outcome.holding.lastPrice,
-                                    previousClose = outcome.holding.previousClose,
-                                    sevenDayHistory = outcome.holding.sevenDayHistory,
-                                    lastUpdatedEpochMs = outcome.holding.lastUpdatedEpochMs,
-                                    isStale = outcome.holding.isStale
-                                )
-                            } else {
-                                holding
-                            }
-                        }
-                        val nextSyncedAt = if (anySucceeded) nowMs else latest.lastSyncedEpochMs
-                        com.example.mark2.domain.DeskMarketCollector.buildPortfolioSnapshot(
-                            holdings = mergedHoldings,
-                            lastSyncedEpochMs = nextSyncedAt
-                        )
-                    }
-                    _portfolioSnapshot.value = updatedEnvelope.data
-                    recordFileMutation("10_System/state/portfolio.json")
-                } finally {
-                    _isPortfolioRefreshing.value = false
-                }
-            }
-        }
-    }
-
-    /**
-     * Triggers the sandboxed read-only [com.example.mark2.domain.DeskSectorReporter] using ONLY
-     * immutable symbol/sector snapshots — never passing write handles for `portfolio.json` or `desk_pillars.json`.
-     */
-    fun refreshDeskSectorReports(sectorGroups: Map<String, List<String>> = emptyMap()) {
-        val trackedSymbolsSnapshot: List<String> = _portfolioSnapshot.value.holdings
-            .map { it.symbol }
-            .distinct()
-        val keysSnapshot = searchApiKeys.value
-        val credentialsSnapshot = com.example.mark2.domain.SectorSearchCredentials(
-            firecrawlApiKey = keysSnapshot.firecrawl,
-            tavilyApiKey = keysSnapshot.tavily,
-            exaApiKey = keysSnapshot.exa
-        )
-
-        scope.launch(Dispatchers.IO) {
-            val reports = deskSectorReporter.refreshAndPersist(
-                trackedSymbols = trackedSymbolsSnapshot,
-                sectorGroups = sectorGroups,
-                credentials = credentialsSnapshot
-            )
-            _deskSectorReports.value = reports
-            recordFileMutation("10_System/state/desk_sector_reports.json")
         }
     }
 
@@ -3020,19 +3143,85 @@ class VaultRepository internal constructor(
         val idx = updated.indexOfFirst {
             it.id == project.id || it.title.equals(project.title, ignoreCase = true)
         }
-        val stamped = project.copy(updatedAt = System.currentTimeMillis())
-        if (idx >= 0) {
+        val safeRequestedSlug = DeskMetadataCodec.sanitizeProjectFolderSlug(
+            project.folderSlug.ifBlank { project.title }
+        )
+        val stamped = project.copy(
+            folderSlug = safeRequestedSlug,
+            updatedAt = System.currentTimeMillis()
+        )
+        val saved = if (idx >= 0) {
             val prev = updated[idx]
-            updated[idx] = stamped.copy(
-                id = prev.id,
-                linkedBriefPaths = (prev.linkedBriefPaths + stamped.linkedBriefPaths).distinct(),
-                linkedArtifactIds = (prev.linkedArtifactIds + stamped.linkedArtifactIds).distinct()
+            val safeMergedSlug = DeskMetadataCodec.sanitizeProjectFolderSlug(
+                prev.folderSlug.ifBlank { stamped.folderSlug }
             )
+            val merged = stamped.copy(
+                id = prev.id,
+                folderSlug = safeMergedSlug,
+                linkedBriefPaths = (prev.linkedBriefPaths + stamped.linkedBriefPaths).distinct(),
+                linkedArtifactIds = (prev.linkedArtifactIds + stamped.linkedArtifactIds).distinct(),
+                nextMilestone = stamped.resolvedNextStep()
+            )
+            updated[idx] = merged
+            merged
         } else {
-            updated.add(0, stamped)
+            updated.add(0, stamped.copy(nextMilestone = stamped.resolvedNextStep()))
+            updated.first()
         }
         saveOdysseusProfile(current.copy(projects = updated, onboarded = true))
-        return if (idx >= 0) updated[idx] else stamped
+        scope.launch(Dispatchers.IO) {
+            syncProjectFolderOverview(saved)
+        }
+        return saved
+    }
+
+    private fun syncProjectFolderOverview(project: OdysseusProject) {
+        if (project.folderSlug.isBlank() && project.title.isBlank()) return
+        runCatching {
+            val safeSlug = DeskMetadataCodec.sanitizeProjectFolderSlug(
+                project.folderSlug.ifBlank { project.title }
+            )
+            val projectDir = VaultFileStore.resolveWithinRoot(MarkConfig.FOLDER_PROJECTS, safeSlug) ?: return
+            if (!projectDir.exists()) projectDir.mkdirs()
+            val overviewFile = VaultFileStore.resolveWithinRoot(projectDir, "_Project_Overview.md") ?: return
+            val pillarTitle = _deskPillars.value.firstOrNull { it.id == project.pillarId }?.title.orEmpty()
+            val content = buildString {
+                appendLine("---")
+                appendLine("mark_type: project_overview")
+                appendLine("project_ids: [${project.id}]")
+                if (project.pillarId.isNotBlank()) appendLine("pillar_ids: [${project.pillarId}]")
+                if (pillarTitle.isNotBlank()) appendLine("pillar_titles: [$pillarTitle]")
+                appendLine("---")
+                appendLine("# ${project.title}")
+                appendLine()
+                val bodySummary = project.summary.ifBlank { project.notes }.trim()
+                if (bodySummary.isNotBlank()) {
+                    appendLine(bodySummary)
+                    appendLine()
+                }
+                if (project.milestones.isNotEmpty()) {
+                    appendLine("## Next Steps")
+                    project.milestones.forEach { ms ->
+                        appendLine("- [${if (ms.completed) "x" else " "}] ${ms.text}")
+                        ms.subSteps.forEach { sub ->
+                            appendLine("  - [${if (sub.completed) "x" else " "}] ${sub.text}")
+                        }
+                    }
+                } else if (project.nextMilestone.isNotBlank()) {
+                    appendLine("## Next Steps")
+                    appendLine("- [ ] ${project.nextMilestone}")
+                }
+                if (project.deadlines.isNotEmpty()) {
+                    appendLine()
+                    appendLine("## Deadlines")
+                    project.deadlines.forEach { dl ->
+                        val linkInfo = if (dl.isLinkedToMilestone && dl.milestoneTitle.isNotBlank()) " · ${dl.milestoneTitle}" else ""
+                        appendLine("- [${if (dl.completed) "x" else " "}] ${dl.label} (${dl.dateIso}$linkInfo)")
+                    }
+                }
+            }
+            VaultFileStore.atomicWriteText(overviewFile, content, allowShrinkToEmpty = true)
+        }
     }
 
     fun deleteOdysseusProject(projectId: String) {
@@ -3040,8 +3229,279 @@ class VaultRepository internal constructor(
         saveOdysseusProfile(current.copy(projects = current.projects.filterNot { it.id == projectId }))
     }
 
+    private fun mutateOdysseusProject(
+        projectId: String,
+        syncFolder: Boolean = false,
+        transform: (OdysseusProject) -> OdysseusProject
+    ): OdysseusProject? {
+        val current = _odysseusProfile.value
+        var mutated: OdysseusProject? = null
+        val updated = current.projects.map { existing ->
+            if (existing.id == projectId) {
+                val next = transform(existing).copy(updatedAt = System.currentTimeMillis())
+                mutated = next
+                next
+            } else existing
+        }
+        val saved = mutated ?: return null
+        saveOdysseusProfile(current.copy(projects = updated))
+        if (syncFolder) {
+            scope.launch(Dispatchers.IO) { syncProjectFolderOverview(saved) }
+        }
+        return saved
+    }
+
+    fun toggleProjectMilestone(projectId: String, milestoneId: String) {
+        mutateOdysseusProject(projectId, syncFolder = true) { proj ->
+            val nextMilestones = proj.milestones.map { ms ->
+                if (ms.id == milestoneId) ms.copy(completed = !ms.completed) else ms
+            }
+            val nextStep = nextMilestones.firstOrNull { !it.completed }?.text?.trim().orEmpty()
+            proj.copy(milestones = nextMilestones, nextMilestone = nextStep)
+        }
+    }
+
+    fun addProjectMilestone(projectId: String, text: String, weightValue: Float? = null) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val safeWeight = weightValue?.let { EffortWeightCodec.roundToTenth(it) }
+        mutateOdysseusProject(projectId, syncFolder = true) { proj ->
+            val nextMilestones = proj.milestones + ProjectMilestone(
+                text = clean,
+                completed = false,
+                weightValue = safeWeight
+            )
+            val nextStep = nextMilestones.firstOrNull { !it.completed }?.text?.trim().orEmpty()
+            proj.copy(milestones = nextMilestones, nextMilestone = nextStep)
+        }
+    }
+
+    fun updateProjectMilestoneWeight(projectId: String, milestoneId: String, weightValue: Float) {
+        val safeWeight = EffortWeightCodec.roundToTenth(weightValue)
+        mutateOdysseusProject(projectId) { proj ->
+            val nextMilestones = proj.milestones.map { ms ->
+                if (ms.id == milestoneId) ms.copy(weightValue = safeWeight, weightConfirmed = true) else ms
+            }
+            proj.copy(milestones = nextMilestones)
+        }
+    }
+
+    fun addMilestoneSubStep(projectId: String, milestoneId: String, text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        mutateOdysseusProject(projectId, syncFolder = true) { proj ->
+            val nextMilestones = proj.milestones.map { ms ->
+                if (ms.id == milestoneId) {
+                    ms.copy(subSteps = ms.subSteps + MilestoneSubStep(text = clean, completed = false))
+                } else ms
+            }
+            proj.copy(milestones = nextMilestones)
+        }
+    }
+
+    fun toggleMilestoneSubStep(projectId: String, milestoneId: String, subStepId: String) {
+        mutateOdysseusProject(projectId, syncFolder = true) { proj ->
+            val nextMilestones = proj.milestones.map { ms ->
+                if (ms.id == milestoneId) {
+                    ms.copy(
+                        subSteps = ms.subSteps.map { sub ->
+                            if (sub.id == subStepId) sub.copy(completed = !sub.completed) else sub
+                        }
+                    )
+                } else ms
+            }
+            proj.copy(milestones = nextMilestones)
+        }
+    }
+
+    fun deleteMilestoneSubStep(projectId: String, milestoneId: String, subStepId: String) {
+        mutateOdysseusProject(projectId, syncFolder = true) { proj ->
+            val nextMilestones = proj.milestones.map { ms ->
+                if (ms.id == milestoneId) {
+                    ms.copy(subSteps = ms.subSteps.filterNot { it.id == subStepId })
+                } else ms
+            }
+            proj.copy(milestones = nextMilestones)
+        }
+    }
+
+    fun deleteProjectMilestone(projectId: String, milestoneId: String) {
+        mutateOdysseusProject(projectId, syncFolder = true) { proj ->
+            val nextMilestones = proj.milestones.filterNot { it.id == milestoneId }
+            val nextStep = nextMilestones.firstOrNull { !it.completed }?.text?.trim().orEmpty()
+            proj.copy(milestones = nextMilestones, nextMilestone = nextStep)
+        }
+    }
+
+    fun addProjectDeadline(
+        projectId: String,
+        label: String,
+        dateIso: String,
+        milestoneId: String = "",
+        milestoneTitle: String = ""
+    ) {
+        val cleanLabel = label.trim()
+        val cleanDate = dateIso.trim()
+        if (cleanLabel.isEmpty() || cleanDate.isEmpty()) return
+        mutateOdysseusProject(projectId, syncFolder = true) { proj ->
+            val dl = ProjectDeadline(
+                label = cleanLabel,
+                dateIso = cleanDate,
+                milestoneId = milestoneId.trim(),
+                milestoneTitle = milestoneTitle.trim()
+            )
+            val nextDeadlines = (proj.deadlines + dl).sortedBy { it.dateIso }
+            proj.copy(deadlines = nextDeadlines)
+        }
+    }
+
+    fun toggleProjectDeadline(projectId: String, deadlineId: String) {
+        mutateOdysseusProject(projectId, syncFolder = true) { proj ->
+            val nextDeadlines = proj.deadlines.map { dl ->
+                if (dl.id == deadlineId) dl.copy(completed = !dl.completed) else dl
+            }
+            proj.copy(deadlines = nextDeadlines)
+        }
+    }
+
+    fun deleteProjectDeadline(projectId: String, deadlineId: String) {
+        mutateOdysseusProject(projectId, syncFolder = true) { proj ->
+            proj.copy(deadlines = proj.deadlines.filterNot { it.id == deadlineId })
+        }
+    }
+
+    fun pinNoteToProject(projectId: String, file: File): ProjectPinnedNoteRef? {
+        if (!file.exists() || !file.isFile) return null
+        val noteId = DeskMetadataCodec.tagNoteWithProject(file, projectId)
+        val relPath = runCatching {
+            file.canonicalFile.toRelativeString(MarkConfig.VAULT_ROOT.canonicalFile).replace('\\', '/')
+        }.getOrElse { file.name }
+        val ref = ProjectPinnedNoteRef(
+            noteId = noteId,
+            fallbackRelPath = relPath,
+            cachedTitle = file.nameWithoutExtension.replace('_', ' ').replace('-', ' ').trim()
+        )
+        mutateOdysseusProject(projectId) { proj ->
+            val deduped = proj.pinnedNotes.filterNot { it.noteId == noteId }
+            proj.copy(pinnedNotes = listOf(ref) + deduped)
+        }
+        recordFileMutation(relPath)
+        return ref
+    }
+
+    fun unpinNoteFromProject(projectId: String, noteId: String, file: File? = null) {
+        mutateOdysseusProject(projectId) { proj ->
+            proj.copy(pinnedNotes = proj.pinnedNotes.filterNot { it.noteId == noteId })
+        }
+        if (file != null && file.exists()) {
+            scope.launch(Dispatchers.IO) {
+                DeskMetadataCodec.untagNoteFromProject(file, projectId)
+                val relPath = runCatching {
+                    file.canonicalFile.toRelativeString(MarkConfig.VAULT_ROOT.canonicalFile).replace('\\', '/')
+                }.getOrElse { file.name }
+                recordFileMutation(relPath)
+            }
+        }
+    }
+
+    fun createNoteInProject(projectId: String, title: String, body: String): File? {
+        val project = _odysseusProfile.value.projects.firstOrNull { it.id == projectId } ?: return null
+        val cleanTitle = title.trim().ifBlank { "Project Note" }
+        val folderSlug = DeskMetadataCodec.sanitizeProjectFolderSlug(
+            project.folderSlug.ifBlank { project.title }
+        )
+        val projectDir = VaultFileStore.resolveWithinRoot(MarkConfig.FOLDER_PROJECTS, folderSlug) ?: return null
+        if (!projectDir.exists()) projectDir.mkdirs()
+        val safeSlug = DeskMetadataCodec.sanitizeProjectFolderSlug(cleanTitle)
+        var target = VaultFileStore.resolveWithinRoot(projectDir, "$safeSlug.md") ?: return null
+        if (target.exists()) {
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+            target = VaultFileStore.resolveWithinRoot(projectDir, "${safeSlug}_$stamp.md") ?: return null
+        }
+        val todayIso = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val content = buildString {
+            appendLine("# $cleanTitle")
+            appendLine("*Created: $todayIso | Project: ${project.title}*")
+            appendLine()
+            if (body.isNotBlank()) appendLine(body.trim())
+        }
+        VaultFileStore.atomicWriteText(target, content, allowShrinkToEmpty = true)
+        pinNoteToProject(project.id, target)
+        reloadProjectNotes()
+        recordFileMutation("${MarkConfig.FOLDER_PROJECTS.name}/$folderSlug/${target.name}")
+        return target
+    }
+
+    fun renameVaultNote(file: File, newTitle: String): File? {
+        val cleanTitle = newTitle.trim()
+        if (cleanTitle.isEmpty() || !file.exists() || !file.isFile) return null
+        val parent = file.parentFile ?: return null
+        val ext = file.extension.ifBlank { "md" }
+        val safeStem = cleanTitle
+            .replace(Regex("""[\\/:*?"<>|]+"""), "")
+            .trim()
+            .replace(Regex("""\s+"""), "_")
+            .take(64)
+            .ifBlank { return null }
+        val vaultRootCanonical = runCatching { MarkConfig.VAULT_ROOT.canonicalFile }.getOrElse { MarkConfig.VAULT_ROOT }
+        val target = File(parent, "$safeStem.$ext")
+        val targetCanonical = runCatching { target.canonicalFile }.getOrElse { return null }
+        if (!targetCanonical.toPath().startsWith(vaultRootCanonical.toPath())) return null
+        if (targetCanonical == runCatching { file.canonicalFile }.getOrNull()) return file
+        if (target.exists()) return null
+
+        val renamed = file.renameTo(target)
+        if (!renamed) {
+            val copied = runCatching { file.copyTo(target, overwrite = false) }.isSuccess
+            if (!copied) return null
+            file.delete()
+        }
+        reloadProjectNotes()
+        reloadOdysseusBriefs()
+        val relPath = runCatching {
+            target.canonicalFile.toRelativeString(vaultRootCanonical).replace('\\', '/')
+        }.getOrElse { target.name }
+        recordFileMutation(relPath)
+        return target
+    }
+
+    fun upsertProjectTracker(projectId: String, tracker: ProjectTrackerMetric) {
+        if (tracker.label.isBlank()) return
+        mutateOdysseusProject(projectId) { proj ->
+            val updated = proj.trackers.toMutableList()
+            val idx = updated.indexOfFirst { it.id == tracker.id }
+            if (idx >= 0) updated[idx] = tracker else updated.add(tracker)
+            proj.copy(trackers = updated)
+        }
+    }
+
+    fun updateProjectTrackerValue(projectId: String, trackerId: String, newValue: Double) {
+        mutateOdysseusProject(projectId) { proj ->
+            val updated = proj.trackers.map { tr ->
+                if (tr.id == trackerId) tr.copy(currentValue = newValue.coerceAtLeast(0.0)) else tr
+            }
+            proj.copy(trackers = updated)
+        }
+    }
+
+    fun toggleProjectTrackerOnDesk(projectId: String, trackerId: String) {
+        mutateOdysseusProject(projectId) { proj ->
+            val updated = proj.trackers.map { tr ->
+                if (tr.id == trackerId) tr.copy(showOnDesk = !tr.showOnDesk) else tr
+            }
+            proj.copy(trackers = updated)
+        }
+    }
+
+    fun deleteProjectTracker(projectId: String, trackerId: String) {
+        mutateOdysseusProject(projectId) { proj ->
+            proj.copy(trackers = proj.trackers.filterNot { it.id == trackerId })
+        }
+    }
+
     fun linkBriefToOdysseusProject(projectId: String, briefRelPath: String) {
         val current = _odysseusProfile.value
+        val matchedProject = current.projects.firstOrNull { it.id == projectId }
         val updated = current.projects.map { p ->
             if (p.id == projectId) {
                 p.copy(
@@ -3051,6 +3511,55 @@ class VaultRepository internal constructor(
             } else p
         }
         saveOdysseusProfile(current.copy(projects = updated))
+        val pillar = matchedProject?.pillarId?.takeIf { it.isNotBlank() }?.let { pid ->
+            _deskPillars.value.firstOrNull { it.id == pid }
+        }
+        scope.launch(Dispatchers.IO) {
+            val briefFile = VaultFileStore.resolveWithinRoot(MarkConfig.VAULT_ROOT, briefRelPath)
+            if (briefFile != null && briefFile.exists() && matchedProject != null) {
+                DeskMetadataCodec.tagBriefFile(
+                    file = briefFile,
+                    projectId = matchedProject.id,
+                    projectTitle = matchedProject.title,
+                    pillarId = pillar?.id,
+                    pillarTitle = pillar?.title
+                )
+                reloadOdysseusBriefs()
+                recordFileMutation(briefRelPath)
+            }
+        }
+    }
+
+    fun tagBriefForDesk(
+        briefFile: File,
+        projectId: String?,
+        pillarId: String?
+    ) {
+        val project = projectId?.takeIf { it.isNotBlank() }?.let { pid ->
+            _odysseusProfile.value.projects.firstOrNull { it.id == pid }
+        }
+        val pillar = (pillarId?.takeIf { it.isNotBlank() } ?: project?.pillarId?.takeIf { it.isNotBlank() })?.let { pid ->
+            _deskPillars.value.firstOrNull { it.id == pid }
+        }
+        val relPath = runCatching {
+            briefFile.canonicalFile.toRelativeString(MarkConfig.VAULT_ROOT.canonicalFile).replace('\\', '/')
+        }.getOrElse { "04_Library/${briefFile.name}" }
+        if (project != null) {
+            mutateOdysseusProject(project.id) { proj ->
+                proj.copy(linkedBriefPaths = (proj.linkedBriefPaths + relPath).distinct())
+            }
+        }
+        scope.launch(Dispatchers.IO) {
+            DeskMetadataCodec.tagBriefFile(
+                file = briefFile,
+                projectId = project?.id,
+                projectTitle = project?.title,
+                pillarId = pillar?.id,
+                pillarTitle = pillar?.title
+            )
+            reloadOdysseusBriefs()
+            recordFileMutation(relPath)
+        }
     }
 
     fun enqueueEditorialTopic(
@@ -3160,9 +3669,23 @@ class VaultRepository internal constructor(
         }
     }
 
+    private fun isAndroidMainThread(): Boolean = runCatching {
+        android.os.Looper.getMainLooper()?.thread === Thread.currentThread()
+    }.getOrDefault(false)
+
     private inline fun <reified T> saveJsonSafeAllowEmpty(file: File, data: List<T>) {
         val snapshot = data.toList()
-        scope.launch(Dispatchers.IO) {
+        if (isAndroidMainThread()) {
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    VaultFileStore.atomicWriteText(
+                        file = file,
+                        content = json.encodeToString(snapshot),
+                        allowShrinkToEmpty = true
+                    )
+                }
+            }
+        } else {
             runCatching {
                 VaultFileStore.atomicWriteText(
                     file = file,
@@ -3198,6 +3721,7 @@ class VaultRepository internal constructor(
     }
 
     suspend fun runForegroundMaintenance() = withContext(Dispatchers.IO) {
+        refreshCalendarPermissionState()
         runListRotationSweep(forceClearChecked = false)
         syncAndroidCalendar(daysBack = 1, daysAhead = 30)
         refreshWorkspaceFiles()
@@ -3301,13 +3825,24 @@ class VaultRepository internal constructor(
 
     /**
      * Returns deduplicated events for a single ISO date (yyyy-MM-dd),
-     * merging Android Calendar + local calendar_events.json without duplicates.
+     * merging Android Calendar (+ optional on-demand month cache) and local calendar_events.json
+     * without duplicates, sorted chronologically (all-day first, then parsed clock minutes).
      */
-    fun getMergedEventsForDate(dateIso: String): List<CalendarEventItem> {
+    fun getMergedEventsForDate(
+        dateIso: String,
+        extraDeviceEvents: List<DeviceCalendarEvent> = emptyList()
+    ): List<CalendarEventItem> {
         val localForDate = _calendarEvents.value.filter { normalizeDateToIso(it.date) == dateIso }
         val localAndroidIds = localForDate.mapNotNull { it.androidEventId }.toSet()
 
-        val deviceForDate = _deviceCalendarEvents.value
+        val combinedDevice = if (extraDeviceEvents.isEmpty()) {
+            _deviceCalendarEvents.value
+        } else {
+            (_deviceCalendarEvents.value + extraDeviceEvents)
+                .distinctBy { "${it.androidEventId}_${it.startMillis}" }
+        }
+
+        val deviceForDate = combinedDevice
             .filter { it.dateIso == dateIso && it.androidEventId !in localAndroidIds }
             .map { dev ->
                 CalendarEventItem(
@@ -3324,7 +3859,9 @@ class VaultRepository internal constructor(
                     calendarName = dev.calendarName
                 )
             }
-        return (localForDate + deviceForDate).sortedBy { if (it.allDay) "00:00" else it.startTime }
+        return (localForDate + deviceForDate).sortedBy { ev ->
+            resolveEventSortMinutes(ev.allDay, ev.startTime)
+        }
     }
 
     fun getUpcomingMergedEvents(daysAhead: Int = 7): List<CalendarEventItem> {
@@ -3351,6 +3888,7 @@ class VaultRepository internal constructor(
 
     fun setCalendarSyncEnabled(enabled: Boolean) {
         savePreferences(_preferences.value.copy(calendarSyncEnabled = enabled))
+        clearMonthCalendarCache()
         scope.launch(Dispatchers.IO) { syncAndroidCalendar() }
     }
 
@@ -3360,15 +3898,33 @@ class VaultRepository internal constructor(
 
     fun setCalendarReadIds(calendarIds: List<Long>) {
         savePreferences(_preferences.value.copy(calendarReadIds = calendarIds.distinct()))
+        clearMonthCalendarCache()
         scope.launch(Dispatchers.IO) { syncAndroidCalendar() }
     }
 
     fun setCalendarWorkShiftId(calendarId: Long) {
         savePreferences(_preferences.value.copy(calendarWorkShiftId = calendarId))
+        clearMonthCalendarCache()
         scope.launch(Dispatchers.IO) { syncAndroidCalendar() }
     }
     fun setCalendarWorkShiftKeyword(keyword: String) {
         savePreferences(_preferences.value.copy(calendarWorkShiftKeyword = keyword.trim()))
+    }
+
+    fun setUseWorkScheduleFile(enabled: Boolean) {
+        savePreferences(_preferences.value.copy(useWorkScheduleFile = enabled))
+        reloadWorkSchedule()
+        clearMonthCalendarCache()
+        refreshHorizonRadar(notifyNewMilestones = false)
+    }
+
+    fun setHorizonItemTier(itemId: String, newTier: String) {
+        val cleanId = itemId.trim()
+        if (cleanId.isBlank()) return
+        val normalized = HorizonRadarItem.normalizeTier(newTier)
+        val updated = _preferences.value.horizonTierOverrides + (cleanId to normalized)
+        savePreferences(_preferences.value.copy(horizonTierOverrides = updated))
+        refreshHorizonRadar(notifyNewMilestones = false)
     }
 
     fun saveSparks(sparks: List<SparkItem>) {
@@ -3401,12 +3957,48 @@ class VaultRepository internal constructor(
 
     fun setOfflineHardGate(enabled: Boolean) {
         savePreferences(_preferences.value.copy(offlineHardGate = enabled))
-        com.example.mark2.domain.WebSearchClient.offlineGateProvider = { _preferences.value.offlineHardGate }
-        logCrossAppInteraction("Privacy", "Offline Hard-Gate ${if (enabled) "ENABLED (Local-Only)" else "disabled"}")
+        com.example.mark2.domain.WebSearchClient.offlineGateProvider = {
+            _preferences.value.offlineHardGate || !_preferences.value.allowWebLookup
+        }
+        ModelDownloadManager.offlineHardGateProvider = {
+            _preferences.value.offlineHardGate
+        }
+        logCrossAppInteraction("Privacy", "Local-Only Lock ${if (enabled) "ENABLED" else "disabled"}")
+    }
+
+    fun setAllowWebLookup(enabled: Boolean) {
+        savePreferences(
+            _preferences.value.copy(
+                allowWebLookup = enabled,
+                offlineHardGate = if (enabled) false else _preferences.value.offlineHardGate
+            )
+        )
+        com.example.mark2.domain.WebSearchClient.offlineGateProvider = {
+            _preferences.value.offlineHardGate || !_preferences.value.allowWebLookup
+        }
+        ModelDownloadManager.offlineHardGateProvider = {
+            _preferences.value.offlineHardGate
+        }
     }
 
     fun setThemeMode(mode: com.example.mark2.ui.theme.MarkThemeMode) {
         savePreferences(_preferences.value.copy(themeMode = mode.name))
+    }
+
+    fun setKitchenPackEnabled(enabled: Boolean) {
+        savePreferences(_preferences.value.copy(enableKitchenPack = enabled))
+    }
+
+    fun setHealthPackEnabled(enabled: Boolean) {
+        savePreferences(_preferences.value.copy(enableHealthPack = enabled))
+    }
+
+    fun setDeskPackEnabled(enabled: Boolean) {
+        savePreferences(_preferences.value.copy(enableDeskPack = enabled))
+    }
+
+    fun setShowTodayBriefings(enabled: Boolean) {
+        savePreferences(_preferences.value.copy(showTodayBriefings = enabled))
     }
 
     fun setEmbedModel(modelName: String) {
@@ -3415,6 +4007,10 @@ class VaultRepository internal constructor(
 
     fun setVoiceOutputEnabled(enabled: Boolean) {
         savePreferences(_preferences.value.copy(voiceOutputEnabled = enabled))
+    }
+
+    fun setSpokenInAppCaptions(enabled: Boolean) {
+        savePreferences(_preferences.value.copy(spokenInAppCaptions = enabled))
     }
 
     fun setTtsVoiceId(voiceId: String) {
@@ -3669,6 +4265,81 @@ class VaultRepository internal constructor(
     }
 
     /**
+     * Archives the current Mark conversation turns into a preserved History session (`kind = "mark_history"`)
+     * so previous conversations remain reopenable while starting a fresh `station_main.json` chat.
+     */
+    fun startFreshMarkChat() {
+        val mainId = com.example.mark2.domain.MarkStation.MAIN.sessionFileName
+        val now = System.currentTimeMillis()
+        mutateChatSessions(allowMessageDrop = false) { sessions ->
+            val idx = sessions.indexOfFirst { it.id == mainId }
+            if (idx != -1) {
+                val existing = sessions[idx]
+                if (existing.turns.isNotEmpty()) {
+                    val archiveDir = File(MarkConfig.SESSIONS_DIR, "archive").apply { mkdirs() }
+                    val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                    val archiveFile = File(archiveDir, "main_$stamp.json")
+                    runCatching {
+                        VaultFileStore.atomicWriteText(archiveFile, json.encodeToString(existing))
+                    }
+                    val firstUserText = existing.turns.firstOrNull {
+                        it.role.equals("user", ignoreCase = true) || it.role.equals("you", ignoreCase = true)
+                    }?.text.orEmpty().trim()
+                    val fallbackDateTitle = "Mark Chat · ${SimpleDateFormat("MMM d, h:mm a", Locale.US).format(Date(existing.updatedAt.takeIf { it > 0L } ?: now))}"
+                    val archivedTitle = if (firstUserText.isNotBlank()) {
+                        buildDeterministicChatTitle(firstUserText)
+                    } else {
+                        fallbackDateTitle
+                    }
+                    val archivedPreview = existing.lastMessagePreview.ifBlank {
+                        existing.turns.lastOrNull()?.text.orEmpty()
+                            .replace(Regex("<think>[\\s\\S]*?</think>"), "")
+                            .replace("\n", " ")
+                            .trim()
+                            .take(100)
+                    }
+                    sessions.add(
+                        ChatSession(
+                            id = "mark_${java.util.UUID.randomUUID()}",
+                            title = archivedTitle,
+                            lastMessagePreview = archivedPreview,
+                            updatedAt = existing.updatedAt.takeIf { it > 0L } ?: now,
+                            isPinned = existing.isPinned,
+                            unreadCount = 0,
+                            kind = "mark_history",
+                            turns = existing.turns
+                        )
+                    )
+                    sessions[idx] = existing.copy(
+                        title = com.example.mark2.domain.MarkStation.MAIN.title,
+                        turns = emptyList(),
+                        lastMessagePreview = "",
+                        unreadCount = 0,
+                        isPinned = false,
+                        updatedAt = now
+                    )
+                    true
+                } else {
+                    false
+                }
+            } else {
+                sessions.add(
+                    ChatSession(
+                        id = mainId,
+                        title = com.example.mark2.domain.MarkStation.MAIN.title,
+                        kind = "station",
+                        updatedAt = now
+                    )
+                )
+                true
+            }
+        }
+        _activeStation.value = com.example.mark2.domain.MarkStation.MAIN
+        _activeSessionId.value = mainId
+        _recentSession.value = emptyList()
+    }
+
+    /**
      * Creates a new multi-thread research session strictly pinned to Odysseus.
      */
     fun startNewOdysseusThread(initialTitle: String = "New Research"): String {
@@ -3779,31 +4450,33 @@ class VaultRepository internal constructor(
         }
     }
 
-    fun createFollowupChatSession(title: String, openingQuestion: String, referenceContext: String) {
-        val now = System.currentTimeMillis()
-        val newId = java.util.UUID.randomUUID().toString()
-        val markTurn = SessionTurn(role = "mark", text = openingQuestion.take(2000), timestamp = now)
-        val preview = openingQuestion.take(100).replace("\n", " ").trim()
+    fun createFollowupChatSession(
+        title: String,
+        openingQuestion: String,
+        referenceContext: String,
+        notify: Boolean = true
+    ) {
+        // Single-voice Chief-of-Staff routing: deliver follow-ups inside Mark's main thread without spawning duplicate alerts.
+        val cleanMsg = openingQuestion.take(2000).trim()
+        if (cleanMsg.isBlank()) return
+        val preview = cleanMsg.take(100).replace("\n", " ").trim()
 
-        mutateChatSessions { sessions ->
-            sessions.add(
-                ChatSession(
-                    id = newId,
-                    title = title,
-                    lastMessagePreview = preview,
-                    updatedAt = now,
-                    isPinned = false,
-                    unreadCount = 1,
-                    kind = "followup",
-                    referenceContext = "<in_reference_to>$referenceContext</in_reference_to>",
-                    turns = listOf(markTurn)
+        appendAiProactiveMessage(
+            sessionId = com.example.mark2.domain.MarkStation.MAIN.sessionFileName,
+            markText = cleanMsg,
+            title = com.example.mark2.domain.MarkStation.MAIN.title
+        )
+
+        if (notify) {
+            appContext?.let { ctx ->
+                MarkNotificationHelper.notifyAgentMessage(
+                    context = ctx,
+                    station = com.example.mark2.domain.MarkStation.MAIN,
+                    sessionId = com.example.mark2.domain.MarkStation.MAIN.sessionFileName,
+                    latestMessage = preview,
+                    clock = clock
                 )
-            )
-            true
-        }
-
-        appContext?.let { ctx ->
-            MarkNotificationHelper.notifyUnreadChat(ctx, newId, title, preview)
+            }
         }
     }
 
@@ -3814,7 +4487,7 @@ class VaultRepository internal constructor(
     // --- TASK, HABIT & CHORE UI HELPERS ---
 
     fun completeTask(task: TaskItem) {
-        val now = System.currentTimeMillis()
+        val now = clock.millis()
         val updated = _activeTasks.value.map {
             if (it.title == task.title && it.assignedDay == task.assignedDay) {
                 it.copy(completed = true, isBenched = false, completedAt = now)
@@ -3823,6 +4496,26 @@ class VaultRepository internal constructor(
             }
         }
         saveTasks(updated)
+    }
+
+    fun deleteTask(task: TaskItem) {
+        val snapId = com.example.mark2.domain.VaultUndoManager.capture(listOf(MarkConfig.ACTIVE_TASKS_JSON))
+        val updated = _activeTasks.value.filterNot { existing ->
+            existing.title == task.title &&
+                existing.created == task.created &&
+                existing.scheduledDate == task.scheduledDate &&
+                existing.assignedDay == task.assignedDay
+        }
+        if (updated.size == _activeTasks.value.size) return
+        saveTasks(updated)
+        logCrossAppInteraction("Tasks", "Deleted task '${task.title}'")
+        com.example.mark2.domain.ActivityLogStore.recordActivity(
+            station = "OPS",
+            action = "delete_task",
+            summary = "Deleted task '${task.title}'",
+            affectedFiles = listOf(MarkConfig.ACTIVE_TASKS_JSON.name),
+            undoSnapshotId = snapId
+        )
     }
 
     fun resolveNextConcreteOffDay(): Pair<String, String> {
@@ -3842,8 +4535,49 @@ class VaultRepository internal constructor(
         )
     }
 
+    fun resolveConcreteDateForWeekday(
+        dayToken: String,
+        referenceDate: LocalDate = LocalDate.now()
+    ): Pair<String, String> {
+        val clean = dayToken.trim()
+        if (clean.equals("Weekend", ignoreCase = true)) {
+            return resolveNextConcreteOffDay()
+        }
+        return resolveConcreteWeekdayDate(
+            dayToken = clean,
+            referenceDate = referenceDate,
+            offDays = _workSchedule.value.filterValues { it.equals("Off", ignoreCase = true) }.keys
+        )
+    }
+
+    fun updateTaskScheduledDate(task: TaskItem, targetDate: LocalDate) {
+        val targetShort = targetDate.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.US)
+        val targetIso = targetDate.toString()
+        val updated = _activeTasks.value.map { existing ->
+            if (existing.title == task.title && existing.created == task.created) {
+                existing.copy(
+                    assignedDay = targetShort,
+                    day = targetShort,
+                    scheduledDate = targetIso,
+                    isBenched = false,
+                    rolloverCount = 0
+                )
+            } else {
+                existing
+            }
+        }
+        saveTasks(updated)
+    }
+
     fun updateTaskDay(task: TaskItem, newDay: String) {
         val cleanInput = newDay.trim()
+        val logicalToday = com.example.mark2.domain.SchedulePhaseResolver.resolveCurrentPhase(
+            workSchedule = _workSchedule.value,
+            now = java.util.Calendar.getInstance(),
+            scheduleOverrides = _scheduleOverrides.value
+        ).logicalDate
+        val logicalTodayShort = logicalToday.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.US)
+
         val validDayMap = mapOf(
             "mon" to "Mon", "monday" to "Mon",
             "tue" to "Tue", "tuesday" to "Tue",
@@ -3853,7 +4587,7 @@ class VaultRepository internal constructor(
             "sat" to "Sat", "saturday" to "Sat",
             "sun" to "Sun", "sunday" to "Sun",
             "weekend" to "Weekend",
-            "today" to SimpleDateFormat("EEE", Locale.US).format(Date())
+            "today" to logicalTodayShort
         )
 
         val extractedDay = validDayMap.entries.firstOrNull { (k, _) ->
@@ -3861,18 +4595,11 @@ class VaultRepository internal constructor(
                     Regex("\\b$k\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanInput)
         }?.value
 
-        val todayShort = SimpleDateFormat("EEE", Locale.US).format(Date())
-        val todayIso = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-
-        val resolvedTargetDay: String
-        val resolvedIsoDate: String
-        if (extractedDay == "Weekend") {
-            val (offDay, offIso) = resolveNextConcreteOffDay()
-            resolvedTargetDay = offDay
-            resolvedIsoDate = offIso
+        val (resolvedTargetDay, resolvedIsoDate) = if (extractedDay == "Weekend") {
+            resolveNextConcreteOffDay()
         } else {
-            resolvedTargetDay = extractedDay ?: todayShort
-            resolvedIsoDate = if (resolvedTargetDay == todayShort) todayIso else task.scheduledDate
+            val token = extractedDay ?: logicalTodayShort
+            resolveConcreteDateForWeekday(token, logicalToday)
         }
 
         val updated = _activeTasks.value.map { existing ->
@@ -4011,12 +4738,13 @@ class VaultRepository internal constructor(
     }
 
     fun toggleHabitDay(habitName: String, dayCode: String) {
-        val normalize = { s: String ->
-            s.replace(Regex("\\btracker\\b", RegexOption.IGNORE_CASE), "").trim()
+        val stripTracker = { s: String ->
+            normalizeHabitName(s.replace(Regex("\\btracker\\b", RegexOption.IGNORE_CASE), ""))
         }
-        val targetClean = normalize(habitName)
+        val targetClean = stripTracker(habitName)
         val currentWeek = currentIsoWeekKey()
-        val (rolledList, _) = applyIsoWeekRolloverToHabits(_habits.value)
+        val (normalized, _) = normalizeHabitList(_habits.value)
+        val (rolledList, _) = applyIsoWeekRolloverToHabits(normalized)
         val currentList = rolledList.toMutableList()
 
         if (currentList.isEmpty()) {
@@ -4026,11 +4754,11 @@ class VaultRepository internal constructor(
 
         var matched = false
         val updated = currentList.map { habit ->
-            if (normalize(habit.name).equals(targetClean, ignoreCase = true)) {
+            if (stripTracker(habit.name).equals(targetClean, ignoreCase = true)) {
                 matched = true
                 val days = habit.daysLogged.toMutableList()
                 if (days.contains(dayCode)) days.remove(dayCode) else days.add(dayCode)
-                habit.copy(daysLogged = days, isoWeek = currentWeek)
+                habit.copy(name = normalizeHabitName(habit.name), daysLogged = days, isoWeek = currentWeek)
             } else habit
         }.toMutableList()
 
@@ -4052,6 +4780,37 @@ class VaultRepository internal constructor(
             if (it.title == chore.title) it.copy(assignedDay = newDay, anchorDay = newDay, nextDue = "") else it
         }
         saveChores(updated)
+    }
+
+    fun upsertChore(chore: ChoreItem, originalTitle: String? = null) {
+        val cleanTitle = chore.title.trim()
+        if (cleanTitle.isEmpty()) return
+        val resolvedWeight = EffortWeightCodec.roundToTenth(chore.resolvedWeightValue())
+        val normalized = chore.copy(
+            title = cleanTitle,
+            location = if (chore.isOutOfHouse()) "OUT_OF_HOUSE" else "IN_HOUSE",
+            weight = EffortWeightCodec.bucketLabel(resolvedWeight),
+            weightValue = resolvedWeight,
+            weightConfirmed = chore.weightConfirmed
+        )
+        val matchKey = originalTitle?.trim()?.takeIf { it.isNotBlank() } ?: cleanTitle
+        val current = _chores.value.toMutableList()
+        val idx = current.indexOfFirst { it.title.equals(matchKey, ignoreCase = true) }
+        if (idx >= 0) {
+            current[idx] = normalized
+        } else {
+            current.add(normalized)
+        }
+        saveChores(current)
+        recordFileMutation("Recurring_Chores.json")
+    }
+
+    fun deleteChore(title: String) {
+        val cleanTitle = title.trim()
+        if (cleanTitle.isEmpty()) return
+        val updated = _chores.value.filterNot { it.title.equals(cleanTitle, ignoreCase = true) }
+        saveChores(updated)
+        recordFileMutation("Recurring_Chores.json")
     }
 
     fun computeNextChoreDueDate(chore: ChoreItem, completedDate: LocalDate): LocalDate {
@@ -4106,99 +4865,6 @@ class VaultRepository internal constructor(
     fun saveArtifacts(items: List<PrepArtifact>) {
         _artifacts.value = items
         saveJsonSafe(MarkConfig.PREP_ARTIFACTS_JSON, items)
-    }
-
-    fun resolveInteractiveArtifactFile(
-        title: String,
-        existingId: String? = null
-    ): File? {
-        val cleanTitle = title.trim().ifBlank { "Mini App" }
-        val safeSlug = cleanTitle
-            .lowercase(Locale.US)
-            .replace(Regex("""[^a-z0-9]+"""), "_")
-            .trim('_')
-            .take(44)
-            .ifBlank { "artifact_${cleanTitle.hashCode().toUInt()}" }
-
-        val dir = MarkConfig.FOLDER_ARTIFACTS.apply { mkdirs() }
-        val current = _artifacts.value
-        val matchIdx = current.indexOfFirst { item ->
-            (existingId != null && item.id == existingId) ||
-                item.taskTitle.equals(cleanTitle, ignoreCase = true) ||
-                item.filePath.endsWith("/$safeSlug.html", ignoreCase = true)
-        }
-        val existingSafeFile = if (matchIdx >= 0 && current[matchIdx].filePath.isNotBlank()) {
-            resolveArtifactFile(current[matchIdx].filePath)
-        } else {
-            null
-        }
-        return existingSafeFile?.also { it.parentFile?.mkdirs() }
-            ?: VaultFileStore.resolveWithinRoot(dir, "$safeSlug.html")
-    }
-
-    fun saveInteractiveArtifact(
-        title: String,
-        summary: String,
-        htmlContent: String,
-        existingId: String? = null
-    ): PrepArtifact {
-        val cleanTitle = title.trim().ifBlank { "Mini App" }
-        val cleanSummary = summary.trim().ifBlank { "Interactive HTML mini-app" }
-        val safeSlug = cleanTitle
-            .lowercase(Locale.US)
-            .replace(Regex("""[^a-z0-9]+"""), "_")
-            .trim('_')
-            .take(44)
-            .ifBlank { "artifact_${cleanTitle.hashCode().toUInt()}" }
-
-        val current = _artifacts.value.toMutableList()
-        val matchIdx = current.indexOfFirst { item ->
-            (existingId != null && item.id == existingId) ||
-                item.taskTitle.equals(cleanTitle, ignoreCase = true) ||
-                item.filePath.endsWith("/$safeSlug.html", ignoreCase = true)
-        }
-        val targetFile = resolveInteractiveArtifactFile(cleanTitle, existingId)
-            ?: throw SecurityException("Artifact file path escapes 06_Artifacts/")
-
-        VaultFileStore.atomicWriteText(targetFile, htmlContent, allowShrinkToEmpty = true)
-
-        val record = if (matchIdx >= 0) {
-            current[matchIdx].copy(
-                taskTitle = cleanTitle,
-                summary = cleanSummary,
-                artifactType = "WEB_APP",
-                htmlContent = htmlContent,
-                filePath = targetFile.absolutePath,
-                created = System.currentTimeMillis()
-            ).also { current[matchIdx] = it }
-        } else {
-            PrepArtifact(
-                taskTitle = cleanTitle,
-                summary = cleanSummary,
-                artifactType = "WEB_APP",
-                htmlContent = htmlContent,
-                filePath = targetFile.absolutePath,
-                created = System.currentTimeMillis()
-            ).also { current.add(0, it) }
-        }
-
-        saveArtifacts(current)
-        recordFileMutation("06_Artifacts/${targetFile.name}")
-        recordFileMutation("prep_artifacts.json")
-        logCrossAppInteraction("Artifacts", "Saved interactive artifact '$cleanTitle'")
-        return record
-    }
-
-    fun deleteArtifact(artifactId: String) {
-        val target = _artifacts.value.firstOrNull { it.id == artifactId }
-        if (target != null && target.filePath.isNotBlank()) {
-            val safeFile = resolveArtifactFile(target.filePath)
-            if (safeFile != null) {
-                runCatching { safeFile.delete() }
-            }
-        }
-        val updated = _artifacts.value.filterNot { it.id == artifactId }
-        saveArtifacts(updated)
     }
 
     fun unbenchTask(task: TaskItem, newDay: String) {
@@ -4583,6 +5249,9 @@ class VaultRepository internal constructor(
 
     fun copyAttachmentToVault(context: Context, uri: Uri, subfolder: String): File? {
         return try {
+            if (!isAllowedAttachmentUri(uri.scheme, uri.authority, context.packageName)) {
+                return null
+            }
             val subDir = VaultFileStore.resolveWithinRoot(MarkConfig.VAULT_ROOT, subfolder)
                 ?: return null
             val attachDir = VaultFileStore.resolveWithinRoot(subDir, "attachments")
@@ -4661,7 +5330,8 @@ class VaultRepository internal constructor(
     // --- INTERNAL SERIALIZATION HELPERS ---
 
     private inline fun <reified T> loadJsonListSafe(file: File): List<T> {
-        if (!file.exists()) return emptyList()
+        val canReadSaf = VaultFileStore.relativePathWithinVault(file) != null && VaultStorageManager.hasVaultAccess()
+        if (!file.exists() && !canReadSaf) return emptyList()
         return try {
             val raw = VaultFileStore.readTextSafe(file)
             if (raw.isBlank()) emptyList() else json.decodeFromString(raw)
@@ -4673,9 +5343,23 @@ class VaultRepository internal constructor(
 
     private inline fun <reified T> saveJsonSafe(file: File, data: List<T>) {
         val snapshot = data.toList()
-        scope.launch(Dispatchers.IO) {
+        if (isAndroidMainThread()) {
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    VaultFileStore.atomicWriteText(
+                        file = file,
+                        content = json.encodeToString(snapshot),
+                        allowShrinkToEmpty = true
+                    )
+                }
+            }
+        } else {
             runCatching {
-                VaultFileStore.atomicWriteText(file, json.encodeToString(snapshot))
+                VaultFileStore.atomicWriteText(
+                    file = file,
+                    content = json.encodeToString(snapshot),
+                    allowShrinkToEmpty = true
+                )
             }
         }
     }
@@ -4882,6 +5566,183 @@ class VaultRepository internal constructor(
         VaultFileStore.atomicWriteText(file, newContent)
         reloadGroceries()
         recordFileMutation("Grocery_List.md")
+    }
+
+    // --- LIBRARY EXPANDABLE MARKDOWN LISTS (1-to-1 with .md checklist files) ---
+
+    fun listVaultChecklistFiles(): List<File> {
+        val root = MarkConfig.VAULT_ROOT
+        if (!root.exists() || !root.isDirectory) return emptyList()
+        val excludedRootNames = setOf(
+            "work_schedule.md",
+            "meal_plan.md",
+            "mark_soul.md",
+            "user_information.md",
+            "preferences.md"
+        )
+        val hiddenDirs = setOf(
+            "10_system", "01_system", "sessions", "models", "99_archive",
+            ".artifacts", "chat_attachments", "chat-attachments", "chat attachments",
+            "mark-ui", "mark_ui", "mark ui", "shared_exports", "synapse", ".obsidian", ".trash"
+        )
+        val seen = LinkedHashSet<String>()
+        val results = mutableListOf<File>()
+
+        fun addIfUnique(file: File) {
+            if (!file.isFile || !file.exists()) return
+            val key = runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
+            if (seen.add(key)) results.add(file)
+        }
+
+        if (MarkConfig.GROCERY_FILE.exists()) addIfUnique(MarkConfig.GROCERY_FILE)
+        if (MarkConfig.INVENTORY_FILE.exists()) addIfUnique(MarkConfig.INVENTORY_FILE)
+
+        root.listFiles().orEmpty().forEach { entry ->
+            if (entry.isFile &&
+                entry.extension.equals("md", ignoreCase = true) &&
+                !entry.name.startsWith(".") &&
+                !VaultFileStore.isIgnoredSyncFile(entry) &&
+                entry.name.lowercase(Locale.US) !in excludedRootNames
+            ) {
+                addIfUnique(entry)
+            } else if (entry.isDirectory &&
+                !entry.name.startsWith(".") &&
+                entry.name.lowercase(Locale.US) !in hiddenDirs
+            ) {
+                entry.walkTopDown()
+                    .onEnter { dir ->
+                        !dir.name.startsWith(".") && dir.name.lowercase(Locale.US) !in hiddenDirs
+                    }
+                    .filter { f ->
+                        f.isFile &&
+                            f.extension.equals("md", ignoreCase = true) &&
+                            !f.name.startsWith(".") &&
+                            !VaultFileStore.isIgnoredSyncFile(f)
+                    }
+                    .forEach { f ->
+                        val meta = DeskMetadataCodec.parseFrontmatter(VaultFileStore.readTextSafe(f))
+                        if (meta.markType.equals("list", ignoreCase = true)) {
+                            addIfUnique(f)
+                        }
+                    }
+            }
+        }
+
+        val groceryKey = runCatching { MarkConfig.GROCERY_FILE.canonicalPath }.getOrElse { MarkConfig.GROCERY_FILE.absolutePath }
+        val invKey = runCatching { MarkConfig.INVENTORY_FILE.canonicalPath }.getOrElse { MarkConfig.INVENTORY_FILE.absolutePath }
+        return results.sortedWith(
+            compareBy<File> { file ->
+                when (runCatching { file.canonicalPath }.getOrElse { file.absolutePath }) {
+                    groceryKey -> 0
+                    invKey -> 1
+                    else -> 2
+                }
+            }.thenBy { it.name.lowercase(Locale.US) }
+        )
+    }
+
+    fun createVaultList(title: String, initialGroups: List<String> = emptyList()): File? {
+        val cleanTitle = title.trim()
+        if (cleanTitle.isEmpty()) return null
+        val slug = cleanTitle
+            .replace(Regex("""[\\/:*?"<>|]+"""), "")
+            .trim()
+            .replace(Regex("""\s+"""), "_")
+            .take(48)
+            .ifBlank { "List_${System.currentTimeMillis()}" }
+        val target = VaultFileStore.resolveWithinRoot(MarkConfig.VAULT_ROOT, "$slug.md") ?: return null
+        val content = VaultMarkdownListCodec.createNewListMarkdown(
+            title = cleanTitle,
+            initialGroups = initialGroups
+        )
+        if (!target.exists()) {
+            VaultFileStore.atomicWriteText(target, content, allowShrinkToEmpty = true)
+            recordFileMutation(target.name)
+        }
+        return target
+    }
+
+    private fun syncAfterChecklistFileEdit(file: File) {
+        val targetCanonical = runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
+        val groceryCanonical = runCatching { MarkConfig.GROCERY_FILE.canonicalPath }.getOrElse { MarkConfig.GROCERY_FILE.absolutePath }
+        val inventoryCanonical = runCatching { MarkConfig.INVENTORY_FILE.canonicalPath }.getOrElse { MarkConfig.INVENTORY_FILE.absolutePath }
+        if (targetCanonical == groceryCanonical) reloadGroceries()
+        if (targetCanonical == inventoryCanonical) reloadInventory()
+        val relPath = runCatching {
+            file.canonicalFile.toRelativeString(MarkConfig.VAULT_ROOT.canonicalFile).replace('\\', '/')
+        }.getOrElse { file.name }
+        recordFileMutation(relPath)
+    }
+
+    fun toggleVaultListItem(file: File, lineIndex: Int) {
+        if (!file.exists()) return
+        val raw = VaultFileStore.readTextSafe(file)
+        val updated = VaultMarkdownListCodec.toggleItemAtLine(raw, lineIndex)
+        if (updated != raw) {
+            VaultFileStore.atomicWriteText(file, updated, allowShrinkToEmpty = true)
+            syncAfterChecklistFileEdit(file)
+        }
+    }
+
+    fun addVaultListItem(file: File, itemText: String, groupHeader: String = "") {
+        val raw = if (file.exists()) VaultFileStore.readTextSafe(file) else ""
+        val fallbackTitle = file.nameWithoutExtension.replace('_', ' ').trim()
+        val updated = VaultMarkdownListCodec.addItem(
+            rawMarkdown = raw,
+            itemText = itemText,
+            groupHeader = groupHeader,
+            defaultTitle = fallbackTitle
+        )
+        if (updated != raw) {
+            VaultFileStore.atomicWriteText(file, updated, allowShrinkToEmpty = true)
+            syncAfterChecklistFileEdit(file)
+        }
+    }
+
+    fun addVaultListGroup(file: File, groupHeader: String) {
+        val raw = if (file.exists()) VaultFileStore.readTextSafe(file) else ""
+        val fallbackTitle = file.nameWithoutExtension.replace('_', ' ').trim()
+        val updated = VaultMarkdownListCodec.addGroupHeader(
+            rawMarkdown = raw,
+            groupHeader = groupHeader,
+            defaultTitle = fallbackTitle
+        )
+        if (updated != raw) {
+            VaultFileStore.atomicWriteText(file, updated, allowShrinkToEmpty = true)
+            syncAfterChecklistFileEdit(file)
+        }
+    }
+
+    fun deleteVaultListItem(file: File, lineIndex: Int) {
+        if (!file.exists()) return
+        val raw = VaultFileStore.readTextSafe(file)
+        val updated = VaultMarkdownListCodec.deleteItemAtLine(raw, lineIndex)
+        if (updated != raw) {
+            VaultFileStore.atomicWriteText(file, updated, allowShrinkToEmpty = true)
+            syncAfterChecklistFileEdit(file)
+        }
+    }
+
+    /**
+     * Safely deletes a user-visible Markdown list file inside the vault and returns
+     * `(deleted, previousRawContent)` so callers can offer instant Undo.
+     */
+    fun deleteVaultList(file: File): Pair<Boolean, String?> {
+        val result = deleteVaultListFile(MarkConfig.VAULT_ROOT, file)
+        if (result.first) {
+            syncAfterChecklistFileEdit(file)
+        }
+        return result
+    }
+
+    fun restoreVaultList(file: File, rawContent: String): Boolean {
+        val vaultCanonical = runCatching { MarkConfig.VAULT_ROOT.canonicalFile }.getOrElse { MarkConfig.VAULT_ROOT }
+        val targetCanonical = runCatching { file.canonicalFile }.getOrElse { return false }
+        if (!targetCanonical.toPath().startsWith(vaultCanonical.toPath())) return false
+        targetCanonical.parentFile?.mkdirs()
+        VaultFileStore.atomicWriteText(targetCanonical, rawContent, allowShrinkToEmpty = true)
+        syncAfterChecklistFileEdit(targetCanonical)
+        return true
     }
 
     fun addOrUpdateInventoryItem(name: String, zone: String) {
@@ -5251,6 +6112,8 @@ class VaultRepository internal constructor(
         private var INSTANCE: VaultRepository? = null
 
         fun getInstance(context: Context): VaultRepository {
+            MarkConfig.init(context)
+            VaultStorageManager.init(context)
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: VaultRepository(
                     appContext = context.applicationContext,
@@ -5259,6 +6122,12 @@ class VaultRepository internal constructor(
                 ).also { INSTANCE = it }
             }
         }
+
+        fun buildDefaultPreferences(embedModel: String): MarkPreferences =
+            MarkPreferences(
+                powerMode = "QUALITY",
+                embedModel = embedModel
+            )
 
         fun greetingPlaybookKey(
             phase: com.example.mark2.domain.DayPhase,
@@ -5281,52 +6150,56 @@ class VaultRepository internal constructor(
                     "Long day. Wind it down.",
                     "Still up? Nothing urgent left.",
                     "Late night. Tomorrow's yours.",
-                    "Off-day nightcap.",
+                    "Quiet night. Rest up.",
                     "Lights low. Rest up."
                 ),
                 "LATE_NIGHT_WORK" to listOf(
                     "Quiet hours.",
-                    "Late night. Save fuel for tomorrow.",
+                    "Late night. Save energy for tomorrow.",
                     "Nothing urgent left tonight.",
                     "Past midnight. Wind it down.",
                     "Close the tabs and recharge."
                 ),
                 "MORNING_WORK" to listOf(
                     "Good morning.",
-                    "Clear runway before shift.",
+                    "Clear morning ahead.",
                     "Fresh morning. Light lift.",
                     "Morning check-in.",
                     "Steady start today.",
-                    "One clean win before work."
+                    "One clean win today."
                 ),
                 "PRE_SHIFT_WORK" to listOf(
-                    "Pre-shift runway.",
-                    "Shift's up soon.",
+                    "Starting soon.",
+                    "A bit of time before work.",
                     "Lock the essentials first.",
-                    "Almost game time.",
-                    "Tight window before clock-in."
+                    "Short window before you start.",
+                    "Easy ramp into your day."
                 ),
                 "ACTIVE_SHIFT_WORK" to listOf(
                     "On the line.",
-                    "On shift. Keep it crisp.",
-                    "Holding steady mid-shift.",
-                    "Short-form mode.",
-                    "In service. Rest can wait."
+                    "In focus. Everything else can wait.",
+                    "Steady pace right now.",
+                    "Heads-down mode."
+                ),
+                "POST_SHIFT_WIND_DOWN" to listOf(
+                    "Work's wrapped for today.",
+                    "Long day. Wind it down.",
+                    "Done for the day. Exhale.",
+                    "Time to unwind.",
+                    "Good evening. Earned quiet."
                 ),
                 "POST_SHIFT_WORK" to listOf(
-                    "Shift's in the books.",
+                    "Work's wrapped for today.",
                     "Long day. Wind it down.",
-                    "Off the clock. Exhale.",
-                    "Post-shift decompression.",
-                    "Work's done. Ease into night.",
+                    "Done for the day. Exhale.",
+                    "Time to unwind.",
                     "Good evening. Earned quiet."
                 ),
                 "OFF_DAY_MORNING" to listOf(
                     "Unrushed morning.",
-                    "No shift on the board.",
-                    "Off-day morning. Set your pace.",
+                    "Open day ahead.",
+                    "Set your own pace today.",
                     "Wide-open morning.",
-                    "Fresh off-day slate.",
                     "Easy start today."
                 ),
                 "OFF_DAY_AFTERNOON" to listOf(
@@ -5338,9 +6211,9 @@ class VaultRepository internal constructor(
                 ),
                 "OFF_DAY_EVENING" to listOf(
                     "Good evening.",
-                    "Winding down your day off.",
+                    "Winding down tonight.",
                     "Quiet evening ahead.",
-                    "Off-day evening. Take it slow.",
+                    "Take it slow tonight.",
                     "Smooth landing tonight."
                 )
             )
@@ -5489,6 +6362,78 @@ class VaultRepository internal constructor(
                 serializer = DeskPillarsData.serializer(),
                 defaultProvider = { DeskPillarsData() }
             ).data
+        }
+
+        suspend fun updateDeskPillarInFile(
+            file: File,
+            pillarId: String,
+            title: String,
+            subtitle: String,
+            accentKey: String
+        ): DeskPillarsData {
+            val nowMs = System.currentTimeMillis()
+            return VaultSatelliteStateStore.updateState(
+                file = file,
+                serializer = DeskPillarsData.serializer(),
+                defaultProvider = { DeskPillarsData() }
+            ) { existing ->
+                existing.copy(
+                    pillars = existing.pillars.map { pillar ->
+                        if (pillar.id == pillarId) {
+                            pillar.copy(
+                                title = title.trim(),
+                                subtitle = subtitle.trim(),
+                                accentKey = accentKey.trim().lowercase(Locale.US).ifBlank { "violet" },
+                                updatedAtEpochMs = nowMs
+                            )
+                        } else pillar
+                    }
+                )
+            }.data
+        }
+
+        suspend fun deleteDeskPillarFromFile(
+            file: File,
+            pillarId: String
+        ): DeskPillarsData {
+            return VaultSatelliteStateStore.updateState(
+                file = file,
+                serializer = DeskPillarsData.serializer(),
+                defaultProvider = { DeskPillarsData() }
+            ) { existing ->
+                existing.copy(pillars = existing.pillars.filterNot { it.id == pillarId })
+            }.data
+        }
+
+        /**
+         * Safely deletes a Markdown list file inside [vaultRoot] and returns `(deleted, backupContent)`.
+         */
+        fun deleteVaultListFile(vaultRoot: File, file: File): Pair<Boolean, String?> {
+            if (!file.exists() || !file.isFile) return false to null
+            val rootCanonical = runCatching { vaultRoot.canonicalFile }.getOrElse { return false to null }
+            val fileCanonical = runCatching { file.canonicalFile }.getOrElse { return false to null }
+            if (!fileCanonical.toPath().startsWith(rootCanonical.toPath())) return false to null
+            if (fileCanonical == rootCanonical) return false to null
+            val backup = VaultFileStore.readTextSafe(fileCanonical)
+            val deleted = runCatching { fileCanonical.delete() }.getOrDefault(false)
+            return deleted to if (deleted) backup else null
+        }
+
+        /**
+         * Deletes a recurring chore by title directly from a `Recurring_Chores.json` file.
+         */
+        fun deleteChoreFromFile(file: File, title: String): List<ChoreItem> {
+            val clean = title.trim()
+            val codec = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
+            val existing = if (file.exists()) {
+                runCatching { codec.decodeFromString<List<ChoreItem>>(VaultFileStore.readTextSafe(file)) }
+                    .getOrDefault(emptyList())
+            } else emptyList()
+            if (clean.isEmpty()) return existing
+            val updated = existing.filterNot { it.title.equals(clean, ignoreCase = true) }
+            val payload = codec.encodeToString(kotlinx.serialization.builtins.ListSerializer(ChoreItem.serializer()), updated)
+            VaultFileStore.atomicWriteText(file, payload, allowShrinkToEmpty = true)
+            return updated
         }
 
         suspend fun loadWorkspaceUiStateFromFile(file: File): WorkspaceUiStateData {
@@ -5717,6 +6662,350 @@ class VaultRepository internal constructor(
             )
 
             markOnboardingCompletedInFile(uiStateFile)
+        }
+
+        internal fun mergeUserOnboardingProfileMarkdown(
+            existingMarkdown: String,
+            name: String,
+            whatYouDo: String
+        ): String {
+            val cleanName = name.trim()
+            val cleanRole = whatYouDo.trim()
+            val base = existingMarkdown.ifBlank {
+                com.example.mark2.domain.CoreMemoryManager.DEFAULT_USER_INFO_TEMPLATE
+            }
+            val lines = base.lines().toMutableList()
+
+            fun upsertBullet(sectionPrefix: String, keyPrefix: String, value: String) {
+                if (value.isBlank()) return
+                val newLine = "- $keyPrefix: $value"
+                val existingIdx = lines.indexOfFirst {
+                    it.trim().startsWith("- $keyPrefix:", ignoreCase = true) ||
+                        it.trim().startsWith("$keyPrefix:", ignoreCase = true)
+                }
+                if (existingIdx >= 0) {
+                    lines[existingIdx] = newLine
+                    return
+                }
+                val secIdx = lines.indexOfFirst { it.trim().startsWith(sectionPrefix, ignoreCase = true) }
+                if (secIdx >= 0) {
+                    lines.add(secIdx + 1, newLine)
+                } else {
+                    if (lines.isNotEmpty() && lines.last().isNotBlank()) lines.add("")
+                    lines.add(sectionPrefix)
+                    lines.add(newLine)
+                }
+            }
+
+            if (cleanName.isNotBlank()) {
+                upsertBullet("## Identity", "preferred_name", cleanName)
+            }
+            if (cleanRole.isNotBlank()) {
+                upsertBullet("## Work Baseline", "Role & rhythm", cleanRole)
+            }
+            return lines.joinToString("\n").trimEnd() + "\n"
+        }
+
+        /**
+         * Deterministic JVM-unit-testable onboarding conversation persistence helper writing
+         * profile, habits, chores, Pillars (broad goals), Projects (concrete goals),
+         * favorite grocery stores, and completion state with zero LLM calls and zero secrets.
+         */
+        suspend fun persistOnboardingConversationToFiles(
+            submission: OnboardingIntakeSubmission,
+            userInfoFile: File,
+            habitsFile: File,
+            choresFile: File,
+            deskPillarsFile: File,
+            odysseusProfileFile: File,
+            preferencesFile: File,
+            uiStateFile: File
+        ) {
+            val codec = Json {
+                ignoreUnknownKeys = true
+                prettyPrint = true
+                encodeDefaults = true
+            }
+
+            if (submission.userName.isNotBlank() || submission.userRoleSummary.isNotBlank()) {
+                userInfoFile.parentFile?.mkdirs()
+                val existing = if (userInfoFile.exists()) VaultFileStore.readTextSafe(userInfoFile) else ""
+                VaultFileStore.atomicWriteText(
+                    file = userInfoFile,
+                    content = mergeUserOnboardingProfileMarkdown(
+                        existingMarkdown = existing,
+                        name = submission.userName,
+                        whatYouDo = submission.userRoleSummary
+                    ),
+                    allowShrinkToEmpty = true
+                )
+            }
+
+            val habitNames = (listOfNotNull(submission.firstHabitName.takeIf { it.isNotBlank() }) +
+                submission.starterHabits.filter { it.isNotBlank() })
+                .map { normalizeHabitName(it) }
+                .distinctBy { it.lowercase(Locale.US) }
+            if (habitNames.isNotEmpty()) {
+                habitsFile.parentFile?.mkdirs()
+                val existingHabits = if (habitsFile.exists()) {
+                    runCatching { codec.decodeFromString<List<HabitItem>>(VaultFileStore.readTextSafe(habitsFile)) }
+                        .getOrDefault(emptyList())
+                } else emptyList()
+                val mergedHabits = existingHabits.toMutableList()
+                habitNames.forEach { name ->
+                    if (mergedHabits.none { it.name.equals(name, ignoreCase = true) }) {
+                        mergedHabits.add(HabitItem(name = name, target = submission.firstHabitTargetPerWeek))
+                    }
+                }
+                VaultFileStore.atomicWriteText(
+                    file = habitsFile,
+                    content = codec.encodeToString(mergedHabits),
+                    allowShrinkToEmpty = true
+                )
+            }
+
+            val choreTitles = submission.starterChores.map { it.trim() }.filter { it.isNotBlank() }
+                .distinctBy { it.lowercase(Locale.US) }
+            if (choreTitles.isNotEmpty()) {
+                choresFile.parentFile?.mkdirs()
+                val existingChores = if (choresFile.exists()) {
+                    runCatching { codec.decodeFromString<List<ChoreItem>>(VaultFileStore.readTextSafe(choresFile)) }
+                        .getOrDefault(emptyList())
+                } else emptyList()
+                val mergedChores = existingChores.toMutableList()
+                choreTitles.forEach { title ->
+                    if (mergedChores.none { it.title.equals(title, ignoreCase = true) }) {
+                        mergedChores.add(ChoreItem(title = title, frequency = "weekly", location = "IN_HOUSE"))
+                    }
+                }
+                VaultFileStore.atomicWriteText(
+                    file = choresFile,
+                    content = codec.encodeToString(mergedChores),
+                    allowShrinkToEmpty = true
+                )
+            }
+
+            if (submission.starterGoals.isNotEmpty() || submission.firstDeskPillarTitle.isNotBlank()) {
+                val pillarEnv = VaultSatelliteStateStore.readState(
+                    file = deskPillarsFile,
+                    serializer = DeskPillarsData.serializer(),
+                    defaultProvider = { DeskPillarsData() }
+                )
+                val pillars = pillarEnv.data.pillars.toMutableList()
+                val existingProfile = if (odysseusProfileFile.exists()) {
+                    runCatching { codec.decodeFromString<OdysseusProfile>(VaultFileStore.readTextSafe(odysseusProfileFile)) }
+                        .getOrDefault(OdysseusProfile())
+                } else OdysseusProfile()
+                val projects = existingProfile.projects.toMutableList()
+
+                if (submission.firstDeskPillarTitle.isNotBlank()) {
+                    val clean = submission.firstDeskPillarTitle.trim()
+                    if (pillars.none { it.title.equals(clean, ignoreCase = true) }) {
+                        pillars.add(
+                            DeskPillar(
+                                id = "pillar_${java.util.UUID.randomUUID().toString().take(8)}",
+                                title = clean,
+                                subtitle = submission.firstDeskPillarSubtitle.trim(),
+                                accentKey = "violet"
+                            )
+                        )
+                    }
+                }
+
+                submission.starterGoals.filter { it.isNotBlank() }.forEach { rawGoal ->
+                    val classified = com.example.mark2.domain.OnboardingGoalClassifier.classify(rawGoal)
+                    when (classified.kind) {
+                        com.example.mark2.domain.OnboardingGoalKind.PILLAR -> {
+                            if (pillars.none { it.title.equals(classified.title, ignoreCase = true) }) {
+                                pillars.add(
+                                    DeskPillar(
+                                        id = "pillar_${java.util.UUID.randomUUID().toString().take(8)}",
+                                        title = classified.title,
+                                        subtitle = classified.subtitle,
+                                        accentKey = "violet"
+                                    )
+                                )
+                            }
+                        }
+                        com.example.mark2.domain.OnboardingGoalKind.PROJECT -> {
+                            var pillarId = ""
+                            if (classified.suggestedPillarTitle.isNotBlank()) {
+                                val existingPillar = pillars.firstOrNull {
+                                    it.title.equals(classified.suggestedPillarTitle, ignoreCase = true)
+                                }
+                                pillarId = existingPillar?.id ?: DeskPillar(
+                                    id = "pillar_${java.util.UUID.randomUUID().toString().take(8)}",
+                                    title = classified.suggestedPillarTitle,
+                                    subtitle = "Ongoing focus area",
+                                    accentKey = "violet"
+                                ).also { pillars.add(it) }.id
+                            }
+                            if (projects.none { it.title.equals(classified.title, ignoreCase = true) }) {
+                                projects.add(
+                                    OdysseusProject(
+                                        id = "proj_${java.util.UUID.randomUUID().toString().take(8)}",
+                                        title = classified.title,
+                                        summary = classified.subtitle,
+                                        pillarId = pillarId,
+                                        status = "ACTIVE"
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+
+                VaultSatelliteStateStore.writeState(
+                    file = deskPillarsFile,
+                    serializer = DeskPillarsData.serializer(),
+                    data = pillarEnv.data.copy(pillars = pillars)
+                )
+                odysseusProfileFile.parentFile?.mkdirs()
+                VaultFileStore.atomicWriteText(
+                    file = odysseusProfileFile,
+                    content = codec.encodeToString(existingProfile.copy(projects = projects, onboarded = true)),
+                    allowShrinkToEmpty = true
+                )
+            }
+
+            val stores = (listOfNotNull(submission.preferredGroceryStore.takeIf { it.isNotBlank() }) +
+                submission.favoriteGroceryStores.filter { it.isNotBlank() })
+                .map { it.trim() }
+                .distinctBy { it.lowercase(Locale.US) }
+            val existingPrefs = if (preferencesFile.exists()) {
+                runCatching { codec.decodeFromString<MarkPreferences>(VaultFileStore.readTextSafe(preferencesFile)) }
+                    .getOrDefault(MarkPreferences())
+            } else MarkPreferences()
+            val updatedPrefs = if (stores.isNotEmpty()) {
+                val list = existingPrefs.groceryPreferences.toMutableList()
+                val primaryIdx = list.indexOfFirst { it.keyword.equals("__default_store__", ignoreCase = true) }
+                val primaryEntry = GroceryPrefItem(
+                    keyword = "__default_store__",
+                    preferredItem = "Default Store",
+                    category = "Default Store",
+                    preferredStore = stores.first()
+                )
+                if (primaryIdx >= 0) list[primaryIdx] = primaryEntry else list.add(primaryEntry)
+                stores.drop(1).forEachIndexed { idx, store ->
+                    val kw = "__favorite_store_${idx + 1}__"
+                    val entry = GroceryPrefItem(
+                        keyword = kw,
+                        preferredItem = "Favorite Store",
+                        category = "Favorite Store",
+                        preferredStore = store
+                    )
+                    val sIdx = list.indexOfFirst { it.keyword.equals(kw, ignoreCase = true) }
+                    if (sIdx >= 0) list[sIdx] = entry else list.add(entry)
+                }
+                existingPrefs.copy(groceryPreferences = list)
+            } else existingPrefs
+            preferencesFile.parentFile?.mkdirs()
+            VaultFileStore.atomicWriteText(
+                file = preferencesFile,
+                content = codec.encodeToString(updatedPrefs),
+                allowShrinkToEmpty = true
+            )
+
+            markOnboardingCompletedInFile(uiStateFile)
+        }
+
+        /**
+         * Returns a chronological sort key in minutes since midnight for calendar events:
+         * All-day events sort first (-1), timed events sort by parsed 12h/24h clock minutes,
+         * and unparseable labels sort last (Int.MAX_VALUE).
+         */
+        internal fun resolveEventSortMinutes(allDay: Boolean, startTime: String): Int {
+            val clean = startTime.trim()
+            if (allDay || clean.equals("All-day", ignoreCase = true) || clean.isBlank()) return -1
+            val normalized = clean
+                .replace(Regex("""(?i)a\.m\.?"""), "AM")
+                .replace(Regex("""(?i)p\.m\.?"""), "PM")
+                .uppercase(Locale.US)
+            if (normalized.contains("MIDNIGHT")) return 0
+            if (normalized.contains("NOON")) return 12 * 60
+            val match = Regex("""\b(\d{1,2})(?::(\d{2}))?\s*(AM|PM)?\b""").find(normalized)
+                ?: return Int.MAX_VALUE
+            var hour = match.groupValues[1].toIntOrNull() ?: return Int.MAX_VALUE
+            val minute = match.groupValues[2].toIntOrNull() ?: 0
+            val meridiem = match.groupValues[3]
+            if (meridiem == "PM" && hour in 1..11) hour += 12
+            if (meridiem == "AM" && hour == 12) hour = 0
+            if (hour !in 0..23 || minute !in 0..59) return Int.MAX_VALUE
+            return (hour * 60) + minute
+        }
+
+        /**
+         * Pure helper that resolves a weekday token ("Today", "Weekend", "Mon".."Sun", or full name)
+         * into a concrete (dayShort, yyyy-MM-dd) pair starting from [referenceDate].
+         */
+        internal fun resolveConcreteWeekdayDate(
+            dayToken: String,
+            referenceDate: LocalDate = LocalDate.now(),
+            offDays: Set<String> = emptySet()
+        ): Pair<String, String> {
+            val clean = dayToken.trim()
+            if (clean.isBlank() || clean.equals("Today", ignoreCase = true)) {
+                return referenceDate.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.US) to referenceDate.toString()
+            }
+            if (clean.equals("Weekend", ignoreCase = true)) {
+                val normalizedOff = offDays.map { it.take(3).lowercase(Locale.US) }.toSet()
+                    .ifEmpty { setOf("sat", "sun") }
+                for (offset in 0L..13L) {
+                    val candidate = referenceDate.plusDays(offset)
+                    val short = candidate.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.US)
+                    if (short.lowercase(Locale.US) in normalizedOff) {
+                        return short to candidate.toString()
+                    }
+                }
+                val fallback = referenceDate.plusDays(1)
+                return fallback.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.US) to fallback.toString()
+            }
+            val dow = when (clean.take(3).lowercase(Locale.US)) {
+                "mon" -> DayOfWeek.MONDAY
+                "tue" -> DayOfWeek.TUESDAY
+                "wed" -> DayOfWeek.WEDNESDAY
+                "thu" -> DayOfWeek.THURSDAY
+                "fri" -> DayOfWeek.FRIDAY
+                "sat" -> DayOfWeek.SATURDAY
+                "sun" -> DayOfWeek.SUNDAY
+                else -> null
+            } ?: return referenceDate.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.US) to referenceDate.toString()
+
+            val delta = ((dow.value - referenceDate.dayOfWeek.value) + 7) % 7
+            val targetDate = referenceDate.plusDays(delta.toLong())
+            return targetDate.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.US) to targetDate.toString()
+        }
+
+        /**
+         * Formats Horizon Radar alert phrases without duplicating trailing day words
+         * (e.g. "Im off today" stays "Im off today", never "Im off today today").
+         */
+        fun formatHorizonRadarItemPhrase(title: String, daysOut: Int, dateIso: String): String {
+            val clean = title.trim().trimEnd('.', '!', '?').trim()
+            if (clean.isBlank()) return when (daysOut) {
+                0 -> "Upcoming item today"
+                1 -> "Upcoming item tomorrow"
+                else -> "Upcoming item in ${daysOut}d ($dateIso)"
+            }
+            return when (daysOut) {
+                0 -> if (Regex("""\btoday$""", RegexOption.IGNORE_CASE).containsMatchIn(clean)) clean else "$clean today"
+                1 -> if (Regex("""\btomorrow$""", RegexOption.IGNORE_CASE).containsMatchIn(clean)) clean else "$clean tomorrow"
+                else -> "$clean in ${daysOut}d ($dateIso)"
+            }
+        }
+
+        /**
+         * Rejects `file://` URIs and self-FileProvider URIs (`<packageName>.fileprovider`)
+         * to prevent local file probing and self-FileProvider exfiltration.
+         */
+        fun isAllowedAttachmentUri(
+            scheme: String?,
+            authority: String?,
+            appPackageName: String
+        ): Boolean {
+            if (!scheme.equals("content", ignoreCase = true)) return false
+            if (authority.isNullOrBlank()) return false
+            return !authority.equals("${appPackageName.trim()}.fileprovider", ignoreCase = true)
         }
     }
 }

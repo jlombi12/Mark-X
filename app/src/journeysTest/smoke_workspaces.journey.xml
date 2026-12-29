@@ -1,18 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
-<journey name="Smoke Workspaces">
+<journey name="Smoke 3-Tab Shell and Optional Add-On Packs">
     <description>
-        Launches Mark, verifies the Today screen loads without crashing, swipes across Kitchen, Health, and The Desk verifying each renders cleanly, and opens Library (Sky Vault).
+        Launches Mark, verifies the 3-tab Liquid Glass bottom bar (Today, Ask Mark, Library) and unified
+        Brain Dump bar, confirms optional packs are hidden behind Settings by default, enables Kitchen &amp; Groceries,
+        Wellness &amp; Breathing, and Research Desk, verifies they surface cleanly inside Library (never cluttering
+        the bottom bar), and verifies Ask Mark shows Mark's emblem, starter chips, and What Mark Remembers.
     </description>
     <actions>
         <action>Launch the Mark app</action>
-        <action>Verify that the Today screen loads and renders cleanly without crashing</action>
-        <action>Swipe to the Kitchen workspace</action>
-        <action>Verify that the Kitchen workspace renders cleanly without crashing</action>
-        <action>Swipe to the Health workspace</action>
-        <action>Verify that the Health workspace renders cleanly without crashing</action>
-        <action>Swipe to The Desk workspace</action>
-        <action>Verify that The Desk workspace renders cleanly without crashing</action>
-        <action>Open Library (Sky Vault)</action>
-        <action>Verify that Library (Sky Vault) renders cleanly without crashing</action>
+        <action>Verify the Today screen loads cleanly with the unified Brain Dump bar ("What's on your mind? Toss tasks, reminders, or notes here...") and the 3-tab bottom bar ("Today", "Ask Mark", "Library")</action>
+        <action>Tap the "Library" tab and verify "Explore optional packs in Settings" appears when all optional packs are OFF</action>
+        <action>Tap the Settings gear icon in the top bar</action>
+        <action>Turn ON "Kitchen &amp; Groceries", "Wellness &amp; Breathing", and "Research Desk" under "OPTIONAL ADD-ON PACKS"</action>
+        <action>Tap "Close" to return to Library</action>
+        <action>Verify the 3-tab bottom bar still contains only "Today", "Ask Mark", and "Library", while all three enabled packs appear as cards inside Library</action>
+        <action>Open "Kitchen &amp; Groceries" from Library and verify it renders cleanly without a "Fridge (Beta)" pill, then tap Back</action>
+        <action>Open "Wellness &amp; Breathing" from Library and verify it renders cleanly without "Shift" or "Coach" labels, then tap Back</action>
+        <action>Open "Research Desk" from Library and verify it renders cleanly without a stock ticker portfolio, then tap Back</action>
+        <action>Tap the "Ask Mark" tab and verify Mark's emblem, the 3 starter chips ("Plan my day from a brain dump", "What did I save about...?", "Turn this into a checklist"), and the "Remembers" button appear</action>
+        <action>Tap "Remembers" and verify the "What Mark Remembers" sheet opens cleanly with zero raw markdown filenames</action>
     </actions>
 </journey>

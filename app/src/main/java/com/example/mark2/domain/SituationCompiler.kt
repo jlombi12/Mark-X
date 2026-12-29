@@ -1,18 +1,31 @@
 package com.example.mark2.domain
 
 import com.example.mark2.core.MarkConfig
+import com.example.mark2.core.ScheduleTimeFormatter
+import com.example.mark2.data.CalendarEventItem
+import com.example.mark2.data.ChoreItem
+import com.example.mark2.data.DeviceCalendarEvent
 import com.example.mark2.data.InjectedCard
+import com.example.mark2.data.PersistentTrackerItem
+import com.example.mark2.data.TaskItem
 import com.example.mark2.data.TodayBoardManifest
 import com.example.mark2.data.VaultFileStore
 import com.example.mark2.data.VaultRepository
 import com.example.mark2.llm.LlmEngine
 import com.example.mark2.worker.SousChefEngine
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
+import java.security.MessageDigest
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
@@ -73,6 +86,15 @@ object VaultUndoManager {
         return id
     }
 
+    /**
+     * Clears in-memory undo snapshots when switching vault folders so Undo from a previous
+     * folder can never write into the newly selected workspace.
+     */
+    fun clearInMemorySnapshots() {
+        snapshots.clear()
+        lastCapturedOnThread.remove()
+    }
+
     fun restore(snapshotId: String, repository: VaultRepository): Pair<Boolean, String> {
         val snap = snapshots.remove(snapshotId)
         if (snap != null) {
@@ -85,7 +107,7 @@ object VaultUndoManager {
                         repository.recordFileMutation(file.name)
                     }
                 } else {
-                    if (VaultFileStore.atomicWriteText(file, originalText)) {
+                    if (VaultFileStore.atomicWriteText(file, originalText, allowShrinkToEmpty = true)) {
                         restoredFiles.add(file)
                         repository.recordFileMutation(file.name)
                     }
@@ -293,10 +315,12 @@ object SituationCompiler {
         val todayCollisions = findCollisionsForDate(repository, today)
         val tomorrowCollisions = findCollisionsForDate(repository, tomorrow)
 
+        val hasSchedule = StationContextBuilder.hasConfiguredSchedule(repository)
+
         // 4. Exact slot hydration map (guarantees zero "1010am-5pm" typos in briefs or TTS)
         val slots = linkedMapOf(
-            "SHIFT_TODAY" to todayShift,
-            "SHIFT_TOMORROW" to tomorrowShift,
+            "SHIFT_TODAY" to if (hasSchedule) todayShift else "Open",
+            "SHIFT_TOMORROW" to if (hasSchedule) tomorrowShift else "Open",
             "NEXT_OFF_DAY" to "$nextOffDay ($nextOffIso)",
             "CLEAR_OFF_DAYS" to clearOffDaysLabel,
             "TASKS_TODAY" to (todayTasks.joinToString(", ") { it.title }.ifBlank { "none scheduled" }),
@@ -307,11 +331,15 @@ object SituationCompiler {
         // 5. Compile tight cognitive-compression brief
         val brief = buildString {
             appendLine("<compiled_situation_brief>")
-            val ovTag = if (todayIsOverride) " [OVERRIDE]" else ""
-            val tmrwOvTag = if (tomorrowIsOverride) " [OVERRIDE]" else ""
-            appendLine("Today ($todayShort $todayIso): Shift = $todayShift$ovTag | Tomorrow ($tomorrowShort): $tomorrowShift$tmrwOvTag | Next Off-Day: $nextOffDay ($nextOffIso)")
-            appendLine("Next 7 Days (Resolved): $sevenDayStrip")
-            appendLine("Completely Clear Off-Days (No Shift & No Timed Appts, Next 7d): $clearOffDaysLabel")
+            if (hasSchedule) {
+                val ovTag = if (todayIsOverride) " [OVERRIDE]" else ""
+                val tmrwOvTag = if (tomorrowIsOverride) " [OVERRIDE]" else ""
+                appendLine("Today ($todayShort $todayIso): Shift = $todayShift$ovTag | Tomorrow ($tomorrowShort): $tomorrowShift$tmrwOvTag | Next Off-Day: $nextOffDay ($nextOffIso)")
+                appendLine("Next 7 Days (Resolved): $sevenDayStrip")
+                appendLine("Completely Clear Off-Days (No Shift & No Timed Appts, Next 7d): $clearOffDaysLabel")
+            } else {
+                appendLine("Today ($todayShort $todayIso): Flexible (no fixed hours configured) | Tomorrow ($tomorrowShort): Flexible | Next Off-Day: $nextOffDay ($nextOffIso)")
+            }
 
             if (effectiveStation == MarkStation.MAIN) {
                 // Compact deterministic 3-station Blackboard pulse (~45 tokens, 0 disk I/O)
@@ -507,7 +535,7 @@ object SituationCompiler {
                 MarkStation.COACH ->
                     "Use logAthletics, logHabit, rememberFact, or requestOdysseusResearch (opt-in)."
                 MarkStation.ODYSSEUS ->
-                    "Use webSearch, launchResearch, searchVault, saveNote, or createInteractiveArtifact."
+                    "Use webSearch, launchResearch, searchVault, or saveNote."
             }
             appendLine("RULE: $toolHint")
             append("</compiled_situation_brief>")
@@ -529,24 +557,37 @@ object SituationCompiler {
      *      inherit typical shift duration from Work_Schedule.md so POST_SHIFT math stays accurate.
      * 3. Baseline Work_Schedule.md (used when no work calendar is linked or future week is unposted).
      */
-    fun resolveShiftForDate(repository: VaultRepository, date: LocalDate): Pair<String, Boolean> {
+    fun resolveShiftForDate(
+        repository: VaultRepository,
+        date: LocalDate,
+        extraDeviceEvents: List<DeviceCalendarEvent> = emptyList()
+    ): Pair<String, Boolean> {
         val iso = date.toString()
         val shortDay = date.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.US)
-        val baselineMap = repository.workSchedule.value
+        val prefs = repository.preferences.value
+        val useScheduleFile = prefs.useWorkScheduleFile
+        val baselineMap = if (useScheduleFile) repository.workSchedule.value else emptyMap()
         val base = baselineMap[shortDay]?.trim().orEmpty().ifBlank { "Off" }
 
-        // 1. Explicit manual override in Work_Schedule.md always wins
-        val overrideVal = repository.scheduleOverrides.value[iso]
-        if (!overrideVal.isNullOrBlank()) {
-            return overrideVal.trim() to true
+        // 1. Explicit manual override in Work_Schedule.md applies only when Work_Schedule.md source is enabled
+        if (useScheduleFile) {
+            val overrideVal = repository.scheduleOverrides.value[iso]
+            if (!overrideVal.isNullOrBlank()) {
+                return overrideVal.trim() to true
+            }
         }
 
         // 2. Week-level Work/Sling calendar authority (honors optional shift title keyword)
-        val prefs = repository.preferences.value
         if (prefs.calendarWorkShiftId > 0L) {
             val monday = date.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
             val weekIsoSet = (0L..6L).map { monday.plusDays(it).toString() }.toSet()
-            val weekWorkEvents = repository.deviceCalendarEvents.value.filter {
+            val combinedDeviceEvents = if (extraDeviceEvents.isEmpty()) {
+                repository.deviceCalendarEvents.value
+            } else {
+                (repository.deviceCalendarEvents.value + extraDeviceEvents)
+                    .distinctBy { "${it.androidEventId}_${it.startMillis}" }
+            }
+            val weekWorkEvents = combinedDeviceEvents.filter {
                 it.dateIso in weekIsoSet && isWorkShiftEvent(it.calendarId, it.title, prefs)
             }
 
@@ -591,8 +632,8 @@ object SituationCompiler {
             }
         }
 
-        // 3. Baseline weekly schedule (unposted future week or no work calendar selected)
-        return base to false
+        // 3. Baseline weekly schedule (when Work_Schedule.md source is enabled; otherwise Off)
+        return if (useScheduleFile) base to false else "Off" to false
     }
 
     private fun inferTypicalShiftDurationMinutes(workSchedule: Map<String, String>, preferredDay: String): Int {
@@ -894,5 +935,435 @@ object SituationCompiler {
                 source = "llguidance"
             )
         }.getOrElse { fallback }
+    }
+}
+
+enum class DailyBriefPillKind {
+    EVENT,
+    URGENT_TASK,
+    TASK,
+    CHORE
+}
+
+data class DailyBriefPriorityPill(
+    val label: String,
+    val kind: DailyBriefPillKind
+)
+
+data class DailyBriefSnapshot(
+    val dateIso: String,
+    val stateHash: String,
+    val priorityPills: List<DailyBriefPriorityPill>,
+    val deterministicSummary: String,
+    val isBrandNewEmptyUser: Boolean
+)
+
+@Serializable
+data class CachedAiDailyBrief(
+    val dateIso: String,
+    val stateHash: String,
+    val summary: String,
+    val generatedAtMs: Long = 0L
+)
+
+/**
+ * Deterministic 0ms hard-data Daily Brief compiler, state-hash disk cache, and debounced
+ * AI synthesis coordinator backing TodayOverviewPane.
+ */
+object DailyBriefEngine {
+    const val BRAND_NEW_USER_GREETING =
+        "Clear slate today. Drop a thought or add a task whenever you're ready."
+    const val AI_UPGRADE_DEBOUNCE_MS = 2_500L
+
+    private val cacheJson = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        prettyPrint = true
+    }
+
+    private fun isUrgentOrHighPriority(task: TaskItem): Boolean {
+        val prio = task.priority.trim().uppercase(Locale.US)
+        val weight = task.weight.trim().uppercase(Locale.US)
+        return prio == "HIGH" || prio == "URGENT" || prio == "P0" || prio == "P1" || weight == "HEAVY"
+    }
+
+    private fun taskWeightRank(weight: String): Int = when (weight.trim().lowercase(Locale.US)) {
+        "heavy", "high" -> 3
+        "medium", "moderate" -> 2
+        "light", "low" -> 1
+        else -> 0
+    }
+
+    fun computeStateHash(
+        dateIso: String,
+        todayTasks: List<TaskItem>,
+        todayEvents: List<CalendarEventItem>,
+        todayChores: List<ChoreItem> = emptyList(),
+        todayShift: String = "Off",
+        hasAnyVaultData: Boolean = false
+    ): String {
+        val canonical = buildString {
+            append("d=").append(dateIso).append('\n')
+            append("s=").append(todayShift.trim()).append('\n')
+            append("v=").append(if (hasAnyVaultData) "1" else "0").append('\n')
+            todayTasks
+                .sortedWith(
+                    compareBy<TaskItem>(
+                        { it.completed },
+                        { !isUrgentOrHighPriority(it) },
+                        { -taskWeightRank(it.weight) },
+                        { it.title.lowercase(Locale.US) }
+                    )
+                )
+                .take(8)
+                .forEach { t ->
+                    append("t|").append(t.title.trim())
+                        .append('|').append(t.completed).append('|').append(t.priority)
+                        .append('|').append(t.weight).append('|').append(t.scheduledDate)
+                        .append('|').append(t.assignedDay).append('\n')
+                }
+            todayEvents
+                .sortedWith(compareBy<CalendarEventItem>({ it.startTime }, { it.title.lowercase(Locale.US) }))
+                .take(8)
+                .forEach { ev ->
+                    append("e|").append(ev.id).append('|').append(ev.title.trim())
+                        .append('|').append(ev.startTime.trim()).append('|').append(ev.allDay).append('\n')
+                }
+            todayChores
+                .sortedBy { it.title.lowercase(Locale.US) }
+                .take(6)
+                .forEach { c ->
+                    append("c|").append(c.title.trim())
+                        .append('|').append(c.lastCompleted).append('|').append(c.nextDue).append('\n')
+                }
+        }
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(canonical.toByteArray(Charsets.UTF_8))
+        val sb = StringBuilder(24)
+        for (i in 0 until 12) {
+            sb.append(String.format(Locale.US, "%02x", digest[i]))
+        }
+        return sb.toString()
+    }
+
+    fun buildDeterministicBrief(
+        dateIso: String,
+        todayTasks: List<TaskItem>,
+        todayEvents: List<CalendarEventItem>,
+        todayChores: List<ChoreItem> = emptyList(),
+        todayShift: String = "Off",
+        totalNotesCount: Int = 0,
+        totalAllTasksCount: Int = todayTasks.size,
+        totalAllEventsCount: Int = todayEvents.size,
+        is24Hour: Boolean = false
+    ): DailyBriefSnapshot {
+        val openTodayTasks = todayTasks
+            .filter { !it.completed && !it.isBenched }
+            .sortedWith(
+                compareByDescending<TaskItem> { isUrgentOrHighPriority(it) }
+                    .thenByDescending { taskWeightRank(it.weight) }
+                    .thenBy { it.title.lowercase(Locale.US) }
+            )
+        val openTodayChores = todayChores.filter { it.lastCompleted != dateIso }
+        val isOffDay = TemporalCompass.parseShiftMinutes(todayShift) == null
+
+        val hasAnyVaultData = totalAllTasksCount > 0 ||
+            totalAllEventsCount > 0 ||
+            totalNotesCount > 0 ||
+            todayChores.isNotEmpty() ||
+            !isOffDay
+        val isBrandNewEmptyUser = !hasAnyVaultData &&
+            openTodayTasks.isEmpty() &&
+            todayEvents.isEmpty() &&
+            openTodayChores.isEmpty()
+
+        val stateHash = computeStateHash(
+            dateIso = dateIso,
+            todayTasks = todayTasks,
+            todayEvents = todayEvents,
+            todayChores = todayChores,
+            todayShift = todayShift,
+            hasAnyVaultData = hasAnyVaultData
+        )
+
+        // Build top 1-3 priority pills (today's events + urgent tasks due today/tonight)
+        val pills = mutableListOf<DailyBriefPriorityPill>()
+        val seenLabels = mutableSetOf<String>()
+
+        fun addPill(label: String, kind: DailyBriefPillKind) {
+            if (pills.size >= 3) return
+            val clean = label.trim()
+            if (clean.isEmpty()) return
+            if (seenLabels.add(clean.lowercase(Locale.US))) {
+                pills.add(DailyBriefPriorityPill(label = clean, kind = kind))
+            }
+        }
+
+        // 1. Urgent / High-priority tasks due today
+        openTodayTasks
+            .filter { isUrgentOrHighPriority(it) }
+            .take(2)
+            .forEach { task ->
+                addPill(task.title.take(32), DailyBriefPillKind.URGENT_TASK)
+            }
+
+        // 2. Today's calendar events
+        todayEvents.forEach { ev ->
+            val timePart = when {
+                ev.allDay || ev.startTime.isBlank() || ev.startTime.equals("All-day", ignoreCase = true) -> null
+                else -> ScheduleTimeFormatter.formatTimeStringForDisplay(ev.startTime, is24Hour)
+            }
+            val label = if (timePart != null) {
+                "$timePart · ${ev.title.take(22)}"
+            } else {
+                ev.title.take(30)
+            }
+            addPill(label, DailyBriefPillKind.EVENT)
+        }
+
+        // 3. Remaining open tasks due today
+        openTodayTasks.forEach { task ->
+            addPill(task.title.take(32), DailyBriefPillKind.TASK)
+        }
+
+        // 4. Open chores due today if we still have room
+        openTodayChores.forEach { chore ->
+            addPill(chore.title.take(30), DailyBriefPillKind.CHORE)
+        }
+
+        val summary = when {
+            isBrandNewEmptyUser -> BRAND_NEW_USER_GREETING
+            todayEvents.isEmpty() && openTodayTasks.isEmpty() && openTodayChores.isEmpty() -> {
+                if (!isOffDay) {
+                    "$todayShift today — no extra tasks or appointments queued."
+                } else {
+                    "You're off today — nothing urgent on your calendar or task list."
+                }
+            }
+            else -> {
+                val countParts = buildList {
+                    if (todayEvents.isNotEmpty()) {
+                        add("${todayEvents.size} ${if (todayEvents.size == 1) "event" else "events"}")
+                    }
+                    if (openTodayTasks.isNotEmpty()) {
+                        add("${openTodayTasks.size} ${if (openTodayTasks.size == 1) "task" else "tasks"}")
+                    }
+                    if (openTodayChores.isNotEmpty()) {
+                        add("${openTodayChores.size} ${if (openTodayChores.size == 1) "chore" else "chores"}")
+                    }
+                }
+                val countsJoined = when (countParts.size) {
+                    1 -> countParts[0]
+                    2 -> "${countParts[0]} and ${countParts[1]}"
+                    else -> "${countParts.dropLast(1).joinToString(", ")}, and ${countParts.last()}"
+                }
+                val lead = when {
+                    todayEvents.isNotEmpty() -> {
+                        val firstEv = todayEvents.first()
+                        val timeSuffix = if (firstEv.allDay || firstEv.startTime.isBlank() || firstEv.startTime.equals("All-day", true)) {
+                            ""
+                        } else {
+                            " at ${ScheduleTimeFormatter.formatTimeStringForDisplay(firstEv.startTime, is24Hour)}"
+                        }
+                        "starting with ${firstEv.title}$timeSuffix"
+                    }
+                    openTodayTasks.isNotEmpty() -> "led by ${openTodayTasks.first().title}"
+                    else -> "led by ${openTodayChores.first().title}"
+                }
+                val prefix = if (!isOffDay) "$todayShift · " else ""
+                "$prefix$countsJoined on deck today, $lead."
+            }
+        }
+
+        return DailyBriefSnapshot(
+            dateIso = dateIso,
+            stateHash = stateHash,
+            priorityPills = pills,
+            deterministicSummary = summary,
+            isBrandNewEmptyUser = isBrandNewEmptyUser
+        )
+    }
+
+    fun loadCachedAiBrief(cacheFile: File = MarkConfig.DAILY_BRIEF_CACHE_JSON): CachedAiDailyBrief? {
+        if (!cacheFile.exists()) return null
+        val raw = VaultFileStore.readTextSafe(cacheFile).trim()
+        if (raw.isEmpty()) return null
+        return runCatching { cacheJson.decodeFromString<CachedAiDailyBrief>(raw) }.getOrNull()
+    }
+
+    fun saveCachedAiBrief(
+        brief: CachedAiDailyBrief,
+        cacheFile: File = MarkConfig.DAILY_BRIEF_CACHE_JSON
+    ): Boolean {
+        val encoded = runCatching { cacheJson.encodeToString(brief) }.getOrNull() ?: return false
+        return VaultFileStore.atomicWriteText(cacheFile, encoded, allowShrinkToEmpty = true)
+    }
+
+    /**
+     * Resolves the 0ms display summary: uses the disk-cached AI brief if date + stateHash match,
+     * otherwise immediately falls back to the deterministic live Kotlin summary.
+     */
+    fun resolveInstantBriefSummary(
+        snapshot: DailyBriefSnapshot,
+        cached: CachedAiDailyBrief?
+    ): Pair<String, Boolean> {
+        if (cached != null &&
+            cached.dateIso == snapshot.dateIso &&
+            cached.stateHash == snapshot.stateHash &&
+            cached.summary.isNotBlank()
+        ) {
+            return cached.summary.trim() to true
+        }
+        return snapshot.deterministicSummary to false
+    }
+
+    /**
+     * Debounces rapid task/event edits so checking off 5 tasks in a row collapses into
+     * a single on-device AI synthesis run.
+     */
+    class DebouncedBriefSynthesizer(
+        private val scope: CoroutineScope,
+        private val debounceMs: Long = AI_UPGRADE_DEBOUNCE_MS
+    ) {
+        private var pendingJob: Job? = null
+
+        fun schedule(
+            stateHash: String,
+            immediate: Boolean = false,
+            onSynthesize: suspend (String) -> Unit
+        ): Job {
+            pendingJob?.cancel()
+            val job = scope.launch {
+                if (!immediate && debounceMs > 0L) {
+                    delay(debounceMs)
+                }
+                onSynthesize(stateHash)
+            }
+            pendingJob = job
+            return job
+        }
+
+        fun cancel() {
+            pendingJob?.cancel()
+            pendingJob = null
+        }
+    }
+}
+
+/**
+ * Pure JVM-testable Daily Brief grammar, time-of-day alignment, and birthday-count sanitizer.
+ */
+object DailyBriefFormatter {
+
+    data class PartitionedMilestones(
+        val todayItems: List<PersistentTrackerItem>,
+        val upcomingFutureItems: List<PersistentTrackerItem>,
+    )
+
+    private val birthdayRegex = Regex("""\b(birthday|bday|b-day)\b""", RegexOption.IGNORE_CASE)
+    private val awkwardOffDayRegex = Regex("""(?i)\bit(?:\s+is|['’]s)\s+off\s+for\s+you\s+today\b""")
+    private val leadingDayGreetingRegex = Regex(
+        """(?i)^\s*good\s+(morning|afternoon|evening)[,!.\s—–-]+"""
+    )
+    private val upcomingBirthdayCountRegex = Regex(
+        """(?i)\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+upcoming\s+birthdays?\b"""
+    )
+    private val wordToNumber = mapOf(
+        "one" to 1,
+        "two" to 2,
+        "three" to 3,
+        "four" to 4,
+        "five" to 5,
+        "six" to 6,
+        "seven" to 7,
+        "eight" to 8,
+        "nine" to 9,
+        "ten" to 10
+    )
+
+    fun isBirthdayTitle(title: String): Boolean = birthdayRegex.containsMatchIn(title)
+
+    fun partitionMilestones(
+        trackers: List<PersistentTrackerItem>,
+        logicalToday: LocalDate,
+    ): PartitionedMilestones {
+        val todayIso = logicalToday.toString()
+        val active = trackers.filter { !it.dismissed && it.targetDate.isNotBlank() }
+        return PartitionedMilestones(
+            todayItems = active.filter { it.targetDate == todayIso },
+            upcomingFutureItems = active.filter { it.targetDate > todayIso }
+        )
+    }
+
+    fun timeWindowDirective(phase: DayPhase, hourOfDay: Int): String = when (phase) {
+        DayPhase.SLEEP_WINDOW ->
+            "Time Window: LATE NIGHT / Quiet hours. NEVER say 'Good morning', 'Good afternoon', or 'Good evening'. Use a quiet late-night tone."
+        DayPhase.MORNING_WINDOW, DayPhase.OFF_DAY_MORNING ->
+            "Time Window: MORNING."
+        DayPhase.PRE_SHIFT_RAMP ->
+            if (hourOfDay < 12) "Time Window: MORNING."
+            else "Time Window: AFTERNOON. Do NOT say 'Good morning'."
+        DayPhase.ACTIVE_SHIFT -> when {
+            hourOfDay < 12 -> "Time Window: MORNING."
+            hourOfDay < 17 -> "Time Window: AFTERNOON. Do NOT say 'Good morning'."
+            else -> "Time Window: EVENING. Do NOT say 'Good morning'."
+        }
+        DayPhase.OFF_DAY_AFTERNOON ->
+            "Time Window: AFTERNOON. Do NOT say 'Good morning'."
+        DayPhase.OFF_DAY_EVENING, DayPhase.POST_SHIFT_WIND_DOWN ->
+            "Time Window: EVENING. Do NOT say 'Good morning' or 'Good afternoon'."
+    }
+
+    fun sanitizeTodayBriefText(
+        rawText: String,
+        phase: DayPhase,
+        hourOfDay: Int = 12,
+        upcomingFutureBirthdayCount: Int? = null,
+        todayBirthdayCount: Int = 0,
+    ): String {
+        var text = rawText.trim()
+        if (text.isEmpty()) return text
+
+        // 1. Grammar fix
+        text = text.replace(awkwardOffDayRegex, "You're off today")
+
+        // 2. Time-of-day greeting alignment
+        text = when {
+            phase == DayPhase.SLEEP_WINDOW -> {
+                val stripped = text.replaceFirst(leadingDayGreetingRegex, "").trim()
+                val recap = stripped.replaceFirstChar { ch ->
+                    if (ch.isLowerCase()) ch.titlecase(Locale.US) else ch.toString()
+                }
+                recap.replace(Regex("""(?i)\bgood morning\b"""), "tonight")
+            }
+            phase == DayPhase.OFF_DAY_AFTERNOON ||
+                (phase in setOf(DayPhase.ACTIVE_SHIFT, DayPhase.PRE_SHIFT_RAMP) && hourOfDay in 12..16) -> {
+                text.replace(Regex("""(?i)\bgood morning\b"""), "Good afternoon")
+            }
+            phase in setOf(DayPhase.OFF_DAY_EVENING, DayPhase.POST_SHIFT_WIND_DOWN) ||
+                (phase == DayPhase.ACTIVE_SHIFT && hourOfDay >= 17) -> {
+                text.replace(Regex("""(?i)\bgood (morning|afternoon)\b"""), "Good evening")
+            }
+            else -> text
+        }
+
+        // 3. Upcoming birthday count accuracy (never include today's birthday in "upcoming")
+        if (upcomingFutureBirthdayCount != null && todayBirthdayCount > 0) {
+            text = upcomingBirthdayCountRegex.replace(text) { match ->
+                val rawCount = match.groupValues[1].lowercase(Locale.US)
+                val parsed = rawCount.toIntOrNull() ?: wordToNumber[rawCount]
+                if (parsed == upcomingFutureBirthdayCount + todayBirthdayCount) {
+                    when (upcomingFutureBirthdayCount) {
+                        0 -> "no upcoming birthdays"
+                        1 -> "1 upcoming birthday"
+                        else -> "$upcomingFutureBirthdayCount upcoming birthdays"
+                    }
+                } else {
+                    match.value
+                }
+            }
+        }
+
+        return text.trim()
     }
 }

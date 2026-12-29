@@ -20,10 +20,9 @@ class NotificationReplyReceiver : BroadcastReceiver() {
             ?.toString()?.trim()
         if (replyText.isNullOrBlank()) return
 
-        val stationId = intent.getStringExtra(MarkNotificationHelper.EXTRA_STATION_ID)
-        val station = MarkStation.fromId(stationId)
-        val sessionId = intent.getStringExtra(MarkNotificationHelper.EXTRA_SESSION_ID)
-            ?.takeIf { it.isNotBlank() } ?: station.sessionFileName
+        // Single-voice Chief-of-Staff routing: all inline replies target Mark directly.
+        val station = MarkStation.MAIN
+        val sessionId = MarkStation.MAIN.sessionFileName
 
         // Echo user's reply immediately into the MessagingStyle bubble while the worker generates
         MarkNotificationHelper.notifyAgentMessage(

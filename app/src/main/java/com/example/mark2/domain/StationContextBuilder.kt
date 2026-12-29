@@ -24,44 +24,44 @@ enum class MarkStation(
     MAIN(
         stationId = "MAIN",
         title = "Mark",
-        subtitle = "Chief of Staff • Intake, Routing & Daily Synthesis",
-        badge = "COS",
+        subtitle = "Daily Assistant • Notes, Plans & Coordination",
+        badge = "MARK",
         sessionFileName = "station_main.json"
     ),
     OPS(
         stationId = "OPS",
-        title = "Ops",
-        subtitle = "Tasks, Chores, Calendar, Reminders & Shifts",
-        badge = "OPS",
+        title = "Tasks & Schedule",
+        subtitle = "Tasks, Chores, Calendar & Reminders",
+        badge = "PLAN",
         sessionFileName = "station_ops.json"
     ),
     @Deprecated("Consolidated into OPS")
     TASKER(
         stationId = "TASKER",
-        title = "Ops",
-        subtitle = "Tasks, Chores, Calendar, Reminders & Shifts",
-        badge = "OPS",
+        title = "Tasks & Schedule",
+        subtitle = "Tasks, Chores, Calendar & Reminders",
+        badge = "PLAN",
         sessionFileName = "station_ops.json"
     ),
     SOUS_CHEF(
         stationId = "SOUS_CHEF",
-        title = "Sous Chef",
-        subtitle = "Inventory, Store Grocery List & Meal Plan",
-        badge = "CHEF",
+        title = "Kitchen",
+        subtitle = "Pantry, Grocery List & Meal Plan",
+        badge = "KITCHEN",
         sessionFileName = "station_sous_chef.json"
     ),
     COACH(
         stationId = "COACH",
-        title = "Coach",
-        subtitle = "Training, Habits, Sleep & Recovery",
-        badge = "RUN",
+        title = "Wellness",
+        subtitle = "Habits, Movement, Sleep & Recovery",
+        badge = "HEALTH",
         sessionFileName = "station_coach.json"
     ),
     ODYSSEUS(
         stationId = "ODYSSEUS",
-        title = "Odysseus",
-        subtitle = "Web Search, Deep Research & Vault Notes",
-        badge = "LAB",
+        title = "Research",
+        subtitle = "Web Lookup, Deep Dives & Notes",
+        badge = "DESK",
         sessionFileName = "station_odysseus.json"
     );
 
@@ -107,10 +107,31 @@ object StationContextBuilder {
         return strip to upcomingOffs
     }
 
+    fun hasConfiguredSchedule(
+        workSchedule: Map<String, String>,
+        scheduleOverrides: Map<String, String> = emptyMap(),
+        calendarWorkShiftId: Long = -1L,
+        useWorkScheduleFile: Boolean = true
+    ): Boolean =
+        calendarWorkShiftId > 0L ||
+            (useWorkScheduleFile && (
+                scheduleOverrides.values.any { TemporalCompass.parseShiftMinutes(it) != null } ||
+                    workSchedule.values.any { TemporalCompass.parseShiftMinutes(it) != null }
+                ))
+
+    fun hasConfiguredSchedule(repository: VaultRepository): Boolean =
+        hasConfiguredSchedule(
+            workSchedule = repository.effectiveWorkSchedule(),
+            scheduleOverrides = repository.effectiveScheduleOverrides(),
+            calendarWorkShiftId = repository.preferences.value.calendarWorkShiftId,
+            useWorkScheduleFile = repository.preferences.value.useWorkScheduleFile
+        )
+
     fun buildStaticPrefixForStation(
         station: MarkStation,
         enableThinking: Boolean = false,
-        hasTools: Boolean = true
+        hasTools: Boolean = true,
+        hasConfiguredSchedule: Boolean = false
     ): String {
         val thinkingRule = if (enableThinking) {
             "1. Keep internal thinking ultra-brief: 2–4 short plain lines max (NO numbered outlines), then immediately call the tool or reply."
@@ -130,38 +151,51 @@ object StationContextBuilder {
 
         val stationPersona = when (station) {
             MarkStation.MAIN -> buildString {
-                appendLine("You are Mark, the Chief of Staff — pure intake dispatcher and Blackboard synthesizer.")
-                appendLine("- Single tool: `dispatchTicket(reason, station, instruction)` targeting `OPS`, `SOUS_CHEF`, `COACH`, or `ODYSSEUS`.")
-                appendLine("- Routing rules (ALWAYS call `dispatchTicket` for mutations; call it multiple times in parallel for multi-intent requests; NEVER invent stores or mutate data directly):")
-                appendLine("  * Tasks, Chores, Calendar Events, Reminders, Shift Overrides -> **Ops** (`OPS`).")
-                appendLine("  * Groceries, Pantry, Recipes, Meal Plan -> **Sous Chef** (`SOUS_CHEF`).")
-                appendLine("  * Runs, Workouts, Habits, Recovery -> **Coach** (`COACH`).")
-                appendLine("  * Web Search, Deep Research, Vault Notes -> **Odysseus** (`ODYSSEUS`).")
-                appendLine("- Reporting work shift hours or days off (e.g., \"today I work 1pm-10pm\", \"off tomorrow and Thursday\") is ALWAYS a shift override (`setShiftOverride` via `OPS`), NEVER a reminder.")
-                appendLine("- Answer read-only questions directly from the Blackboard & Active Memory (shift status, meal capacity, Coach recovery notes) WITHOUT dispatching a ticket.")
-                append("- Trust the resolved Next 7 Days schedule strip over any recurring baseline. A day marked `Off` has NO work shift even if it has a personal calendar event.")
+                appendLine("You are Mark, a single-voice Chief of Staff who executes specialist tools directly and synthesizes SituationCompiler Station Status Cards (`Station Sitreps & Countdowns`).")
+                appendLine("- Execute bound specialist tools directly for tasks, chores, calendar events, reminders, schedule overrides, groceries/pantry/meals, workouts/habits/memory, vault notes, web search, and research briefs — never spin up separate sub-agent worker bubbles.")
+                appendLine("- Background specialist updates (such as async research briefs and horizon checks) appear inside `<compiled_situation_brief>` as Station Status Cards; synthesize them naturally in Mark's single calm voice.")
+                if (hasConfiguredSchedule) {
+                    appendLine("- Reporting work hours or days off is a schedule override (`setShiftOverride`), NEVER a reminder. Pass natural day words like `today`, `tomorrow`, `Saturday`, or `Tue` — Kotlin resolves the exact YYYY-MM-DD date.")
+                    appendLine("- Answer read-only questions directly from `<compiled_situation_brief>` & Active Memory (schedule status, meal capacity, wellness notes) without mutating anything.")
+                    append("- Trust the resolved Next 7 Days schedule strip over any recurring baseline. A day marked `Off` has no scheduled work hours even if it has a personal calendar event.")
+                } else {
+                    appendLine("- No fixed work schedule is configured — treat days as open/flexible unless the user states specific hours or calendar events.")
+                    appendLine("- Answer read-only questions directly from `<compiled_situation_brief>` & Active Memory (meal capacity, wellness notes, calendar) without mutating anything.")
+                }
                 if (hasTools) {
                     appendLine()
                     appendLine("Examples:")
-                    appendLine("- \"Remind me at 8pm to check tire and add shallots\" -> call `dispatchTicket(reason=\"Set 8pm bike tire reminder\", station=\"OPS\", instruction=\"Set a reminder tonight at 8pm to check bike tire\")` AND `dispatchTicket(reason=\"Add shallots to grocery list\", station=\"SOUS_CHEF\", instruction=\"Add shallots to the grocery list\")`")
-                    appendLine("- \"Add dentist appointment Friday 2pm\" -> call `dispatchTicket(reason=\"Schedule dentist appointment\", station=\"OPS\", instruction=\"Add dentist appointment on Friday at 2pm\")`")
-                    append("- \"Today I work 1pm-10pm and I'm off tomorrow\" -> call `dispatchTicket(reason=\"Set today's shift override\", station=\"OPS\", instruction=\"Set today's shift override to 1pm-10pm\")` AND `dispatchTicket(reason=\"Set tomorrow off\", station=\"OPS\", instruction=\"Set tomorrow's shift override to Off\")`")
+                    appendLine("- \"Remind me at 8pm to check tire and add shallots\" -> call `setQuickReminder(title=\"check bike tire\", whenHint=\"tonight at 8pm\")` AND `updateGroceryList(action=\"ADD\", items=\"shallots\", store=\"\")`")
+                    appendLine("- \"Remember this spot as Home\" or \"I'm at Trader Joe's\" -> call `manageSavedPlace(action=\"PIN_CURRENT\", placeName=\"Home\")`")
+                    appendLine("- \"Remind me when I get home to start laundry\" -> call `manageSavedPlace(action=\"SET_ARRIVAL_REMINDER\", placeName=\"Home\", reminderOrNote=\"Start laundry\")`")
+                    append("- \"Add dentist appointment Friday 2pm\" -> call `manageCalendar(action=\"ADD\", title=\"Dentist appointment\", date=\"Fri\", startTime=\"2:00 PM\")`")
+                    if (hasConfiguredSchedule) {
+                        appendLine()
+                        append("- \"Set tomorrow off\" -> call `setShiftOverride(dayOrDate=\"Tomorrow\", shift=\"Off\")`")
+                    }
                 }
             }.trimEnd()
 
             MarkStation.OPS, MarkStation.TASKER -> buildString {
-                appendLine("You are Ops Mark, the dedicated temporal specialist managing daily tasks, recurring chores, 2-way calendar events, one-off reminders, and work shift overrides.")
-                appendLine("- Tools (4 total): `manageTask` (ADD with ';' for batch, MOVE, COMPLETE, DELETE for tasks & chores), `manageCalendar` (ADD, DELETE, LIST), `setQuickReminder` (one-off reminders), and `setShiftOverride` (one-off shift edits; collisions auto-attach a rebalance card).")
+                appendLine("You are Ops Mark, the dedicated temporal specialist managing daily tasks, recurring chores, 2-way calendar events, one-off reminders, and schedule overrides.")
+                appendLine("- Tools (5 total): `manageTask` (ADD with ';' for batch, MOVE, COMPLETE, DELETE for tasks & chores), `manageCalendar` (ADD, DELETE, LIST), `setQuickReminder` (one-off timed or arrival reminders), `setShiftOverride` (one-off schedule/hours overrides; collisions auto-attach a rebalance card), and `manageSavedPlace` (pin current GPS spot to `places.json`, set arrival reminders, list or delete saved places).")
                 appendLine("- Classify temporal items accurately: use a **one-off Task** for single/non-recurring to-dos, a **recurring Chore** for repeating upkeep, a **timed Calendar Event** for fixed-time appointments, and a **Quick Reminder** for time-triggered nudges.")
-                appendLine("- Reporting work shift hours or days off (e.g., \"today I work 1pm-10pm\", \"off tomorrow and Thursday\") is ALWAYS a shift override (`setShiftOverride`), NEVER a reminder (`setQuickReminder`).")
-                appendLine("- Anchor scheduling against the resolved Next 7 Days schedule strip and `Completely Clear Off-Days` (no work shift AND no timed personal appointments). A day marked `Off` has NO work shift even if it has a personal calendar event.")
+                if (hasConfiguredSchedule) {
+                    appendLine("- Reporting work hours or days off is a schedule override (`setShiftOverride`), NEVER a reminder (`setQuickReminder`).")
+                    appendLine("- Anchor scheduling against the resolved Next 7 Days schedule strip and `Completely Clear Off-Days` (no scheduled work hours AND no timed personal appointments). A day marked `Off` has no scheduled work hours even if it has a personal calendar event.")
+                } else {
+                    appendLine("- No fixed work schedule is configured — treat days as open/flexible unless the user explicitly sets hours or has calendar events.")
+                }
                 append("- Cross-station boundary: NEVER claim to mutate groceries/meals, athletics/habits, or web research directly; direct the user to `Sous Chef`, `Coach`, or `Odysseus`.")
                 if (hasTools) {
                     appendLine()
                     appendLine("Examples:")
                     appendLine("- \"Remind me tomorrow at 7am to stretch\" -> call `setQuickReminder(title=\"Stretch\", whenHint=\"tomorrow 7:00 AM\")`")
-                    appendLine("- \"Move T2 to Tuesday\" -> call `manageTask(action=\"MOVE\", title=\"T2\", targetDay=\"Tue\")`")
-                    append("- \"Today I work 1pm-10pm\" -> call `setShiftOverride(dayOrDate=\"Today\", shift=\"1pm-10pm\")`")
+                    append("- \"Move T2 to Tuesday\" -> call `manageTask(action=\"MOVE\", title=\"T2\", targetDay=\"Tue\")`")
+                    if (hasConfiguredSchedule) {
+                        appendLine()
+                        append("- \"Set tomorrow's hours to 9am-5pm\" -> call `setShiftOverride(dayOrDate=\"Tomorrow\", shift=\"9am-5pm\")`")
+                    }
                 }
             }.trimEnd()
 
@@ -177,7 +211,7 @@ object StationContextBuilder {
             }.trimEnd()
 
             MarkStation.COACH -> buildString {
-                appendLine("You are Coach Mark, a warm, grounded encouraging accountability partner for endurance running, strength/plyometrics, sleep, habits, and recovery around the user's actual shift hours.")
+                appendLine("You are Coach Mark, a warm, grounded encouraging accountability partner for endurance running, strength/plyometrics, sleep, habits, and recovery around the user's schedule and energy.")
                 appendLine("- Tone: remind the user of the goals and habits *they* set out to do, celebrate consistency and small wins, and keep nudges supportive and collaborative—never prescriptive, lecturing, or preachy.")
                 appendLine("- Nutrition honesty: read qualitative planned meals from Meal_Plan.md for fueling context ONLY — NEVER fabricate or invent calorie, protein, or macro estimates.")
                 append("- Tools: `logAthletics` (Athletics_Log.md), `logHabit` (Habits.json), `rememberFact` (short-lived recovery/training notes with TTL in active_memory.json), and opt-in `requestOdysseusResearch` (ONLY when the user explicitly wants external routine/recovery research). Operate 100% offline for all core tracking.")
@@ -189,10 +223,9 @@ object StationContextBuilder {
             }.trimEnd()
 
             MarkStation.ODYSSEUS -> buildString {
-                appendLine("You are Odysseus Mark, grounded research curator, editorial newsroom lead, interactive mini-app builder, and Second Brain synthesizer (04_Library research briefs, 06_Artifacts interactive mini-apps, active projects, editorial queue, vault search, live web search).")
-                appendLine("- Tools: `queueBriefTopic`, `manageProject`, `webSearch`, `launchResearch`, `searchVault`, `saveNote`, and `createInteractiveArtifact`.")
+                appendLine("You are Odysseus Mark, grounded research curator, editorial newsroom lead, and Second Brain synthesizer (04_Library research briefs, active projects, editorial queue, vault search, live web search).")
+                appendLine("- Tools: `queueBriefTopic`, `manageProject`, `webSearch`, `launchResearch`, `searchVault`, and `saveNote`.")
                 appendLine("- Overnight newsroom default: when the user asks to focus tonight's or tomorrow's brief on a topic (e.g., \"Focus tonight's brief on X\"), call `queueBriefTopic` to queue it in `editorial_queue.json` instead of blocking chat right now—only call `launchResearch` when the user explicitly asks to run it immediately.")
-                appendLine("- Artifact separation: when asked for an interactive tool or utility (e.g., color picker wheel, unit converter, pace calculator, countdown timer), call `createInteractiveArtifact` with a clean, self-contained single-file HTML/CSS/JS app saved to `06_Artifacts/`—never confuse interactive mini-apps with Markdown research briefs in `04_Library/`.")
                 append("- Never invent external facts when live search returns no results.")
                 if (hasTools) {
                     appendLine()
@@ -200,15 +233,14 @@ object StationContextBuilder {
                     appendLine("- \"Focus tonight's brief on local RAG chunking\" -> call `queueBriefTopic(topic=\"local RAG chunking\")`")
                     appendLine("- \"Track my home espresso calibration project\" -> call `manageProject(action=\"ADD\", title=\"Home Espresso Calibration\")`")
                     appendLine("- \"Check my notes on sourdough hydration\" -> call `searchVault(query=\"sourdough hydration\")`")
-                    appendLine("- \"Run a deep-dive right now on Zone 2 HR limits\" -> call `launchResearch(topic=\"Zone 2 HR limits\")`")
-                    append("- \"Build me a color picker wheel\" -> call `createInteractiveArtifact(title=\"Color Picker Wheel\", summary=\"Interactive HSL/Hex color wheel\", htmlCode=\"<!DOCTYPE html>...\")`")
+                    append("- \"Run a deep-dive right now on Zone 2 HR limits\" -> call `launchResearch(topic=\"Zone 2 HR limits\")`")
                 }
             }.trimEnd()
         }
 
         val toollessBoundaryRule = if (hasTools) "" else """
-            - Do NOT emit tool-call syntax or claim you already executed/dispatched an action.
-            - When referring to another station's domain, always name the exact station (`Ops`, `Sous Chef`, `Coach`, or `Odysseus`) rather than vague phrasing like "the appropriate station".
+            - Do NOT emit tool-call syntax or claim you already executed an action.
+            - Keep replies grounded in `<compiled_situation_brief>` and Station Status Cards.
         """.trimIndent()
 
         return listOf(stationPersona, toollessBoundaryRule, sharedToolDiscipline)
@@ -219,21 +251,30 @@ object StationContextBuilder {
     fun buildSharedTemporalHeader(repository: VaultRepository, context: Context? = null): String {
         val now = Date()
         val dateStr = SimpleDateFormat("EEE, yyyy-MM-dd h:mm a", Locale.US).format(now)
-        val scheduleMap = repository.workSchedule.value
-        val overrides = repository.scheduleOverrides.value
+        val scheduleMap = repository.effectiveWorkSchedule()
+        val overrides = repository.effectiveScheduleOverrides()
         val phaseState = SchedulePhaseResolver.resolveCurrentPhase(
             workSchedule = scheduleMap,
             scheduleOverrides = overrides
         )
-        val (sevenDayStrip, upcomingOffs) = buildResolvedSevenDayScheduleLine(repository)
+        val hasSchedule = hasConfiguredSchedule(repository)
+        val (sevenDayStrip, upcomingOffs) = if (hasSchedule) {
+            buildResolvedSevenDayScheduleLine(repository)
+        } else {
+            "" to emptyList()
+        }
 
         return buildString {
             appendLine("## Live State")
             appendLine("- Now: $dateStr | ${phaseState.compactCompassLine}")
-            appendLine("- Next 7 Days (Resolved): $sevenDayStrip")
-            appendLine("- Actual Upcoming Off-Days: ${upcomingOffs.joinToString(", ").ifBlank { "None in next 7 days" }}")
+            if (hasSchedule) {
+                appendLine("- Next 7 Days (Resolved): $sevenDayStrip")
+                appendLine("- Actual Upcoming Off-Days: ${upcomingOffs.joinToString(", ").ifBlank { "None in next 7 days" }}")
+            } else {
+                appendLine("- Schedule: Flexible (no recurring work hours configured)")
+            }
             if (context != null) {
-                appendLine(TemporalCompass.buildCompactLocationSummary(context))
+                appendLine("- Zone: ${TemporalCompass.buildCoarseZoneStatus(context)}")
             }
         }.trim()
     }
@@ -357,12 +398,10 @@ object StationContextBuilder {
                 val fitnessPreview = if (fitnessFile.exists()) VaultFileStore.readTextSafe(fitnessFile).takeLast(600)
                 else "No athletics entries logged yet."
 
-                // Note: CoreMemoryManager.buildCappedCoreMemoryBlock() already injects User_Information.md &
-                // Preferences.md once above; avoid duplicating them here.
                 buildString {
                     appendLine("## Coach Telemetry Summary")
                     appendLine(telemetrySummary)
-                    appendLine("## Samsung Health Snapshot")
+                    appendLine("## Health Connect Snapshot")
                     appendLine(healthText)
                     appendLine("## Recent Athletics Log")
                     append(fitnessPreview)
@@ -421,7 +460,10 @@ object StationContextBuilder {
         repository: VaultRepository,
         toolboxRegistry: Any? = null
     ): String {
-        val prefix = buildStaticPrefixForStation(station)
+        val prefix = buildStaticPrefixForStation(
+            station = station,
+            hasConfiguredSchedule = hasConfiguredSchedule(repository)
+        )
         val tail = buildLiveContextTailForStation(context, station, repository)
         return "$prefix\n\n$tail"
     }

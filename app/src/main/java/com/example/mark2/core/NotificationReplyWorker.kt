@@ -6,6 +6,7 @@ import androidx.work.WorkerParameters
 import com.example.mark2.core.MarkNotificationHelper
 import com.example.mark2.data.VaultRepository
 import com.example.mark2.domain.agent.skills.MarkStationToolFactory
+import com.example.mark2.domain.agent.skills.ToolPreRouter
 import com.example.mark2.domain.agent.skills.ToolTurnTracker
 import com.example.mark2.llm.ContextTier
 import com.example.mark2.llm.LlmEngine
@@ -21,9 +22,9 @@ class NotificationReplyWorker(
         val userReply = inputData.getString(KEY_USER_REPLY)?.trim().orEmpty()
         if (userReply.isBlank()) return@withContext Result.success()
 
-        val station = MarkStation.fromId(inputData.getString(KEY_STATION_ID))
-        val sessionId = inputData.getString(KEY_SESSION_ID)
-            ?.takeIf { it.isNotBlank() } ?: station.sessionFileName
+        // Single-voice Chief-of-Staff execution: Mark runs specialist tools directly.
+        val station = MarkStation.MAIN
+        val sessionId = MarkStation.MAIN.sessionFileName
 
         val repository = VaultRepository.getInstance(applicationContext)
         repository.awaitInitialized()
@@ -40,19 +41,26 @@ class NotificationReplyWorker(
                 repository = repository,
                 userPrompt = userReply
             )
+            val preRoute = ToolPreRouter.route(
+                userPrompt = userReply,
+                station = station,
+                hasAttachment = false
+            )
             val tracker = ToolTurnTracker(station).apply {
                 resetForNewTurn(situation.pointerIndex, userReply)
             }
-            val tools = MarkStationToolFactory.buildToolsForStation(
+            val tools = MarkStationToolFactory.buildPreRoutedTools(
                 context = applicationContext,
-                station = station,
                 repository = repository,
                 tracker = tracker,
-                pointerIndex = situation.pointerIndex
+                pointerIndex = situation.pointerIndex,
+                selectedTools = preRoute.selectedTools
             )
             val staticPrefix = StationContextBuilder.buildStaticPrefixForStation(
                 station = station,
-                enableThinking = false
+                enableThinking = false,
+                hasTools = preRoute.selectedTools.isNotEmpty(),
+                hasConfiguredSchedule = StationContextBuilder.hasConfiguredSchedule(repository)
             )
             val liveTail = StationContextBuilder.buildLiveContextTailForStation(
                 context = applicationContext,
@@ -85,7 +93,7 @@ class NotificationReplyWorker(
                 appendLine("User replied directly from a mobile notification:")
                 appendLine(userReply)
                 appendLine()
-                append("Use your bound native tools for any needed mutations, then respond naturally in 1 to 3 short sentences suitable for a text notification.")
+                append("Use your bound native tools directly for any needed mutations, then respond naturally in 1 to 3 short sentences suitable for a text notification.")
             }
 
             val rawOutput = LlmEngine.generateChat(

@@ -1,15 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <journey name="Quick Note Capture">
     <description>
-        Opens Quick Note capture, switches to Note mode, enters title "Journey Smoke Note" and body "Automated verification note", taps the 04_Library folder chip, saves, and verifies confirmation feedback without crashing.
+        Captures a note through Today's unified Brain Dump bar without any Auto/Note split or folder grid,
+        verifies the confirmation receipt card and Undo control appear, and verifies the note is searchable
+        inside Library's Notes &amp; Lists view.
     </description>
     <actions>
-        <action>Open Quick Note capture</action>
-        <action>Switch to Note mode</action>
-        <action>Enter "Journey Smoke Note" into the title field</action>
-        <action>Enter "Automated verification note" into the body field</action>
-        <action>Tap the "04_Library" folder chip</action>
-        <action>Save the note</action>
-        <action>Verify that confirmation feedback is shown without crashing</action>
+        <action>Launch the Mark app on the Today tab</action>
+        <action>Confirm there is a single Brain Dump input bar with placeholder "What's on your mind? Toss tasks, reminders, or notes here..." and no "Auto" or "Note" toggle pills or numbered folder buttons</action>
+        <action>Type "Remember: Journey smoke test spare key is in the hallway bowl" into the Brain Dump bar</action>
+        <action>Tap the Send button</action>
+        <action>Verify a confirmation receipt card appears with an "Undo" button and a "View in Library" button without crashing</action>
+        <action>Tap "View in Library"</action>
+        <action>Verify the Library tab opens in "Notes &amp; Lists" view and searching "hallway bowl" finds the saved note</action>
     </actions>
 </journey>

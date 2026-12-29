@@ -1,199 +1,415 @@
 package com.example.mark2.ui.theme
 
-import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.Surface
+import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.example.mark2.R
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
- * Iconic geometric Mark emblem: a crisp architectural "M" monogram crowned by
- * a four-point north-star compass spark, engineered to read clearly at 20dp–32dp
- * in both Cosmic Dark and Warm Editorial Light themes.
+ * Mark's signature astromech brand palette (ultra-matte near-true black chassis,
+ * burnt orange optical housing, warm cream trim, deep navy lens with crisp cyan catchlights).
  */
-@Composable
-fun MarkLogoIcon(
-    tint: Color,
-    modifier: Modifier = Modifier
-) {
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        val strokeWidth = (minOf(w, h) * 0.11f).coerceIn(1.75f, 4.5f)
+object MarkBrandPalette {
+    val ChassisBlack = Color(0xFF0C0D0F)
+    val ChassisMatte = Color(0xFF232323)
+    val BrandOrange = Color(0xFFDF4716)
+    val BrandOrangeBright = Color(0xFFF65E1D)
+    val CreamTrim = Color(0xFFE9E2CF)
+    val LensNavy = Color(0xFF10094D)
+    val LensCyan = Color(0xFF00FFFF)
+}
 
-        // Geometric M monogram (lower-to-upper architectural frame)
-        val mPath = Path().apply {
-            moveTo(w * 0.16f, h * 0.80f)
-            lineTo(w * 0.16f, h * 0.30f)
-            lineTo(w * 0.50f, h * 0.63f)
-            lineTo(w * 0.84f, h * 0.30f)
-            lineTo(w * 0.84f, h * 0.80f)
-        }
-        drawPath(
-            path = mPath,
-            color = tint,
-            style = Stroke(
-                width = strokeWidth,
-                cap = StrokeCap.Round,
-                join = StrokeJoin.Round
-            )
-        )
+/**
+ * Pure deterministic motion helpers for Mark's deadpan optical turret animations.
+ */
+object MarkLogoMotion {
+    private val turretStops = floatArrayOf(-1f, 1f, 0f)
 
-        // Four-point compass star nestled at the crown apex
-        val cx = w * 0.50f
-        val cy = h * 0.23f
-        val outerR = minOf(w, h) * 0.16f
-        val innerR = outerR * 0.34f
-        val starPath = Path().apply {
-            moveTo(cx, cy - outerR)
-            lineTo(cx + innerR, cy - innerR)
-            lineTo(cx + outerR, cy)
-            lineTo(cx + innerR, cy + innerR)
-            lineTo(cx, cy + outerR)
-            lineTo(cx - innerR, cy + innerR)
-            lineTo(cx - outerR, cy)
-            lineTo(cx - innerR, cy - innerR)
-            close()
-        }
-        drawPath(path = starPath, color = tint)
-
-        // Subtle compass base ticks anchoring the left & right stems
-        val tickHalf = w * 0.055f
-        drawLine(
-            color = tint.copy(alpha = 0.55f),
-            start = Offset(w * 0.16f - tickHalf, h * 0.82f),
-            end = Offset(w * 0.16f + tickHalf, h * 0.82f),
-            strokeWidth = strokeWidth * 0.72f,
-            cap = StrokeCap.Round
-        )
-        drawLine(
-            color = tint.copy(alpha = 0.55f),
-            start = Offset(w * 0.84f - tickHalf, h * 0.82f),
-            end = Offset(w * 0.84f + tickHalf, h * 0.82f),
-            strokeWidth = strokeWidth * 0.72f,
-            cap = StrokeCap.Round
-        )
+    /**
+     * Returns the normalized horizontal optical scan offset in `[-1f, 1f]`.
+     * Strictly returns `0f` when [reducedMotion] is enabled.
+     */
+    fun computeTurretScanOffset(stepIndex: Int, reducedMotion: Boolean): Float {
+        if (reducedMotion) return 0f
+        val safeIdx = ((stepIndex % turretStops.size) + turretStops.size) % turretStops.size
+        return turretStops[safeIdx]
     }
 }
 
 /**
- * Universal top-right floating Mark Logo trigger button (icon-only, no text label).
- * Features GPU-only tactilePressScale and a subtle breathing halo rim when the drawer is open.
+ * Transparent vector glyph styles derived directly from `mark_glyph_icon.jpeg`:
+ * - [OUTLINE]: crisp stroked astromech outline for buttons, inactive tabs, and idle avatars.
+ * - [SILHOUETTE]: bold filled monochrome knockout for active/selected chrome.
+ * - [ILLUMINATED]: active messaging state where the optical aperture glows Deep Navy + Cyan.
+ */
+enum class MarkGlyphStyle {
+    OUTLINE,
+    SILHOUETTE,
+    ILLUMINATED
+}
+
+/**
+ * Full-color Mark astromech turret dome hero emblem backed by `mark_main_icon.jpg`,
+ * cleanly masked in a circle so zero square edges show, with a subtle burnt-orange meniscus rim.
+ *
+ * Planted solid with a stationary neck bearing and ZERO idle rocking, bobbing, or floating.
+ * - When [confirmNodTrigger] increments: performs a single dignified mechanical confirmation nod.
+ * - When [isThinking] is true: runs a crisp deadpan horizontal optical turret scan across the lens
+ *   track while keeping the outer housing completely stationary (snaps cleanly to 0 when reducedMotion is enabled).
  */
 @Composable
-fun UniversalMarkChatButton(
-    isDrawerOpen: Boolean,
-    accentColor: Color,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
+fun MarkHeroEmblem(
+    modifier: Modifier = Modifier,
+    confirmNodTrigger: Int = 0,
+    isThinking: Boolean = false,
+    @Suppress("UNUSED_PARAMETER")
+    enableOpticalFocus: Boolean = true,
+    contentDescription: String = "Mark"
 ) {
-    val colors = LocalMarkColors.current
-    val interactionSource = remember { MutableInteractionSource() }
+    val reducedMotion = rememberReducedMotionEnabled()
+    val nodDipFraction = remember { Animatable(0f) }
+    val nodSquashY = remember { Animatable(1f) }
+    val turretScanFraction = remember { Animatable(0f) }
 
-    val breathingAlpha = if (isDrawerOpen) {
-        val infinite = rememberInfiniteTransition(label = "mark_btn_rim")
-        val pulse by infinite.animateFloat(
-            initialValue = 0.25f,
-            targetValue = 0.85f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 1600, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse
-            ),
-            label = "mark_btn_rim_alpha"
-        )
-        pulse
-    } else {
-        0f
+    LaunchedEffect(confirmNodTrigger, reducedMotion) {
+        if (confirmNodTrigger <= 0) return@LaunchedEffect
+        if (reducedMotion) {
+            nodDipFraction.snapTo(0f)
+            nodSquashY.snapTo(1f)
+            return@LaunchedEffect
+        }
+        val dipJob = launch {
+            nodDipFraction.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 80, easing = FastOutSlowInEasing)
+            )
+            nodDipFraction.animateTo(
+                targetValue = 0f,
+                animationSpec = MarkMotionTokens.MechanicalNodSpring
+            )
+        }
+        val squashJob = launch {
+            nodSquashY.animateTo(
+                targetValue = 0.968f,
+                animationSpec = tween(durationMillis = 80, easing = FastOutSlowInEasing)
+            )
+            nodSquashY.animateTo(
+                targetValue = 1f,
+                animationSpec = MarkMotionTokens.MechanicalNodSpring
+            )
+        }
+        dipJob.join()
+        squashJob.join()
     }
 
-    val containerBg = when {
-        isDrawerOpen && colors.isDark -> accentColor.copy(alpha = 0.24f)
-        isDrawerOpen && !colors.isDark -> colors.activePillBg
-        colors.isDark -> colors.drawerSurface.copy(alpha = 0.90f)
-        else -> colors.activePillBg
-    }
-    val iconTint = when {
-        isDrawerOpen && colors.isDark -> accentColor
-        colors.isDark -> colors.inkPrimary
-        else -> colors.activePillInk
-    }
-    val borderColor = when {
-        isDrawerOpen -> accentColor.copy(alpha = 0.85f)
-        colors.isDark -> accentColor.copy(alpha = 0.58f)
-        else -> colors.borderStrong
+    LaunchedEffect(isThinking, reducedMotion) {
+        if (!isThinking || reducedMotion) {
+            if (reducedMotion) {
+                turretScanFraction.snapTo(0f)
+            } else {
+                turretScanFraction.animateTo(
+                    targetValue = 0f,
+                    animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing)
+                )
+            }
+            return@LaunchedEffect
+        }
+        // Crisp horizontal mechanical turret scan (left lock -> right lock -> center dwell)
+        var step = 0
+        while (true) {
+            val target = MarkLogoMotion.computeTurretScanOffset(step, reducedMotion = false)
+            val durationMs = when (step % 3) {
+                0 -> 220
+                1 -> 320
+                else -> 220
+            }
+            val dwellMs = when (step % 3) {
+                0 -> 180L
+                1 -> 180L
+                else -> 240L
+            }
+            turretScanFraction.animateTo(
+                targetValue = target,
+                animationSpec = tween(durationMillis = durationMs, easing = FastOutSlowInEasing)
+            )
+            delay(dwellMs)
+            step++
+        }
     }
 
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
-            .size(40.dp)
-            .tactilePressScale(pressedScale = 0.95f, interactionSource = interactionSource)
-            .drawBehind {
-                if (breathingAlpha > 0.01f) {
-                    drawCircle(
-                        color = accentColor.copy(alpha = breathingAlpha * 0.42f),
-                        radius = (size.minDimension / 2f) + 3.5.dp.toPx(),
-                        style = Stroke(width = 2.dp.toPx())
-                    )
-                }
-            }
             .semantics {
-                contentDescription = "Talk to Mark"
-                role = Role.Button
+                this.contentDescription = contentDescription
+                role = Role.Image
+            }
+            .graphicsLayer {
+                // Stationary neck bearing — only the single confirmation nod moves vertically
+                transformOrigin = TransformOrigin(0.5f, 1f)
+                translationY = nodDipFraction.value * 3.5.dp.toPx()
+                scaleY = nodSquashY.value
             }
             .clip(CircleShape)
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                onClick = onClick
+            .background(MarkBrandPalette.ChassisBlack)
+            .markMeniscusBorder(
+                shape = CircleShape,
+                borderWidth = if (isThinking) 1.5.dp else 1.25.dp,
+                accentBorderColor = if (isThinking) MarkBrandPalette.LensCyan else MarkBrandPalette.BrandOrange
             )
     ) {
-        Surface(
-            color = containerBg,
-            shape = CircleShape,
-            border = BorderStroke(if (isDrawerOpen) 1.5.dp else 1.dp, borderColor),
-            shadowElevation = if (colors.isDark) 0.dp else 3.dp,
+        Image(
+            painter = painterResource(id = R.drawable.mark_main_icon),
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
             modifier = Modifier
                 .fillMaxSize()
+                .clip(CircleShape)
                 .graphicsLayer {
-                    alpha = if (isDrawerOpen) 1f else 0.96f
+                    // Slight overscan keeps edges clean inside the circle during horizontal turret scan
+                    val zoom = if (isThinking && !reducedMotion) 1.14f else 1.08f
+                    scaleX = zoom
+                    scaleY = zoom
+                    translationX = if (isThinking && !reducedMotion) {
+                        turretScanFraction.value * (size.width * 0.045f)
+                    } else 0f
                 }
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                MarkLogoIcon(
-                    tint = iconTint,
-                    modifier = Modifier.size(22.dp)
+        )
+
+        if (isThinking) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val w = size.width
+                val h = size.height
+                val scanOffset = if (reducedMotion) 0f else turretScanFraction.value
+                val reticleCenter = Offset(
+                    x = w * (0.50f + scanOffset * 0.14f),
+                    y = h * 0.38f
+                )
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            MarkBrandPalette.LensCyan.copy(alpha = 0.50f),
+                            MarkBrandPalette.LensNavy.copy(alpha = 0.22f),
+                            Color.Transparent
+                        ),
+                        center = reticleCenter,
+                        radius = minOf(w, h) * 0.24f
+                    ),
+                    radius = minOf(w, h) * 0.24f,
+                    center = reticleCenter
+                )
+                drawCircle(
+                    color = MarkBrandPalette.LensCyan.copy(alpha = 0.90f),
+                    radius = minOf(w, h) * 0.055f,
+                    center = reticleCenter,
+                    style = Stroke(width = (minOf(w, h) * 0.022f).coerceAtLeast(1.2f))
                 )
             }
         }
+    }
+}
+
+/**
+ * Multi-state astromech turret glyph derived from `mark_glyph_icon.jpeg` with transparent knockouts.
+ * Defaults to [MarkGlyphStyle.OUTLINE] for crisp buttons and chrome across Dark and Light themes.
+ * Switch to [MarkGlyphStyle.SILHOUETTE] for selected chrome or [MarkGlyphStyle.ILLUMINATED] /
+ * `isActive = true` to light up Mark's optical aperture in Deep Navy + Cyan while messaging.
+ */
+@Composable
+fun MarkGlyphIcon(
+    tint: Color = MarkBrandPalette.BrandOrange,
+    modifier: Modifier = Modifier,
+    style: MarkGlyphStyle = MarkGlyphStyle.OUTLINE,
+    isActive: Boolean = false,
+    isThinking: Boolean = false
+) {
+    val illuminated = style == MarkGlyphStyle.ILLUMINATED || isActive || isThinking
+    if (illuminated) {
+        val reducedMotion = rememberReducedMotionEnabled()
+        val glowAlpha = if ((isActive || isThinking) && !reducedMotion) {
+            val transition = rememberInfiniteTransition(label = "mark_glyph_lens_glow")
+            transition.animateFloat(
+                initialValue = 0.68f,
+                targetValue = 1.0f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 650, easing = FastOutSlowInEasing),
+                    repeatMode = RepeatMode.Reverse
+                ),
+                label = "mark_glyph_glow_alpha"
+            ).value
+        } else {
+            0.92f
+        }
+        val lensScan = remember { Animatable(0f) }
+        LaunchedEffect(isThinking, reducedMotion) {
+            if (!isThinking || reducedMotion) {
+                lensScan.snapTo(0f)
+                return@LaunchedEffect
+            }
+            var step = 0
+            while (true) {
+                val target = MarkLogoMotion.computeTurretScanOffset(step, reducedMotion = false)
+                lensScan.animateTo(
+                    targetValue = target,
+                    animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing)
+                )
+                delay(180L)
+                step++
+            }
+        }
+
+        Box(modifier = modifier, contentAlignment = Alignment.Center) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val w = size.width
+                val h = size.height
+                val s = minOf(w, h)
+                val scanX = if (isThinking && !reducedMotion) lensScan.value * (w * 0.085f) else 0f
+                val lensCenter = Offset(w * 0.502f + scanX, h * 0.368f)
+
+                // Soft optical glow halo (Cyan core + subtle Burnt Orange warmth)
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            MarkBrandPalette.LensCyan.copy(alpha = 0.44f * glowAlpha),
+                            MarkBrandPalette.BrandOrangeBright.copy(alpha = 0.16f * glowAlpha),
+                            Color.Transparent
+                        ),
+                        center = lensCenter,
+                        radius = s * 0.34f
+                    ),
+                    radius = s * 0.34f,
+                    center = lensCenter
+                )
+
+                // Deep Optical Navy filled aperture disc
+                drawCircle(
+                    color = MarkBrandPalette.LensNavy,
+                    radius = s * 0.082f,
+                    center = lensCenter
+                )
+
+                // Crisp Cyan glowing lens rim
+                drawCircle(
+                    color = MarkBrandPalette.LensCyan.copy(alpha = 0.92f * glowAlpha),
+                    radius = s * 0.072f,
+                    center = lensCenter,
+                    style = Stroke(width = (s * 0.024f).coerceAtLeast(1f))
+                )
+
+                // Upper-left & lower-right specular cyan catchlights
+                drawCircle(
+                    color = MarkBrandPalette.LensCyan.copy(alpha = glowAlpha),
+                    radius = (s * 0.021f).coerceAtLeast(0.8f),
+                    center = Offset(w * 0.478f + scanX, h * 0.347f)
+                )
+                drawCircle(
+                    color = Color.White.copy(alpha = 0.92f * glowAlpha),
+                    radius = (s * 0.014f).coerceAtLeast(0.6f),
+                    center = Offset(w * 0.534f + scanX, h * 0.400f)
+                )
+            }
+            Icon(
+                imageVector = MarkIcons.MarkOutline,
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    } else if (style == MarkGlyphStyle.SILHOUETTE) {
+        Icon(
+            imageVector = MarkIcons.MarkSilhouette,
+            contentDescription = null,
+            tint = tint,
+            modifier = modifier
+        )
+    } else {
+        Icon(
+            imageVector = MarkIcons.MarkOutline,
+            contentDescription = null,
+            tint = tint,
+            modifier = modifier
+        )
+    }
+}
+
+/**
+ * Compact circular chat avatar showcasing Mark's outline glyph when idle,
+ * and lighting up its optical sensor in Deep Navy + Cyan when [isIlluminated] or [isThinking] is true.
+ */
+@Composable
+fun MarkCompactAvatar(
+    modifier: Modifier = Modifier,
+    sizeDp: Dp = 28.dp,
+    isIlluminated: Boolean = false,
+    isThinking: Boolean = false
+) {
+    val colors = LocalMarkColors.current
+    val active = isIlluminated || isThinking
+    val bgColor = when {
+        active && colors.isDark -> MarkBrandPalette.ChassisBlack
+        active -> MarkBrandPalette.LensNavy.copy(alpha = 0.12f)
+        colors.isDark -> MarkBrandPalette.ChassisBlack
+        else -> colors.glassCardElevated
+    }
+    val borderAccent = if (active) MarkBrandPalette.LensCyan else MarkBrandPalette.BrandOrange
+    val glyphTint = if (active || colors.isDark) {
+        MarkBrandPalette.BrandOrangeBright
+    } else {
+        MarkBrandPalette.BrandOrange
+    }
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .size(sizeDp)
+            .clip(CircleShape)
+            .background(bgColor)
+            .markMeniscusBorder(
+                shape = CircleShape,
+                borderWidth = if (active) 1.25.dp else 1.dp,
+                accentBorderColor = borderAccent
+            )
+    ) {
+        MarkGlyphIcon(
+            tint = glyphTint,
+            style = if (active) MarkGlyphStyle.ILLUMINATED else MarkGlyphStyle.OUTLINE,
+            isActive = active,
+            isThinking = isThinking,
+            modifier = Modifier.size(sizeDp * if (active) 0.68f else 0.66f)
+        )
     }
 }

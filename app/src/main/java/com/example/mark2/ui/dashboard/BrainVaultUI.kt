@@ -7,8 +7,6 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import android.print.PrintAttributes
 import android.print.PrintManager
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
@@ -17,10 +15,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.Crossfade
-import androidx.compose.animation.ExperimentalSharedTransitionApi
-import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -60,23 +55,26 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -88,6 +86,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -114,6 +113,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
@@ -122,29 +122,51 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import com.example.mark2.core.MarkConfig
+import com.example.mark2.data.ChoreItem
+import com.example.mark2.data.ChoreRecurrencePreset
+import com.example.mark2.data.DeskMetadataCodec
+import com.example.mark2.data.EffortWeightCodec
+import com.example.mark2.data.MarkdownChecklistEntry
 import com.example.mark2.data.PrepArtifact
+import com.example.mark2.data.VaultChecklistDocument
 import com.example.mark2.data.VaultFileStore
+import com.example.mark2.data.VaultMarkdownListCodec
 import com.example.mark2.data.VaultRepository
 import com.example.mark2.data.synapse.SearchResult
 import com.example.mark2.data.synapse.SynapseDatabase
 import com.example.mark2.data.synapse.VectorSearch
 import com.example.mark2.domain.MarkStation
 import com.example.mark2.llm.LlmEngine
+import com.example.mark2.ui.components.MarkContinuousWeightSlider
+import com.example.mark2.ui.components.MarkGlassCard
+import com.example.mark2.ui.components.MarkGlassDialog
+import com.example.mark2.ui.theme.LocalHazeState
 import com.example.mark2.ui.theme.LocalMarkColors
+import com.example.mark2.ui.theme.MarkBrandPalette
 import com.example.mark2.ui.theme.MarkColors
+import com.example.mark2.ui.theme.MarkHazeLayers
+import com.example.mark2.ui.theme.MarkIcons
 import com.example.mark2.ui.theme.MarkMotionTokens
 import com.example.mark2.ui.theme.markBlur
-import com.example.mark2.ui.theme.markGlass
+import com.example.mark2.ui.theme.rememberReducedMotionEnabled
 import com.example.mark2.ui.theme.tactilePressScale
+import dev.chrisbanes.haze.hazeSource
 import com.example.mark2.ui.vault.VaultGlyphs.drawHubStarGlyph
 import com.example.mark2.ui.vault.VaultGlyphs.drawNoteWaypointGlyph
 import com.example.mark2.ui.vault.VaultGlyphs.drawOrbitSatelliteGlyph
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayInputStream
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
 import java.util.Locale
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.sin
@@ -158,41 +180,175 @@ private enum class NoteOpenOrigin {
 
 private val VAULT_ROOT_VISIBLE_EXTENSIONS = setOf("md", "json", "txt", "jsonl")
 private val VAULT_SUBFOLDER_VISIBLE_EXTENSIONS = setOf("md", "json", "txt", "jsonl", "html", "htm")
+private val LIBRARY_NOTE_EXTENSIONS = setOf("md", "txt")
+private val HIDDEN_LIBRARY_FOLDERS = setOf(
+    "10_system",
+    "01_system",
+    "sessions",
+    "models",
+    "99_archive",
+    ".artifacts",
+    "chat_attachments",
+    "chat-attachments",
+    "chat attachments",
+    "mark-ui",
+    "mark_ui",
+    "mark ui",
+    "shared_exports",
+    "model_fingerprints",
+    "models_runtime_cache",
+    "legacy_cleanup",
+    "undo",
+    "synapse",
+    ".obsidian",
+    ".trash"
+)
 
-@OptIn(ExperimentalSharedTransitionApi::class)
+internal fun isHiddenConsumerLibraryFolder(folderName: String): Boolean {
+    val clean = folderName.trim().lowercase(Locale.US)
+    return clean.isEmpty() ||
+        clean.startsWith(".") ||
+        clean.startsWith("_") ||
+        clean in HIDDEN_LIBRARY_FOLDERS
+}
+
+internal fun isSystemHiddenLibraryFile(file: File): Boolean {
+    val name = file.name
+    if (name.startsWith(".") || VaultFileStore.isIgnoredSyncFile(file)) return true
+    if (name.equals(MarkConfig.SOUL_FILE.name, ignoreCase = true) ||
+        name.equals(MarkConfig.USER_INFO_FILE.name, ignoreCase = true) ||
+        name.equals(MarkConfig.PREFERENCES_FILE.name, ignoreCase = true)
+    ) {
+        return true
+    }
+    val ext = file.extension.lowercase(Locale.US)
+    return ext == "json" || ext == "jsonl"
+}
+
+internal fun formatLibraryNoteTitle(file: File): String = when (file.name.lowercase(Locale.US)) {
+    "grocery_list.md" -> "Grocery List"
+    "meal_plan.md" -> "Meal Plan"
+    "household_inventory.md" -> "Pantry & Home"
+    "work_schedule.md" -> "Daily Schedule"
+    "athletics_log.md" -> "Fitness Log"
+    else -> file.nameWithoutExtension
+        .replace('_', ' ')
+        .replace('-', ' ')
+        .replace(Regex("""\s{2,}"""), " ")
+        .trim()
+        .ifBlank { file.nameWithoutExtension }
+}
+
+internal fun folderFriendlyLabel(folderName: String): String = when (folderName.lowercase(Locale.US)) {
+    "00_inbox" -> "Inbox"
+    "01_weekend_action" -> "Weekend"
+    "02_ideas_goals_projects" -> "Ideas & Projects"
+    "03_life_admin" -> "Life & Admin"
+    "04_library" -> "Reading & Recipes"
+    "05_work" -> "Work"
+    else -> folderName
+        .replace(Regex("""^\d+_"""), "")
+        .replace('_', ' ')
+        .trim()
+        .ifBlank { folderName }
+}
+
+private data class LibraryNoteEntry(
+    val file: File,
+    val title: String,
+    val category: String,
+    val preview: String,
+    val lastModifiedMs: Long
+)
+
+private fun extractPlainPreview(rawText: String): String =
+    DeskMetadataCodec.stripFrontmatter(rawText).lineSequence()
+        .map { it.trim() }
+        .filter { it.isNotBlank() && !it.startsWith("#") && !it.startsWith("<!--") && it != "---" }
+        .map { line ->
+            line.removePrefix("- [ ] ")
+                .removePrefix("- [x] ")
+                .removePrefix("- [X] ")
+                .removePrefix("- ")
+                .removePrefix("* ")
+                .replace("**", "")
+                .replace("__", "")
+                .replace("`", "")
+                .trim()
+        }
+        .filter { it.isNotBlank() }
+        .take(2)
+        .joinToString(" · ")
+        .take(120)
+
+private fun formatRelativeNoteDate(lastModifiedMs: Long): String {
+    if (lastModifiedMs <= 0L) return ""
+    val nowCal = Calendar.getInstance()
+    val fileCal = Calendar.getInstance().apply { timeInMillis = lastModifiedMs }
+    return when {
+        nowCal.get(Calendar.YEAR) == fileCal.get(Calendar.YEAR) &&
+            nowCal.get(Calendar.DAY_OF_YEAR) == fileCal.get(Calendar.DAY_OF_YEAR) -> "Today"
+        nowCal.get(Calendar.YEAR) == fileCal.get(Calendar.YEAR) &&
+            nowCal.get(Calendar.DAY_OF_YEAR) - fileCal.get(Calendar.DAY_OF_YEAR) == 1 -> "Yesterday"
+        else -> SimpleDateFormat("MMM d", Locale.US).format(Date(lastModifiedMs))
+    }
+}
+
+private fun normalizeLibraryTab(raw: String): String = when (raw.lowercase(Locale.US)) {
+    "lists" -> "Lists"
+    "folders", "notes" -> "Notes"
+    "nodes", "connections" -> "Nodes"
+    else -> "Lists"
+}
+
 @Composable
 fun BrainVaultUI(
     context: Context,
     repository: VaultRepository,
-    onLaunchArtifact: (PrepArtifact) -> Unit,
-    onEditArtifact: (PrepArtifact) -> Unit,
     onDismiss: () -> Unit,
     onOpenStationChat: (MarkStation) -> Unit = {},
-    sharedTransitionScope: SharedTransitionScope? = null,
-    animatedVisibilityScope: AnimatedVisibilityScope? = null,
     isActive: Boolean = true,
     initialFile: File? = null,
-    initialTab: String = "Nodes",
+    initialTab: String = "Lists",
+    initialExpandedListPath: String? = null,
+    onExpandedListConsumed: () -> Unit = {},
+    embeddedInTab: Boolean = false,
+    enabledAddOnPacks: List<LibraryAddOnPack> = emptyList(),
+    onOpenAddOnPack: (LibraryAddOnPack) -> Unit = {},
+    onOpenSettings: () -> Unit = {},
     onHorizonDragDelta: (Float) -> Unit = {},
     onHorizonDragEnd: (Float) -> Unit = {}
 ) {
     val colors = LocalMarkColors.current
     var selectedTab by remember(initialFile, initialTab) {
-        mutableStateOf(if (initialFile != null) "Folders" else initialTab)
+        mutableStateOf(if (initialFile != null) "Notes" else normalizeLibraryTab(initialTab))
     }
     var activeEditorFile by remember(initialFile) { mutableStateOf(initialFile) }
     var noteOrigin by remember(initialFile) {
         mutableStateOf(if (initialFile != null) NoteOpenOrigin.EXTERNAL_PANE else NoteOpenOrigin.FILES_VIEW)
     }
     var fileNavStack by remember(initialFile) { mutableStateOf<List<File>>(emptyList()) }
+    var showNewNoteDialog by remember { mutableStateOf(false) }
+    var showNewListDialog by remember { mutableStateOf(false) }
+    var expandedListPath by remember { mutableStateOf<String?>(null) }
+    var libraryRefreshNonce by remember { mutableIntStateOf(0) }
     val recentMutations by repository.recentMutations.collectAsState()
-    val tabs = listOf("Folders", "Nodes", "Artifacts")
+    val tabs = remember { listOf("Lists", "Notes", "Nodes") }
+
+    LaunchedEffect(initialExpandedListPath) {
+        if (!initialExpandedListPath.isNullOrBlank()) {
+            selectedTab = "Lists"
+            activeEditorFile = null
+            expandedListPath = initialExpandedListPath
+            onExpandedListConsumed()
+        }
+    }
 
     fun openNoteFromOrigin(file: File, origin: NoteOpenOrigin) {
         noteOrigin = origin
         fileNavStack = emptyList()
         activeEditorFile = file
-        selectedTab = "Folders"
+        selectedTab = "Notes"
     }
 
     fun openWikiLinkNote(linkedFile: File) {
@@ -219,7 +375,7 @@ fun BrainVaultUI(
             }
             NoteOpenOrigin.EXTERNAL_PANE -> {
                 activeEditorFile = null
-                onDismiss()
+                if (!embeddedInTab) onDismiss()
             }
         }
     }
@@ -228,60 +384,93 @@ fun BrainVaultUI(
         handleNoteBack()
     }
 
-    // Transparent root over the shared sky backdrop (no opaque black cover)
-    Box(modifier = Modifier.fillMaxSize()) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-        ) {
-            // Frosted Top Toolbar
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .markBlur(
-                        tintColor = colors.drawerBg,
-                        blurRadiusDp = 22.dp,
-                        tintAlpha = if (colors.isDark) 0.54f else 0.74f,
-                        cornerRadius = 0.dp
-                    )
-                    .padding(start = 12.dp, end = 60.dp, top = 10.dp, bottom = 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .horizontalScroll(rememberScrollState())
+    if (showNewNoteDialog) {
+        var noteTitle by remember { mutableStateOf("") }
+        var noteBody by remember { mutableStateOf("") }
+        var selectedFolder by remember { mutableStateOf("00_Inbox") }
+        val categoryChoices = remember {
+            listOf("00_Inbox") + MarkConfig.NOTE_CAPTURE_FOLDERS
+        }
+        MarkGlassDialog(
+            onDismissRequest = { showNewNoteDialog = false },
+            cornerRadius = 22.dp,
+            title = {
+                Text("New Note", color = colors.inkPrimary, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
+            },
+            actions = {
+                TextButton(onClick = { showNewNoteDialog = false }) {
+                    Text("Cancel", color = colors.inkMuted)
+                }
+                TextButton(
+                    onClick = {
+                        val cleanTitle = noteTitle.trim()
+                        val cleanBody = noteBody.trim()
+                        val ok = repository.saveCapture(
+                            content = cleanBody.ifBlank { cleanTitle.ifBlank { "Untitled Note" } },
+                            subfolder = selectedFolder,
+                            title = cleanTitle.ifBlank { "Note ${SimpleDateFormat("MMM d", Locale.US).format(Date())}" }
+                        )
+                        if (ok) {
+                            repository.recordFileMutation("$selectedFolder/${cleanTitle.ifBlank { "note" }}.md")
+                            libraryRefreshNonce++
+                            Toast.makeText(
+                                context,
+                                "Saved to ${folderFriendlyLabel(selectedFolder)}",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        showNewNoteDialog = false
+                    }
                 ) {
-                    tabs.forEach { tab ->
-                        val isSelected = selectedTab == tab
+                    Text("Save Note", color = MarkBrandPalette.BrandOrange, fontWeight = FontWeight.Bold)
+                }
+            }
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = noteTitle,
+                    onValueChange = { noteTitle = it },
+                    label = { Text("Title") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = noteBody,
+                    onValueChange = { noteBody = it },
+                    label = { Text("Write your note...") },
+                    minLines = 3,
+                    maxLines = 6,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    text = "CATEGORY",
+                    color = colors.inkMuted,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 1.sp
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    categoryChoices.forEach { folderKey ->
+                        val isChosen = selectedFolder == folderKey
                         Surface(
-                            color = if (isSelected) colors.activePillBg else colors.inactivePillBg,
+                            color = if (isChosen) MarkBrandPalette.BrandOrange else colors.glassRow,
                             shape = RoundedCornerShape(50),
                             border = BorderStroke(
                                 1.dp,
-                                if (isSelected) colors.activePillBg else colors.borderSubtle
+                                if (isChosen) MarkBrandPalette.BrandOrange else colors.borderSubtle
                             ),
                             modifier = Modifier
                                 .tactilePressScale()
-                                .clickable {
-                                    if (tab != "Folders") {
-                                        activeEditorFile = null
-                                        fileNavStack = emptyList()
-                                    }
-                                    selectedTab = tab
-                                }
+                                .clickable { selectedFolder = folderKey }
                         ) {
                             Text(
-                                text = when (tab) {
-                                    "Folders" -> "📁 Files"
-                                    "Nodes" -> "✦ Sky Graph"
-                                    else -> "📦 Artifacts"
-                                },
-                                color = if (isSelected) colors.activePillInk else colors.inactivePillInk,
+                                text = folderFriendlyLabel(folderKey),
+                                color = if (isChosen) Color.White else colors.inkPrimary,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
@@ -291,38 +480,203 @@ fun BrainVaultUI(
                         }
                     }
                 }
+            }
+        }
+    }
 
-                Spacer(modifier = Modifier.width(6.dp))
+    if (showNewListDialog) {
+        CreateVaultListDialog(
+            onDismiss = { showNewListDialog = false },
+            onConfirm = { listTitle, groups ->
+                val created = repository.createVaultList(listTitle, groups)
+                if (created != null) {
+                    selectedTab = "Lists"
+                    expandedListPath = created.absolutePath
+                    libraryRefreshNonce++
+                    Toast.makeText(context, "Created list: $listTitle", Toast.LENGTH_SHORT).show()
+                }
+                showNewListDialog = false
+            }
+        )
+    }
 
-                Surface(
-                    color = colors.inactivePillBg,
-                    shape = RoundedCornerShape(50),
-                    border = BorderStroke(1.dp, colors.borderStrong),
+    // Transparent root over the shared sky backdrop
+    Box(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(if (embeddedInTab) Modifier else Modifier.statusBarsPadding().navigationBarsPadding())
+        ) {
+            // Clean Library Header Toolbar
+            if (activeEditorFile == null) {
+                Row(
                     modifier = Modifier
-                        .tactilePressScale()
-                        .clickable { onDismiss() }
+                        .fillMaxWidth()
+                        .padding(
+                            start = 14.dp,
+                            end = if (embeddedInTab) 14.dp else 60.dp,
+                            top = 8.dp,
+                            bottom = 8.dp
+                        ),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "⌄ Return",
-                        color = colors.inkPrimary,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState())
+                    ) {
+                        tabs.forEach { tab ->
+                            val isSelected = selectedTab == tab
+                            Surface(
+                                color = if (isSelected) colors.activePillBg else Color.Transparent,
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isSelected) colors.activePillBg else colors.borderSubtle
+                                ),
+                                modifier = Modifier
+                                    .then(
+                                        if (!isSelected) {
+                                            Modifier.markBlur(
+                                                tintColor = colors.glassCard,
+                                                blurRadiusDp = 14.dp,
+                                                tintAlpha = if (colors.isDark) 0.50f else 0.72f,
+                                                cornerRadius = 50.dp
+                                            )
+                                        } else Modifier
+                                    )
+                                    .tactilePressScale()
+                                    .clickable {
+                                        if (tab != "Notes") {
+                                            activeEditorFile = null
+                                            fileNavStack = emptyList()
+                                        }
+                                        selectedTab = tab
+                                    }
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = when (tab) {
+                                            "Lists" -> MarkIcons.ListCheck
+                                            "Notes" -> MarkIcons.Library
+                                            else -> MarkIcons.Spark
+                                        },
+                                        contentDescription = null,
+                                        tint = if (isSelected) colors.activePillInk else colors.inactivePillInk,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Text(
+                                        text = when (tab) {
+                                            "Lists" -> "Lists"
+                                            "Notes" -> "Notes"
+                                            else -> "Connections"
+                                        },
+                                        color = if (isSelected) colors.activePillInk else colors.inactivePillInk,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.width(8.dp))
+
+                    if (embeddedInTab) {
+                        Surface(
+                            color = MarkBrandPalette.BrandOrange,
+                            shape = RoundedCornerShape(50),
+                            modifier = Modifier
+                                .tactilePressScale()
+                                .semantics {
+                                    contentDescription = if (selectedTab == "Lists") "New List" else "New Note"
+                                    role = Role.Button
+                                }
+                                .clickable {
+                                    if (selectedTab == "Lists") showNewListDialog = true
+                                    else showNewNoteDialog = true
+                                }
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
+                            ) {
+                                Icon(
+                                    imageVector = MarkIcons.Plus,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = "New",
+                                    color = Color.White,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    } else {
+                        Surface(
+                            color = colors.inactivePillBg,
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, colors.borderStrong),
+                            modifier = Modifier
+                                .tactilePressScale()
+                                .clickable { onDismiss() }
+                        ) {
+                            Text(
+                                text = "Done",
+                                color = colors.inkPrimary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
                 }
             }
-
-            HorizontalDivider(color = colors.borderSubtle, thickness = 1.dp)
 
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 Crossfade(targetState = selectedTab, label = "vault_tab_anim") { tab ->
                     when (tab) {
-                        "Folders" -> FoldersView(
+                        "Lists" -> LibraryListsView(
+                            repository = repository,
+                            recentMutations = recentMutations,
+                            refreshNonce = libraryRefreshNonce,
+                            enabledAddOnPacks = enabledAddOnPacks,
+                            expandedListPath = expandedListPath,
+                            onExpandedListChange = { expandedListPath = it },
+                            onOpenAddOnPack = onOpenAddOnPack,
+                            onOpenSettings = onOpenSettings,
+                            onRequestNewList = { showNewListDialog = true },
+                            onOpenListAsNote = { file ->
+                                openNoteFromOrigin(file, NoteOpenOrigin.FILES_VIEW)
+                            },
+                            onRefresh = { libraryRefreshNonce++ }
+                        )
+                        "Notes", "Folders" -> LibraryNotesAndListsView(
                             repository = repository,
                             selectedFile = activeEditorFile,
                             recentMutations = recentMutations,
+                            refreshNonce = libraryRefreshNonce,
+                            enabledAddOnPacks = enabledAddOnPacks,
+                            onOpenAddOnPack = onOpenAddOnPack,
+                            onOpenSettings = onOpenSettings,
+                            onRequestNewNote = { showNewNoteDialog = true },
+                            onRefresh = { libraryRefreshNonce++ },
                             onSelectFile = { file ->
                                 if (file != null) {
                                     openNoteFromOrigin(file, NoteOpenOrigin.FILES_VIEW)
@@ -343,51 +697,40 @@ fun BrainVaultUI(
                                 openNoteFromOrigin(file, NoteOpenOrigin.SKY_GRAPH)
                             }
                         )
-                        "Artifacts" -> ArtifactsView(
-                            repository = repository,
-                            onLaunchArtifact = onLaunchArtifact,
-                            onEditArtifact = onEditArtifact,
-                            sharedTransitionScope = sharedTransitionScope,
-                            animatedVisibilityScope = animatedVisibilityScope
-                        )
                     }
                 }
             }
 
-            // Subtle Horizon Swipe-Up Handle to tilt head back down to Workspaces
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(
-                                Color.Transparent,
-                                colors.drawerBg.copy(alpha = if (colors.isDark) 0.56f else 0.72f)
+            if (!embeddedInTab) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.Transparent,
+                                    colors.drawerBg.copy(alpha = if (colors.isDark) 0.56f else 0.72f)
+                                )
                             )
                         )
-                    )
-                    .pointerInput(Unit) {
-                        var lastDelta = 0f
-                        detectVerticalDragGestures(
-                            onDragStart = { lastDelta = 0f },
-                            onVerticalDrag = { _, dragAmount ->
-                                lastDelta = dragAmount
-                                onHorizonDragDelta(dragAmount)
-                            },
-                            onDragEnd = { onHorizonDragEnd(lastDelta) },
-                            onDragCancel = { onHorizonDragEnd(lastDelta) }
-                        )
-                    }
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) { onDismiss() }
-                    .padding(top = 6.dp, bottom = 8.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                        .pointerInput(Unit) {
+                            var lastDelta = 0f
+                            detectVerticalDragGestures(
+                                onDragStart = { lastDelta = 0f },
+                                onVerticalDrag = { _, dragAmount ->
+                                    lastDelta = dragAmount
+                                    onHorizonDragDelta(dragAmount)
+                                },
+                                onDragEnd = { onHorizonDragEnd(lastDelta) },
+                                onDragCancel = { onHorizonDragEnd(lastDelta) }
+                            )
+                        }
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) { onDismiss() }
+                        .padding(top = 6.dp, bottom = 8.dp),
+                    contentAlignment = Alignment.Center
                 ) {
                     Box(
                         modifier = Modifier
@@ -396,13 +739,6 @@ fun BrainVaultUI(
                             .clip(RoundedCornerShape(50))
                             .background(colors.inkMuted.copy(alpha = 0.55f))
                     )
-                    Text(
-                        text = "⌃ Swipe up to Workspaces",
-                        color = colors.inkMuted,
-                        fontSize = 9.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = 0.4.sp
-                    )
                 }
             }
         }
@@ -410,21 +746,26 @@ fun BrainVaultUI(
 }
 
 @Composable
-fun FoldersView(
+private fun LibraryNotesAndListsView(
     repository: VaultRepository,
     selectedFile: File?,
-    recentMutations: Map<String, Long> = emptyMap(),
+    recentMutations: Map<String, Long>,
+    refreshNonce: Int,
+    enabledAddOnPacks: List<LibraryAddOnPack>,
+    onOpenAddOnPack: (LibraryAddOnPack) -> Unit,
+    onOpenSettings: () -> Unit,
+    onRequestNewNote: () -> Unit,
+    onRefresh: () -> Unit,
     onSelectFile: (File?) -> Unit,
-    onBackFromEditor: () -> Unit = { onSelectFile(null) },
-    onOpenWikiLink: (File) -> Unit = { onSelectFile(it) }
+    onBackFromEditor: () -> Unit,
+    onOpenWikiLink: (File) -> Unit
 ) {
     val colors = LocalMarkColors.current
+    val hazeState = LocalHazeState.current
     val context = LocalContext.current
     val syncConflicts by repository.syncConflicts.collectAsState()
-    val memoryConflicts by repository.memoryConflicts.collectAsState()
-    var hygieneRefreshNonce by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(recentMutations, hygieneRefreshNonce) {
+    LaunchedEffect(recentMutations, refreshNonce) {
         withContext(Dispatchers.IO) { repository.refreshSyncConflicts() }
     }
 
@@ -439,7 +780,7 @@ fun FoldersView(
                     .togetherWith(slideOutHorizontally(tween(MarkMotionTokens.EXIT_MS)) { fullWidth -> fullWidth } + fadeOut(tween(140)))
             }
         },
-        label = "obsidian_folder_editor_push"
+        label = "library_note_editor_push"
     ) { activeFile ->
         if (activeFile != null) {
             ObsidianMarkdownEditorView(
@@ -448,715 +789,1738 @@ fun FoldersView(
                 onOpenWikiLink = onOpenWikiLink
             )
         } else {
-            val anchorNames = remember {
-                setOf("mark_soul.md", "preferences.md", "user_information.md")
-            }
-            var rootAllFiles by remember { mutableStateOf<List<File>>(emptyList()) }
-            var folders by remember { mutableStateOf<List<File>>(emptyList()) }
-            LaunchedEffect(recentMutations, hygieneRefreshNonce) {
-                val (loadedFiles, loadedFolders) = withContext(Dispatchers.IO) {
-                    val rootEntries = MarkConfig.VAULT_ROOT.listFiles().orEmpty()
-                    val visibleFiles = rootEntries
-                        .filter { f ->
-                            f.isFile &&
-                                !f.name.startsWith(".") &&
-                                f.extension.lowercase(Locale.US) in VAULT_ROOT_VISIBLE_EXTENSIONS
-                        }
-                        .sortedWith(
-                            compareByDescending<File> { it.name.lowercase(Locale.US) in anchorNames }
-                                .thenBy { it.name.lowercase(Locale.US) }
-                        )
-                    val visibleFolders = rootEntries
-                        .filter { it.isDirectory && !it.name.startsWith(".") }
-                        .sortedBy { it.name.lowercase(Locale.US) }
-                    visibleFiles to visibleFolders
-                }
-                rootAllFiles = loadedFiles
-                folders = loadedFolders
-            }
-            val rootCoreMarkdownFiles = remember(rootAllFiles) {
-                rootAllFiles.filter { it.extension.equals("md", ignoreCase = true) }
-            }
-            val rootTelemetryFiles = remember(rootAllFiles) {
-                rootAllFiles.filterNot { it.extension.equals("md", ignoreCase = true) }
-            }
-            var rootCoreExpanded by remember { mutableStateOf(true) }
-            var rootTelemetryExpanded by remember { mutableStateOf(false) }
+            var searchQuery by remember { mutableStateOf("") }
+            var selectedCategory by remember { mutableStateOf("All") }
+            var allEntries by remember { mutableStateOf<List<LibraryNoteEntry>>(emptyList()) }
 
-            var showQuickNoteDialog by remember { mutableStateOf(false) }
-
-            if (showQuickNoteDialog) {
-                var qTitle by remember { mutableStateOf("") }
-                var qBody by remember { mutableStateOf("") }
-                AlertDialog(
-                    onDismissRequest = { showQuickNoteDialog = false },
-                    containerColor = colors.modalBg,
-                    titleContentColor = colors.inkPrimary,
-                    textContentColor = colors.inkSecondary,
-                    title = { Text("Quick Note · 1-Tap Folder", fontWeight = FontWeight.Bold) },
-                    text = {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedTextField(
-                                value = qTitle,
-                                onValueChange = { qTitle = it },
-                                label = { Text("Title") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            OutlinedTextField(
-                                value = qBody,
-                                onValueChange = { qBody = it },
-                                label = { Text("Body") },
-                                minLines = 3,
-                                maxLines = 6,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Text(
-                                text = "1-TAP SAVE TO STAR FOLDER",
-                                color = colors.inkMuted,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                letterSpacing = 1.sp
-                            )
-                            MarkConfig.NOTE_CAPTURE_FOLDERS.chunked(2).forEach { pair ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    pair.forEach { folder ->
-                                        Surface(
-                                            color = colors.accentCyan.copy(alpha = if (colors.isDark) 0.18f else 0.12f),
-                                            shape = RoundedCornerShape(10.dp),
-                                            border = BorderStroke(1.dp, colors.accentCyan.copy(alpha = 0.55f)),
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .tactilePressScale()
-                                                .clickable {
-                                                    val cleanTitle = qTitle.trim()
-                                                    val cleanBody = qBody.trim()
-                                                    val ok = repository.saveCapture(
-                                                        content = cleanBody.ifBlank { cleanTitle.ifBlank { "# Untitled Note\n" } },
-                                                        subfolder = folder,
-                                                        title = cleanTitle
-                                                    )
-                                                    if (ok) {
-                                                        repository.recordFileMutation("$folder/${cleanTitle.ifBlank { "note" }}.md")
-                                                        hygieneRefreshNonce++
-                                                        Toast.makeText(
-                                                            context,
-                                                            "Saved to ${quickNoteFolderLabel(folder)}",
-                                                            Toast.LENGTH_SHORT
-                                                        ).show()
-                                                        showQuickNoteDialog = false
-                                                    }
-                                                }
-                                        ) {
-                                            Text(
-                                                text = quickNoteFolderLabel(folder),
-                                                color = colors.accentCyan,
-                                                fontSize = 10.5.sp,
-                                                fontWeight = FontWeight.ExtraBold,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    confirmButton = {
-                        TextButton(
-                            onClick = {
-                                val untitled = File(
-                                    MarkConfig.VAULT_ROOT,
-                                    "00_Inbox/Untitled_${System.currentTimeMillis() / 1000}.md"
+            LaunchedEffect(recentMutations, refreshNonce) {
+                val loaded = withContext(Dispatchers.IO) {
+                    val root = MarkConfig.VAULT_ROOT
+                    val result = mutableListOf<LibraryNoteEntry>()
+                    root.listFiles().orEmpty().forEach { entry ->
+                        if (entry.isFile &&
+                            entry.extension.lowercase(Locale.US) in LIBRARY_NOTE_EXTENSIONS &&
+                            !isSystemHiddenLibraryFile(entry)
+                        ) {
+                            result.add(
+                                LibraryNoteEntry(
+                                    file = entry,
+                                    title = formatLibraryNoteTitle(entry),
+                                    category = "Lists",
+                                    preview = extractPlainPreview(VaultFileStore.readTextSafe(entry)),
+                                    lastModifiedMs = entry.lastModified()
                                 )
-                                untitled.parentFile?.mkdirs()
-                                untitled.writeText("# Untitled Note\n\n")
-                                showQuickNoteDialog = false
-                                onSelectFile(untitled)
-                            }
-                        ) { Text("Blank in Inbox") }
-                    },
-                    dismissButton = {
-                        TextButton(onClick = { showQuickNoteDialog = false }) {
-                            Text("Cancel", color = colors.inkMuted)
+                            )
+                        } else if (entry.isDirectory && !isHiddenConsumerLibraryFolder(entry.name)) {
+                            val label = folderFriendlyLabel(entry.name)
+                            entry.walkTopDown()
+                                .onEnter { dir -> !isHiddenConsumerLibraryFolder(dir.name) }
+                                .filter { f ->
+                                    f.isFile &&
+                                        f.extension.lowercase(Locale.US) in LIBRARY_NOTE_EXTENSIONS &&
+                                        !isSystemHiddenLibraryFile(f)
+                                }
+                                .forEach { f ->
+                                    result.add(
+                                        LibraryNoteEntry(
+                                            file = f,
+                                            title = formatLibraryNoteTitle(f),
+                                            category = label,
+                                            preview = extractPlainPreview(VaultFileStore.readTextSafe(f)),
+                                            lastModifiedMs = f.lastModified()
+                                        )
+                                    )
+                                }
                         }
                     }
-                )
+                    result.sortedByDescending { it.lastModifiedMs }
+                }
+                allEntries = loaded
+            }
+
+            val availableCategories = remember(allEntries) {
+                val distinct = allEntries
+                    .map { it.category }
+                    .filterNot { isHiddenConsumerLibraryFolder(it) }
+                    .distinct()
+                    .sorted()
+                listOf("All") + distinct
+            }
+            LaunchedEffect(availableCategories) {
+                if (selectedCategory !in availableCategories) selectedCategory = "All"
+            }
+
+            val filteredEntries = remember(allEntries, searchQuery, selectedCategory) {
+                val q = searchQuery.trim().lowercase(Locale.US)
+                allEntries.filter { entry ->
+                    val matchesCategory = selectedCategory == "All" || entry.category == selectedCategory
+                    val matchesQuery = q.isEmpty() ||
+                        entry.title.lowercase(Locale.US).contains(q) ||
+                        entry.category.lowercase(Locale.US).contains(q) ||
+                        entry.preview.lowercase(Locale.US).contains(q)
+                    matchesCategory && matchesQuery
+                }
             }
 
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(colors.drawerBg.copy(alpha = if (colors.isDark) 0.78f else 0.84f))
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                    .then(
+                        if (hazeState != null) {
+                            Modifier.hazeSource(
+                                state = hazeState,
+                                zIndex = MarkHazeLayers.SCROLL_CONTENT_Z,
+                                key = "library_scroll"
+                            )
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .padding(horizontal = 14.dp),
+                contentPadding = PaddingValues(top = 4.dp, bottom = 96.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                // 1. Optional Add-On Packs Section at the top
                 item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                    if (enabledAddOnPacks.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "ADD-ON PACKS",
+                                color = colors.inkMuted,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 1.sp,
+                                modifier = Modifier.padding(horizontal = 2.dp)
+                            )
+                            enabledAddOnPacks.forEach { pack ->
+                                val packIcon = when (pack) {
+                                    LibraryAddOnPack.KITCHEN -> MarkIcons.Utensils
+                                    LibraryAddOnPack.WELLNESS -> MarkIcons.Wellness
+                                    LibraryAddOnPack.RESEARCH -> MarkIcons.Globe
+                                }
+                                val packTint = when (pack) {
+                                    LibraryAddOnPack.KITCHEN -> colors.accentEmerald
+                                    LibraryAddOnPack.WELLNESS -> colors.accentAmber
+                                    LibraryAddOnPack.RESEARCH -> colors.accentCyan
+                                }
+                                MarkGlassCard(
+                                    cornerRadius = 18.dp,
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                                    onClick = { onOpenAddOnPack(pack) },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        Surface(
+                                            color = packTint.copy(alpha = if (colors.isDark) 0.22f else 0.14f),
+                                            shape = RoundedCornerShape(12.dp),
+                                            modifier = Modifier.size(38.dp)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                    imageVector = packIcon,
+                                                    contentDescription = null,
+                                                    tint = packTint,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            Text(
+                                                text = pack.title,
+                                                color = colors.inkPrimary,
+                                                fontSize = 14.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                            Text(
+                                                text = pack.subtitle,
+                                                color = colors.inkSecondary,
+                                                fontSize = 11.5.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Icon(
+                                            imageVector = MarkIcons.ChevronRight,
+                                            contentDescription = null,
+                                            tint = colors.inkMuted,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        MarkGlassCard(
+                            cornerRadius = 16.dp,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 11.dp),
+                            onClick = onOpenSettings,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = MarkIcons.Sliders,
+                                    contentDescription = null,
+                                    tint = MarkBrandPalette.BrandOrange,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "Explore optional packs in Settings",
+                                    color = colors.inkSecondary,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Icon(
+                                    imageVector = MarkIcons.ChevronRight,
+                                    contentDescription = null,
+                                    tint = colors.inkMuted,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 2. Frosted Search Bar
+                item {
+                    MarkGlassCard(
+                        cornerRadius = 18.dp,
+                        tintColor = colors.glassInput,
+                        blurRadiusDp = 18.dp,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(
+                            modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Text(
-                                text = "VAULT EXPLORER",
-                                color = colors.inkMuted,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                letterSpacing = 1.sp
+                            Icon(
+                                imageVector = MarkIcons.Search,
+                                contentDescription = null,
+                                tint = colors.inkMuted,
+                                modifier = Modifier.size(17.dp)
                             )
-                            if (syncConflicts.isNotEmpty()) {
+                            OutlinedTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                placeholder = {
+                                    Text(
+                                        text = "Search notes and lists...",
+                                        color = colors.inkMuted,
+                                        fontSize = 13.sp
+                                    )
+                                },
+                                singleLine = true,
+                                textStyle = LocalTextStyle.current.copy(
+                                    color = colors.inkPrimary,
+                                    fontSize = 13.5.sp
+                                ),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = Color.Transparent,
+                                    unfocusedBorderColor = Color.Transparent,
+                                    focusedContainerColor = Color.Transparent,
+                                    unfocusedContainerColor = Color.Transparent,
+                                    cursorColor = MarkBrandPalette.BrandOrange
+                                ),
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (searchQuery.isNotEmpty()) {
+                                Icon(
+                                    imageVector = MarkIcons.Close,
+                                    contentDescription = "Clear search",
+                                    tint = colors.inkMuted,
+                                    modifier = Modifier
+                                        .size(20.dp)
+                                        .clip(CircleShape)
+                                        .clickable { searchQuery = "" }
+                                        .padding(2.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 3. Progressive Category Filter Chips (only when more than "All" exists)
+                if (availableCategories.size > 1) {
+                    item {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            availableCategories.forEach { category ->
+                                val isSelected = selectedCategory == category
                                 Surface(
-                                    color = colors.accentAmber.copy(alpha = if (colors.isDark) 0.22f else 0.16f),
+                                    color = if (isSelected) colors.activePillBg else colors.glassRow,
                                     shape = RoundedCornerShape(50),
-                                    border = BorderStroke(1.dp, colors.accentAmber.copy(alpha = 0.7f))
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isSelected) colors.activePillBg else colors.borderSubtle
+                                    ),
+                                    modifier = Modifier
+                                        .tactilePressScale()
+                                        .clickable { selectedCategory = category }
                                 ) {
                                     Text(
-                                        text = "⚠ ${syncConflicts.size} Sync Conflict${if (syncConflicts.size == 1) "" else "s"}",
-                                        color = colors.accentAmber,
-                                        fontSize = 10.sp,
+                                        text = category,
+                                        color = if (isSelected) colors.activePillInk else colors.inkSecondary,
+                                        fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
                                     )
                                 }
                             }
                         }
-                        Surface(
-                            color = colors.glassCardElevated,
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, colors.borderStrong),
-                            modifier = Modifier
-                                .tactilePressScale()
-                                .clickable { showQuickNoteDialog = true }
-                        ) {
-                            Text(
-                                text = "+ Quick Note",
-                                color = colors.accentPrimary,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                            )
-                        }
                     }
                 }
 
-                // Subtle Amber Sync-Conflict Banner & Clean-Room Archive Sweep Action
-                item {
-                    Surface(
-                        color = if (syncConflicts.isNotEmpty()) {
-                            colors.accentAmber.copy(alpha = if (colors.isDark) 0.14f else 0.10f)
-                        } else {
-                            colors.glassCard
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(
-                            1.dp,
-                            if (syncConflicts.isNotEmpty()) colors.accentAmber.copy(alpha = 0.65f) else colors.borderSubtle
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 9.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                // 4. Sync conflict banner (only when conflicts exist)
+                if (syncConflicts.isNotEmpty()) {
+                    item {
+                        Surface(
+                            color = colors.accentAmber.copy(alpha = if (colors.isDark) 0.16f else 0.12f),
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, colors.accentAmber.copy(alpha = 0.65f)),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                                Text(
-                                    text = if (syncConflicts.isNotEmpty()) {
-                                        "${syncConflicts.size} Syncthing conflict file(s) detected"
-                                    } else {
-                                        "Vault Clean-Room Hygiene"
-                                    },
-                                    color = if (syncConflicts.isNotEmpty()) colors.accentAmber else colors.inkPrimary,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Text(
-                                    text = "Moves legacy files & conflicts safely to 99_Archive/Legacy_Cleanup/",
-                                    color = colors.inkMuted,
-                                    fontSize = 10.sp
-                                )
-                            }
-                            Surface(
-                                color = if (syncConflicts.isNotEmpty()) colors.accentAmber else colors.glassCardElevated,
-                                shape = RoundedCornerShape(8.dp),
-                                border = BorderStroke(1.dp, if (syncConflicts.isNotEmpty()) colors.accentAmber else colors.borderStrong),
+                            Row(
                                 modifier = Modifier
-                                    .tactilePressScale()
-                                    .clickable {
-                                        val msg = repository.runVaultHygieneSweep()
-                                        hygieneRefreshNonce++
-                                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                                    }
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "Archive Legacy & Sync Conflicts",
-                                    color = if (syncConflicts.isNotEmpty()) colors.heroInk else colors.inkPrimary,
-                                    fontSize = 10.sp,
+                                    text = "${syncConflicts.size} duplicate copy found",
+                                    color = colors.accentAmber,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = "Clean up",
+                                    color = colors.inkPrimary,
+                                    fontSize = 11.5.sp,
                                     fontWeight = FontWeight.ExtraBold,
-                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                                    modifier = Modifier
+                                        .clickable {
+                                            val msg = repository.runVaultHygieneSweep()
+                                            onRefresh()
+                                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
                                 )
                             }
                         }
                     }
                 }
 
-                // GuardMem Risk-Gated Conflict Review Rows (only shown when high-risk conflicts exist)
-                if (memoryConflicts.isNotEmpty()) {
+                // 5. Crisp Frosted Note & List Cards (or calm empty state)
+                if (filteredEntries.isEmpty()) {
                     item {
-                        Column(
+                        Surface(
+                            color = Color.Transparent,
+                            shape = RoundedCornerShape(20.dp),
+                            border = BorderStroke(1.dp, colors.borderSubtle),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(colors.accentAmber.copy(alpha = if (colors.isDark) 0.14f else 0.10f))
-                                .border(1.dp, colors.accentAmber.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
-                                .padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                .markBlur(
+                                    tintColor = colors.glassCard,
+                                    blurRadiusDp = 16.dp,
+                                    tintAlpha = if (colors.isDark) 0.48f else 0.72f,
+                                    cornerRadius = 20.dp
+                                )
                         ) {
-                            Text(
-                                text = "GUARDMEM MEMORY CONFLICTS (${memoryConflicts.size})",
-                                color = colors.accentAmber,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                letterSpacing = 0.8.sp
-                            )
-                            memoryConflicts.forEach { conflict ->
-                                Surface(
-                                    color = colors.glassCard,
-                                    shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, colors.borderSubtle),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Column(
-                                        modifier = Modifier.padding(9.dp),
-                                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(20.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = if (searchQuery.isNotBlank()) "No matching notes" else "No notes or lists yet",
+                                    color = colors.inkPrimary,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.ExtraBold
+                                )
+                                Text(
+                                    text = if (searchQuery.isNotBlank()) {
+                                        "Try a shorter search term or switch back to All."
+                                    } else {
+                                        "Toss a thought into Today or create your first note here."
+                                    },
+                                    color = colors.inkSecondary,
+                                    fontSize = 12.5.sp,
+                                    lineHeight = 17.sp
+                                )
+                                if (searchQuery.isBlank()) {
+                                    Surface(
+                                        color = MarkBrandPalette.BrandOrange,
+                                        shape = RoundedCornerShape(50),
+                                        modifier = Modifier
+                                            .padding(top = 4.dp)
+                                            .tactilePressScale()
+                                            .clickable { onRequestNewNote() }
                                     ) {
                                         Text(
-                                            text = "${conflict.targetFile} • sim ${String.format(Locale.US, "%.2f", conflict.similarity)}",
+                                            text = "Create a note",
+                                            color = Color.White,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    items(filteredEntries, key = { it.file.absolutePath }) { entry ->
+                        MarkGlassCard(
+                            cornerRadius = 16.dp,
+                            blurRadiusDp = 16.dp,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                            onClick = { onSelectFile(entry.file) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = entry.title,
+                                        color = colors.inkPrimary,
+                                        fontSize = 14.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f).padding(end = 8.dp)
+                                    )
+                                    val dateLabel = formatRelativeNoteDate(entry.lastModifiedMs)
+                                    if (dateLabel.isNotBlank()) {
+                                        Text(
+                                            text = dateLabel,
                                             color = colors.inkMuted,
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                        Text(
-                                            text = "Existing: ${conflict.existingText}",
-                                            color = colors.inkSecondary,
-                                            fontSize = 11.sp
-                                        )
-                                        Text(
-                                            text = "Proposed: ${conflict.proposedText}",
-                                            color = colors.inkPrimary,
-                                            fontSize = 11.sp,
+                                            fontSize = 10.5.sp,
                                             fontWeight = FontWeight.SemiBold
                                         )
+                                    }
+                                }
+                                if (entry.preview.isNotBlank()) {
+                                    Text(
+                                        text = entry.preview,
+                                        color = colors.inkSecondary,
+                                        fontSize = 12.sp,
+                                        lineHeight = 16.sp,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Surface(
+                                    color = colors.glassRow,
+                                    shape = RoundedCornerShape(50),
+                                    border = BorderStroke(1.dp, colors.borderSubtle)
+                                ) {
+                                    Text(
+                                        text = entry.category,
+                                        color = colors.inkSecondary,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryAddOnPacksHeader(
+    enabledAddOnPacks: List<LibraryAddOnPack>,
+    onOpenAddOnPack: (LibraryAddOnPack) -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    val colors = LocalMarkColors.current
+    if (enabledAddOnPacks.isNotEmpty()) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = "ADD-ON PACKS",
+                color = colors.inkMuted,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.ExtraBold,
+                letterSpacing = 1.sp,
+                modifier = Modifier.padding(horizontal = 2.dp)
+            )
+            enabledAddOnPacks.forEach { pack ->
+                val packIcon = when (pack) {
+                    LibraryAddOnPack.KITCHEN -> MarkIcons.Utensils
+                    LibraryAddOnPack.WELLNESS -> MarkIcons.Wellness
+                    LibraryAddOnPack.RESEARCH -> MarkIcons.Globe
+                }
+                val packTint = when (pack) {
+                    LibraryAddOnPack.KITCHEN -> colors.accentEmerald
+                    LibraryAddOnPack.WELLNESS -> colors.accentAmber
+                    LibraryAddOnPack.RESEARCH -> colors.accentCyan
+                }
+                MarkGlassCard(
+                    cornerRadius = 18.dp,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                    onClick = { onOpenAddOnPack(pack) },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Surface(
+                            color = packTint.copy(alpha = if (colors.isDark) 0.22f else 0.14f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.size(38.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = packIcon,
+                                    contentDescription = null,
+                                    tint = packTint,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = pack.title,
+                                color = colors.inkPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = pack.subtitle,
+                                color = colors.inkSecondary,
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Icon(
+                            imageVector = MarkIcons.ChevronRight,
+                            contentDescription = null,
+                            tint = colors.inkMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+        }
+    } else {
+        MarkGlassCard(
+            cornerRadius = 16.dp,
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 11.dp),
+            onClick = onOpenSettings,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = MarkIcons.Sliders,
+                    contentDescription = null,
+                    tint = MarkBrandPalette.BrandOrange,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = "Explore optional packs in Settings",
+                    color = colors.inkSecondary,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
+                Icon(
+                    imageVector = MarkIcons.ChevronRight,
+                    contentDescription = null,
+                    tint = colors.inkMuted,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryListsView(
+    repository: VaultRepository,
+    recentMutations: Map<String, Long>,
+    refreshNonce: Int,
+    enabledAddOnPacks: List<LibraryAddOnPack>,
+    expandedListPath: String?,
+    onExpandedListChange: (String?) -> Unit,
+    onOpenAddOnPack: (LibraryAddOnPack) -> Unit,
+    onOpenSettings: () -> Unit,
+    onRequestNewList: () -> Unit,
+    onOpenListAsNote: (File) -> Unit,
+    onRefresh: () -> Unit
+) {
+    val colors = LocalMarkColors.current
+    val hazeState = LocalHazeState.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val chores by repository.chores.collectAsState()
+
+    var checklistDocs by remember { mutableStateOf<List<VaultChecklistDocument>>(emptyList()) }
+    var choresExpanded by remember { mutableStateOf(false) }
+    var editingChore by remember { mutableStateOf<ChoreItem?>(null) }
+    var showCreateChoreDialog by remember { mutableStateOf(false) }
+    var pendingDeleteListDoc by remember { mutableStateOf<VaultChecklistDocument?>(null) }
+    var recentlyDeletedList by remember { mutableStateOf<Triple<File, String, String>?>(null) }
+    var recentlyDeletedChore by remember { mutableStateOf<ChoreItem?>(null) }
+
+    LaunchedEffect(recentMutations, refreshNonce) {
+        val loaded = withContext(Dispatchers.IO) {
+            val root = MarkConfig.VAULT_ROOT
+            val rootCanonical = runCatching { root.canonicalFile }.getOrElse { root }
+            repository.listVaultChecklistFiles().map { file ->
+                val raw = VaultFileStore.readTextSafe(file)
+                val fallbackTitle = formatLibraryNoteTitle(file)
+                val parsed = VaultMarkdownListCodec.parse(raw, fallbackTitle)
+                val relPath = runCatching {
+                    file.canonicalFile.toRelativeString(rootCanonical).replace('\\', '/')
+                }.getOrElse { file.name }
+                VaultChecklistDocument(
+                    file = file,
+                    relativePath = relPath,
+                    parsed = parsed,
+                    lastModifiedMs = file.lastModified()
+                )
+            }
+        }
+        checklistDocs = loaded
+    }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .then(
+                if (hazeState != null) {
+                    Modifier.hazeSource(
+                        state = hazeState,
+                        zIndex = MarkHazeLayers.SCROLL_CONTENT_Z,
+                        key = "library_lists_scroll"
+                    )
+                } else Modifier
+            )
+            .padding(horizontal = 14.dp),
+        contentPadding = PaddingValues(top = 4.dp, bottom = 96.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        // 1. Add-On Packs at the top
+        item(key = "lists_addon_packs") {
+            LibraryAddOnPacksHeader(
+                enabledAddOnPacks = enabledAddOnPacks,
+                onOpenAddOnPack = onOpenAddOnPack,
+                onOpenSettings = onOpenSettings
+            )
+        }
+
+        // 2. Section header + New List CTA
+        item(key = "lists_header") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 2.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "MY LISTS",
+                    color = colors.inkMuted,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 1.sp
+                )
+                Surface(
+                    color = colors.glassRow,
+                    shape = RoundedCornerShape(50),
+                    border = BorderStroke(1.dp, colors.borderStrong),
+                    modifier = Modifier
+                        .tactilePressScale()
+                        .clickable { onRequestNewList() }
+                ) {
+                    Text(
+                        text = "+ New List",
+                        color = colors.inkPrimary,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+            }
+        }
+
+        // 3. Expandable User-Defined & Mark-Managed Lists
+        recentlyDeletedList?.let { (deletedFile, deletedTitle, backupRaw) ->
+            item(key = "lists_deleted_undo_banner") {
+                Surface(
+                    color = colors.glassCard,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, colors.accentAmber.copy(alpha = 0.55f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Deleted \"$deletedTitle\"",
+                            color = colors.inkPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f).padding(end = 8.dp)
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Surface(
+                                color = colors.accentAmber.copy(alpha = 0.18f),
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(1.dp, colors.accentAmber.copy(alpha = 0.55f)),
+                                modifier = Modifier.clickable {
+                                    scope.launch(Dispatchers.IO) {
+                                        repository.restoreVaultList(deletedFile, backupRaw)
+                                        withContext(Dispatchers.Main) {
+                                            recentlyDeletedList = null
+                                            onRefresh()
+                                        }
+                                    }
+                                }
+                            ) {
+                                Text(
+                                    text = "Undo",
+                                    color = colors.accentAmber,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                            Text(
+                                text = "✕",
+                                color = colors.inkMuted,
+                                fontSize = 12.sp,
+                                modifier = Modifier
+                                    .clickable { recentlyDeletedList = null }
+                                    .padding(horizontal = 4.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (checklistDocs.isEmpty()) {
+            item(key = "lists_empty") {
+                MarkGlassCard(
+                    cornerRadius = 18.dp,
+                    contentPadding = PaddingValues(18.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "No lists yet",
+                            color = colors.inkPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        Text(
+                            text = "Create Groceries, Shopping, Amazon, or any custom checklist backed by a plain Markdown file.",
+                            color = colors.inkSecondary,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp
+                        )
+                    }
+                }
+            }
+        } else {
+            items(checklistDocs, key = { it.file.absolutePath }) { doc ->
+                val isExpanded = expandedListPath == doc.file.absolutePath
+                ExpandableMarkdownListCard(
+                    document = doc,
+                    isExpanded = isExpanded,
+                    onToggleExpand = {
+                        onExpandedListChange(if (isExpanded) null else doc.file.absolutePath)
+                    },
+                    onOpenAsNote = { onOpenListAsNote(doc.file) },
+                    onDeleteList = { pendingDeleteListDoc = doc },
+                    onToggleItem = { lineIndex ->
+                        scope.launch(Dispatchers.IO) {
+                            repository.toggleVaultListItem(doc.file, lineIndex)
+                            withContext(Dispatchers.Main) { onRefresh() }
+                        }
+                    },
+                    onDeleteItem = { lineIndex ->
+                        scope.launch(Dispatchers.IO) {
+                            repository.deleteVaultListItem(doc.file, lineIndex)
+                            withContext(Dispatchers.Main) { onRefresh() }
+                        }
+                    },
+                    onAddItem = { itemText, groupHeader ->
+                        scope.launch(Dispatchers.IO) {
+                            repository.addVaultListItem(doc.file, itemText, groupHeader)
+                            withContext(Dispatchers.Main) { onRefresh() }
+                        }
+                    },
+                    onAddGroup = { groupHeader ->
+                        scope.launch(Dispatchers.IO) {
+                            repository.addVaultListGroup(doc.file, groupHeader)
+                            withContext(Dispatchers.Main) { onRefresh() }
+                        }
+                    }
+                )
+            }
+        }
+
+        // 4. Editable Recurring Chores Card
+        item(key = "lists_recurring_chores") {
+            MarkGlassCard(
+                cornerRadius = 18.dp,
+                accentBorderColor = colors.accentCyan.copy(alpha = 0.42f),
+                contentPadding = PaddingValues(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { choresExpanded = !choresExpanded },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f).padding(end = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "RECURRING CHORES",
+                                color = colors.accentCyan,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 0.9.sp
+                            )
+                            Text(
+                                text = "Recurring Chores",
+                                color = colors.inkPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Surface(
+                                color = colors.accentCyan.copy(alpha = if (colors.isDark) 0.18f else 0.12f),
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(1.dp, colors.accentCyan.copy(alpha = 0.45f))
+                            ) {
+                                Text(
+                                    text = "${chores.size} chores",
+                                    color = colors.accentCyan,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                            Text(
+                                text = if (choresExpanded) "⌃" else "⌄",
+                                color = colors.inkPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(
+                        visible = choresExpanded,
+                        enter = expandVertically(tween(MarkMotionTokens.ENTER_MS, easing = FastOutSlowInEasing)) + fadeIn(),
+                        exit = shrinkVertically(tween(MarkMotionTokens.EXIT_MS, easing = FastOutSlowInEasing)) + fadeOut()
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (chores.isEmpty()) {
+                                Text(
+                                    text = "No recurring chores yet. Add chores with frequency, location, and effort weight.",
+                                    color = colors.inkMuted,
+                                    fontSize = 11.5.sp
+                                )
+                            } else {
+                                chores.forEach { chore ->
+                                    val doneToday = chore.lastCompleted.isNotBlank() &&
+                                        chore.lastCompleted == SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+                                    Surface(
+                                        color = colors.glassRow,
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, colors.borderSubtle),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
                                         Row(
-                                            modifier = Modifier.fillMaxWidth(),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable { editingChore = chore }
+                                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
                                             Surface(
-                                                color = colors.accentEmerald,
-                                                shape = RoundedCornerShape(7.dp),
+                                                color = if (doneToday) colors.accentCyan else Color.Transparent,
+                                                shape = CircleShape,
+                                                border = BorderStroke(
+                                                    1.5.dp,
+                                                    if (doneToday) colors.accentCyan else colors.borderStrong
+                                                ),
                                                 modifier = Modifier
-                                                    .weight(1f)
-                                                    .tactilePressScale()
-                                                    .clickable {
-                                                        repository.resolveMemoryConflict(conflict.id, keepNew = true)
-                                                        Toast.makeText(context, "Applied new entry to ${conflict.targetFile}", Toast.LENGTH_SHORT).show()
-                                                    }
+                                                    .size(20.dp)
+                                                    .clickable { repository.toggleChoreCompletion(chore) }
                                             ) {
-                                                Text(
-                                                    text = "Keep New",
-                                                    color = colors.heroInk,
-                                                    fontSize = 10.sp,
-                                                    fontWeight = FontWeight.ExtraBold,
-                                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                                                    modifier = Modifier.padding(vertical = 6.dp)
-                                                )
+                                                if (doneToday) {
+                                                    Box(contentAlignment = Alignment.Center) {
+                                                        Icon(
+                                                            imageVector = MarkIcons.Check,
+                                                            contentDescription = null,
+                                                            tint = colors.heroInk,
+                                                            modifier = Modifier.size(11.dp)
+                                                        )
+                                                    }
+                                                }
                                             }
-                                            Surface(
-                                                color = colors.glassRow,
-                                                shape = RoundedCornerShape(7.dp),
-                                                border = BorderStroke(1.dp, colors.borderStrong),
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .tactilePressScale()
-                                                    .clickable {
-                                                        repository.resolveMemoryConflict(conflict.id, keepNew = false)
-                                                        Toast.makeText(context, "Kept existing memory", Toast.LENGTH_SHORT).show()
-                                                    }
+                                            Column(
+                                                modifier = Modifier.weight(1f),
+                                                verticalArrangement = Arrangement.spacedBy(3.dp)
                                             ) {
                                                 Text(
-                                                    text = "Keep Existing",
-                                                    color = colors.inkPrimary,
-                                                    fontSize = 10.sp,
+                                                    text = chore.title,
+                                                    color = if (doneToday) colors.inkMuted else colors.inkPrimary,
+                                                    fontSize = 13.sp,
                                                     fontWeight = FontWeight.Bold,
-                                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                                                    modifier = Modifier.padding(vertical = 6.dp)
+                                                    textDecoration = if (doneToday) TextDecoration.LineThrough else TextDecoration.None
                                                 )
+                                                Row(
+                                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                                ) {
+                                                    ChoreMetaChip(chore.recurrenceLabel(), colors.accentCyan)
+                                                    ChoreMetaChip(
+                                                        if (chore.isOutOfHouse()) "Errand" else "In-House",
+                                                        if (chore.isOutOfHouse()) colors.accentAmber else colors.accentEmerald
+                                                    )
+                                                    ChoreMetaChip(
+                                                        text = if (chore.weightConfirmed) {
+                                                            EffortWeightCodec.formatWeightWithTime(chore.resolvedWeightValue())
+                                                        } else {
+                                                            "Est. ${EffortWeightCodec.formatWeightWithTime(chore.resolvedWeightValue())}"
+                                                        },
+                                                        accent = if (chore.weightConfirmed) colors.accentViolet else colors.inkMuted
+                                                    )
+                                                }
+                                            }
+                                            Icon(
+                                                imageVector = MarkIcons.Edit,
+                                                contentDescription = "Edit ${chore.title}",
+                                                tint = colors.inkMuted,
+                                                modifier = Modifier
+                                                    .clickable { editingChore = chore }
+                                                    .padding(4.dp)
+                                                    .size(14.dp)
+                                            )
+                                            Surface(
+                                                color = colors.accentCoral.copy(alpha = if (colors.isDark) 0.16f else 0.10f),
+                                                shape = CircleShape,
+                                                border = BorderStroke(1.dp, colors.accentCoral.copy(alpha = 0.36f)),
+                                                modifier = Modifier
+                                                    .size(26.dp)
+                                                    .tactilePressScale()
+                                                    .clickable {
+                                                        recentlyDeletedChore = chore
+                                                        repository.deleteChore(chore.title)
+                                                    }
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    Icon(
+                                                        imageVector = MarkIcons.Trash,
+                                                        contentDescription = "Delete ${chore.title}",
+                                                        tint = colors.accentCoral,
+                                                        modifier = Modifier.size(13.dp)
+                                                    )
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
-                        }
-                    }
-                }
 
-                // Top "Core & Operational (.md)" group directly in VAULT_ROOT
-                item {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(colors.glassCard)
-                            .border(1.dp, colors.borderSubtle, RoundedCornerShape(12.dp))
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { rootCoreExpanded = !rootCoreExpanded }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Text(
-                                    text = if (rootCoreExpanded) "▾" else "▸",
-                                    color = colors.inkMuted,
-                                    fontSize = 13.sp,
-                                    modifier = Modifier.width(14.dp)
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(colors.accentAmber)
-                                )
-                                Text(
-                                    text = "Core & Operational (.md)",
-                                    color = colors.inkPrimary,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                            Text(
-                                text = "${rootCoreMarkdownFiles.size}",
-                                color = colors.inkMuted,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace
-                            )
-                        }
-                        AnimatedVisibility(visible = rootCoreExpanded) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 10.dp, end = 8.dp, bottom = 6.dp)
-                            ) {
-                                if (rootCoreMarkdownFiles.isEmpty()) {
-                                    Text(
-                                        text = "No root markdown files found",
-                                        color = colors.inkMuted,
-                                        fontSize = 11.sp,
-                                        fontStyle = FontStyle.Italic,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                                    )
-                                } else {
-                                    rootCoreMarkdownFiles.forEach { file ->
-                                        FileRow(
-                                            file = file,
-                                            isAnchor = file.name.lowercase(Locale.US) in anchorNames,
-                                            recentMutations = recentMutations
-                                        ) { onSelectFile(file) }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Collapsible System Telemetry (.json) subgroup
-                        if (rootTelemetryFiles.isNotEmpty()) {
-                            HorizontalDivider(color = colors.borderSubtle, thickness = 1.dp)
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { rootTelemetryExpanded = !rootTelemetryExpanded }
-                                    .padding(horizontal = 12.dp, vertical = 9.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            recentlyDeletedChore?.let { deletedChore ->
+                                Surface(
+                                    color = colors.glassRow,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, colors.accentAmber.copy(alpha = 0.45f)),
+                                    modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Text(
-                                        text = if (rootTelemetryExpanded) "▾" else "▸",
-                                        color = colors.inkMuted,
-                                        fontSize = 12.sp,
-                                        modifier = Modifier.width(14.dp)
-                                    )
-                                    Box(
+                                    Row(
                                         modifier = Modifier
-                                            .size(7.dp)
-                                            .clip(CircleShape)
-                                            .background(colors.accentCyan.copy(alpha = 0.8f))
-                                    )
-                                    Text(
-                                        text = "System Telemetry (.json)",
-                                        color = colors.inkSecondary,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                }
-                                Text(
-                                    text = "${rootTelemetryFiles.size}",
-                                    color = colors.inkMuted,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace
-                                )
-                            }
-                            AnimatedVisibility(visible = rootTelemetryExpanded) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(start = 10.dp, end = 8.dp, bottom = 6.dp)
-                                ) {
-                                    rootTelemetryFiles.forEach { file ->
-                                        FileRow(
-                                            file = file,
-                                            isAnchor = false,
-                                            recentMutations = recentMutations
-                                        ) { onSelectFile(file) }
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "Removed \"${deletedChore.title}\"",
+                                            color = colors.inkSecondary,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f).padding(end = 6.dp)
+                                        )
+                                        Text(
+                                            text = "Undo",
+                                            color = colors.accentAmber,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            modifier = Modifier
+                                                .clickable {
+                                                    repository.upsertChore(deletedChore)
+                                                    recentlyDeletedChore = null
+                                                }
+                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
                                     }
                                 }
                             }
+
+                            Surface(
+                                color = colors.accentCyan.copy(alpha = if (colors.isDark) 0.18f else 0.12f),
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(1.dp, colors.accentCyan.copy(alpha = 0.50f)),
+                                modifier = Modifier
+                                    .tactilePressScale()
+                                    .clickable { showCreateChoreDialog = true }
+                            ) {
+                                Text(
+                                    text = "+ Add Chore",
+                                    color = colors.accentCyan,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                )
+                            }
                         }
                     }
-                }
-
-                item {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = "FOLDERS (${folders.size})",
-                        color = colors.inkMuted,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 1.sp
-                    )
-                }
-
-                items(folders, key = { it.absolutePath }) { folder ->
-                    FolderRow(
-                        folder = folder,
-                        depth = 0,
-                        recentMutations = recentMutations,
-                        onFileSelected = { onSelectFile(it) }
-                    )
                 }
             }
         }
+    }
+
+    if (showCreateChoreDialog) {
+        ChoreEditorDialog(
+            existing = null,
+            onDismiss = { showCreateChoreDialog = false },
+            onSave = { newChore ->
+                repository.upsertChore(newChore)
+                choresExpanded = true
+                showCreateChoreDialog = false
+                Toast.makeText(context, "Added chore: ${newChore.title}", Toast.LENGTH_SHORT).show()
+            },
+            onDelete = null
+        )
+    }
+
+    editingChore?.let { target ->
+        ChoreEditorDialog(
+            existing = target,
+            onDismiss = { editingChore = null },
+            onSave = { updated ->
+                repository.upsertChore(updated, originalTitle = target.title)
+                editingChore = null
+            },
+            onDelete = {
+                recentlyDeletedChore = target
+                repository.deleteChore(target.title)
+                editingChore = null
+            }
+        )
+    }
+
+    pendingDeleteListDoc?.let { docToDelete ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteListDoc = null },
+            containerColor = colors.modalBg,
+            titleContentColor = colors.inkPrimary,
+            title = { Text("Delete List?", fontWeight = FontWeight.ExtraBold) },
+            text = {
+                Text(
+                    text = "Remove \"${docToDelete.parsed.title}\" (${docToDelete.file.name}) from your vault? You can undo right after.",
+                    color = colors.inkSecondary,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val targetDoc = docToDelete
+                        pendingDeleteListDoc = null
+                        scope.launch(Dispatchers.IO) {
+                            val (deleted, backup) = repository.deleteVaultList(targetDoc.file)
+                            withContext(Dispatchers.Main) {
+                                if (deleted) {
+                                    if (expandedListPath == targetDoc.file.absolutePath) {
+                                        onExpandedListChange(null)
+                                    }
+                                    if (backup != null) {
+                                        recentlyDeletedList = Triple(targetDoc.file, targetDoc.parsed.title, backup)
+                                    }
+                                    onRefresh()
+                                } else {
+                                    Toast.makeText(context, "Could not delete list", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                    }
+                ) {
+                    Text("Delete", color = colors.accentCoral, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteListDoc = null }) {
+                    Text("Cancel", color = colors.inkMuted)
+                }
+            }
+        )
     }
 }
 
 @Composable
-fun FolderRow(
-    folder: File,
-    depth: Int = 0,
-    recentMutations: Map<String, Long> = emptyMap(),
-    onFileSelected: (File) -> Unit
+private fun ChoreMetaChip(text: String, accent: Color) {
+    val colors = LocalMarkColors.current
+    Surface(
+        color = accent.copy(alpha = if (colors.isDark) 0.16f else 0.10f),
+        shape = RoundedCornerShape(50),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.40f))
+    ) {
+        Text(
+            text = text,
+            color = accent,
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+        )
+    }
+}
+
+@Composable
+private fun ExpandableMarkdownListCard(
+    document: VaultChecklistDocument,
+    isExpanded: Boolean,
+    onToggleExpand: () -> Unit,
+    onOpenAsNote: () -> Unit,
+    onDeleteList: () -> Unit,
+    onToggleItem: (lineIndex: Int) -> Unit,
+    onDeleteItem: (lineIndex: Int) -> Unit,
+    onAddItem: (itemText: String, groupHeader: String) -> Unit,
+    onAddGroup: (groupHeader: String) -> Unit
 ) {
     val colors = LocalMarkColors.current
-    var expanded by remember { mutableStateOf(false) }
-    val folderColor = remember(folder.name, colors.isDark) {
-        folderStarColor(folder.name, colors.isDark)
-    }
+    var newItemText by remember(document.file.absolutePath) { mutableStateOf("") }
+    var selectedGroup by remember(document.file.absolutePath) { mutableStateOf("") }
+    var showAddGroupDialog by remember { mutableStateOf(false) }
 
-    var directSubfolders by remember(folder) { mutableStateOf<List<File>>(emptyList()) }
-    var directFiles by remember(folder) { mutableStateOf<List<File>>(emptyList()) }
-    var recursiveFileCount by remember(folder) { mutableIntStateOf(0) }
-
-    LaunchedEffect(folder, recentMutations) {
-        val (loadedDirs, loadedFiles, loadedCount) = withContext(Dispatchers.IO) {
-            val entries = folder.listFiles().orEmpty()
-            val dirs = entries
-                .filter { it.isDirectory && !it.name.startsWith(".") }
-                .sortedBy { it.name.lowercase(Locale.US) }
-            val files = entries
-                .filter { f ->
-                    f.isFile &&
-                        !f.name.startsWith(".") &&
-                        f.extension.lowercase(Locale.US) in VAULT_SUBFOLDER_VISIBLE_EXTENSIONS
-                }
-                .sortedBy { it.name.lowercase(Locale.US) }
-            val count = folder.walkTopDown()
-                .onEnter { !it.name.startsWith(".") }
-                .count { f ->
-                    f.isFile &&
-                        !f.name.startsWith(".") &&
-                        f.extension.lowercase(Locale.US) in VAULT_SUBFOLDER_VISIBLE_EXTENSIONS
-                }
-            Triple(dirs, files, count)
-        }
-        directSubfolders = loadedDirs
-        directFiles = loadedFiles
-        recursiveFileCount = loadedCount
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .background(if (expanded && depth == 0) colors.glassCard else Color.Transparent)
-            .border(
-                width = if (expanded && depth == 0) 1.dp else 0.dp,
-                color = if (expanded && depth == 0) colors.borderSubtle else Color.Transparent,
-                shape = RoundedCornerShape(10.dp)
-            )
+    val openCount = document.parsed.openCount
+    MarkGlassCard(
+        cornerRadius = 18.dp,
+        accentBorderColor = if (isExpanded) MarkBrandPalette.BrandOrange.copy(alpha = 0.48f) else colors.borderSubtle,
+        contentPadding = PaddingValues(14.dp),
+        modifier = Modifier.fillMaxWidth()
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { expanded = !expanded }
-                .padding(horizontal = 10.dp, vertical = 9.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = if (expanded) "▾" else "▸",
-                    color = colors.inkMuted,
-                    fontSize = 13.sp,
-                    modifier = Modifier.width(14.dp)
-                )
-                Box(
-                    modifier = Modifier
-                        .size(if (depth == 0) 8.dp else 6.dp)
-                        .clip(CircleShape)
-                        .background(folderColor)
-                )
-                Text(
-                    text = folder.name,
-                    color = colors.inkPrimary,
-                    fontSize = if (depth == 0) 13.sp else 12.5.sp,
-                    fontWeight = if (depth == 0) FontWeight.SemiBold else FontWeight.Medium
-                )
-            }
-            Text(
-                text = "$recursiveFileCount",
-                color = colors.inkMuted,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace
-            )
-        }
-        AnimatedVisibility(visible = expanded) {
-            Column(
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 16.dp, end = 6.dp, bottom = 6.dp)
-                    .border(width = 1.dp, color = colors.borderSubtle, shape = RoundedCornerShape(8.dp))
-                    .padding(vertical = 2.dp)
+                    .clickable { onToggleExpand() },
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                if (directSubfolders.isEmpty() && directFiles.isEmpty()) {
+                Column(
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
                     Text(
-                        text = "Empty folder",
-                        color = colors.inkMuted,
-                        fontSize = 11.sp,
-                        fontStyle = FontStyle.Italic,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        text = document.parsed.title,
+                        color = colors.inkPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
-                } else {
-                    directSubfolders.forEach { sub ->
-                        FolderRow(
-                            folder = sub,
-                            depth = depth + 1,
-                            recentMutations = recentMutations,
-                            onFileSelected = onFileSelected
+                    val groupCount = document.parsed.groups.size
+                    Text(
+                        text = if (groupCount > 0) "$groupCount section(s) · ${document.file.name}" else document.file.name,
+                        color = colors.inkMuted,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        color = if (openCount > 0) MarkBrandPalette.BrandOrange.copy(alpha = 0.16f) else colors.glassRow,
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(
+                            1.dp,
+                            if (openCount > 0) MarkBrandPalette.BrandOrange.copy(alpha = 0.48f) else colors.borderSubtle
+                        )
+                    ) {
+                        Text(
+                            text = if (openCount == 0) "All done" else "$openCount open",
+                            color = if (openCount > 0) MarkBrandPalette.BrandOrange else colors.inkMuted,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                         )
                     }
-                    directFiles.forEach { file ->
-                        FileRow(file, recentMutations = recentMutations) { onFileSelected(file) }
+                    Surface(
+                        color = colors.glassRow,
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(1.dp, colors.borderSubtle),
+                        modifier = Modifier.clickable { onOpenAsNote() }
+                    ) {
+                        Text(
+                            text = "Note ↗",
+                            color = colors.inkSecondary,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                        )
+                    }
+                    Surface(
+                        color = colors.accentCoral.copy(alpha = if (colors.isDark) 0.16f else 0.10f),
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, colors.accentCoral.copy(alpha = 0.36f)),
+                        modifier = Modifier
+                            .size(24.dp)
+                            .tactilePressScale()
+                            .clickable { onDeleteList() }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = MarkIcons.Trash,
+                                contentDescription = "Delete ${document.parsed.title}",
+                                tint = colors.accentCoral,
+                                modifier = Modifier.size(12.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = if (isExpanded) "⌃" else "⌄",
+                        color = colors.inkPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
+            }
+
+            AnimatedVisibility(
+                visible = isExpanded,
+                enter = expandVertically(tween(MarkMotionTokens.ENTER_MS, easing = FastOutSlowInEasing)) + fadeIn(),
+                exit = shrinkVertically(tween(MarkMotionTokens.EXIT_MS, easing = FastOutSlowInEasing)) + fadeOut()
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    HorizontalDivider(color = colors.borderSubtle, thickness = 0.75.dp)
+
+                    if (document.parsed.ungroupedItems.isNotEmpty()) {
+                        document.parsed.ungroupedItems.forEach { entry ->
+                            ChecklistEntryInlineRow(
+                                entry = entry,
+                                onToggle = { onToggleItem(entry.lineIndex) },
+                                onDelete = { onDeleteItem(entry.lineIndex) }
+                            )
+                        }
+                    }
+
+                    document.parsed.groups.forEach { group ->
+                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Text(
+                                text = group.header.uppercase(Locale.US),
+                                color = colors.accentAmber,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 0.9.sp,
+                                modifier = Modifier.padding(top = 4.dp)
+                            )
+                            if (group.items.isEmpty()) {
+                                Text(
+                                    text = "No items in ${group.header} yet.",
+                                    color = colors.inkMuted,
+                                    fontSize = 11.sp
+                                )
+                            } else {
+                                group.items.forEach { entry ->
+                                    ChecklistEntryInlineRow(
+                                        entry = entry,
+                                        onToggle = { onToggleItem(entry.lineIndex) },
+                                        onDelete = { onDeleteItem(entry.lineIndex) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (document.parsed.totalCount == 0 && document.parsed.groups.isEmpty()) {
+                        Text(
+                            text = "Empty list — add an item or a store/sub-group header below.",
+                            color = colors.inkMuted,
+                            fontSize = 11.5.sp
+                        )
+                    }
+
+                    // Target group pills + + Group
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        val isDefaultSel = selectedGroup.isBlank()
+                        Surface(
+                            color = if (isDefaultSel) colors.activePillBg else colors.glassRow,
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, if (isDefaultSel) colors.activePillBg else colors.borderSubtle),
+                            modifier = Modifier.clickable { selectedGroup = "" }
+                        ) {
+                            Text(
+                                text = "General",
+                                color = if (isDefaultSel) colors.activePillInk else colors.inkSecondary,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                        document.parsed.groupHeaders.forEach { header ->
+                            val isSel = selectedGroup.equals(header, ignoreCase = true)
+                            Surface(
+                                color = if (isSel) colors.accentAmber.copy(alpha = 0.22f) else colors.glassRow,
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(1.dp, if (isSel) colors.accentAmber else colors.borderSubtle),
+                                modifier = Modifier.clickable { selectedGroup = header }
+                            ) {
+                                Text(
+                                    text = header,
+                                    color = if (isSel) colors.accentAmber else colors.inkSecondary,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                        Surface(
+                            color = colors.glassRow,
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, colors.borderStrong),
+                            modifier = Modifier.clickable { showAddGroupDialog = true }
+                        ) {
+                            Text(
+                                text = "+ Group",
+                                color = colors.inkPrimary,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    // Inline add item input
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = newItemText,
+                            onValueChange = { newItemText = it },
+                            placeholder = {
+                                Text(
+                                    text = if (selectedGroup.isNotBlank()) "Add to $selectedGroup..." else "Add item...",
+                                    fontSize = 12.sp
+                                )
+                            },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = MarkBrandPalette.BrandOrange,
+                                unfocusedBorderColor = colors.borderSubtle
+                            )
+                        )
+                        Surface(
+                            color = if (newItemText.isNotBlank()) MarkBrandPalette.BrandOrange else colors.glassRow,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .tactilePressScale(enabled = newItemText.isNotBlank())
+                                .clickable(enabled = newItemText.isNotBlank()) {
+                                    onAddItem(newItemText.trim(), selectedGroup)
+                                    newItemText = ""
+                                }
+                        ) {
+                            Text(
+                                text = "+ Add",
+                                color = if (newItemText.isNotBlank()) Color.White else colors.inkMuted,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 14.dp)
+                            )
+                        }
                     }
                 }
             }
         }
     }
+
+    if (showAddGroupDialog) {
+        var groupName by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showAddGroupDialog = false },
+            containerColor = colors.modalBg,
+            titleContentColor = colors.inkPrimary,
+            title = { Text("Add Section / Store", fontWeight = FontWeight.ExtraBold) },
+            text = {
+                OutlinedTextField(
+                    value = groupName,
+                    onValueChange = { groupName = it },
+                    placeholder = { Text("e.g., Trader Joe's, Costco, Amazon") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = groupName.isNotBlank(),
+                    onClick = {
+                        val clean = groupName.trim()
+                        onAddGroup(clean)
+                        selectedGroup = clean
+                        showAddGroupDialog = false
+                    }
+                ) { Text("Add", fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddGroupDialog = false }) {
+                    Text("Cancel", color = colors.inkMuted)
+                }
+            }
+        )
+    }
 }
 
 @Composable
-fun FileRow(
-    file: File,
-    isAnchor: Boolean = false,
-    recentMutations: Map<String, Long> = emptyMap(),
-    onClick: () -> Unit
+private fun ChecklistEntryInlineRow(
+    entry: MarkdownChecklistEntry,
+    onToggle: () -> Unit,
+    onDelete: () -> Unit
 ) {
     val colors = LocalMarkColors.current
-    val now = System.currentTimeMillis()
-    val ext = file.extension.lowercase(Locale.US)
-    val isTwinkling = recentMutations.entries.any { (k, ts) ->
-        (now - ts < 30 * 60_000L) && (k.equals(file.name, true) || file.absolutePath.endsWith(k, true))
-    } || (now - file.lastModified() < 15 * 60_000L)
-
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onClick() }
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
+            .clip(RoundedCornerShape(9.dp))
+            .background(colors.glassRow)
+            .clickable { onToggle() }
+            .padding(horizontal = 9.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.weight(1f)
+        Surface(
+            color = if (entry.checked) MarkBrandPalette.BrandOrange else Color.Transparent,
+            shape = RoundedCornerShape(5.dp),
+            border = BorderStroke(
+                1.5.dp,
+                if (entry.checked) MarkBrandPalette.BrandOrange else colors.borderStrong
+            ),
+            modifier = Modifier.size(18.dp)
         ) {
-            Text(
-                text = when {
-                    isTwinkling -> "✦"
-                    isAnchor -> "◈"
-                    ext == "json" || ext == "jsonl" -> "{}"
-                    ext == "html" || ext == "htm" -> "<>"
-                    else -> "≡"
-                },
-                color = when {
-                    isTwinkling -> colors.accentPrimary
-                    isAnchor -> colors.accentAmber
-                    ext == "json" || ext == "jsonl" -> colors.accentEmerald
-                    ext == "html" || ext == "htm" -> colors.accentCyan
-                    else -> colors.inkMuted
-                },
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold
-            )
-            Text(
-                text = file.nameWithoutExtension,
-                color = when {
-                    isTwinkling -> colors.accentPrimary
-                    isAnchor -> colors.inkPrimary
-                    else -> colors.inkSecondary
-                },
-                fontSize = 13.sp,
-                fontWeight = if (isAnchor || isTwinkling) FontWeight.Bold else FontWeight.Normal,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            if (entry.checked) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = MarkIcons.Check,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(11.dp)
+                    )
+                }
+            }
         }
         Text(
-            text = ".$ext",
+            text = entry.text,
+            color = if (entry.checked) colors.inkMuted else colors.inkPrimary,
+            fontSize = 12.5.sp,
+            textDecoration = if (entry.checked) TextDecoration.LineThrough else TextDecoration.None,
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = "✕",
             color = colors.inkMuted,
-            fontSize = 10.sp,
-            fontFamily = FontFamily.Monospace
+            fontSize = 11.sp,
+            modifier = Modifier
+                .clickable { onDelete() }
+                .padding(horizontal = 4.dp)
         )
     }
+}
+
+@Composable
+private fun CreateVaultListDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (title: String, initialGroups: List<String>) -> Unit
+) {
+    val colors = LocalMarkColors.current
+    var listTitle by remember { mutableStateOf("") }
+    var groupsCsv by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.modalBg,
+        titleContentColor = colors.inkPrimary,
+        title = { Text("New List", fontWeight = FontWeight.ExtraBold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = listTitle,
+                    onValueChange = { listTitle = it },
+                    label = { Text("List Name") },
+                    placeholder = { Text("e.g., Groceries, Amazon, Packing") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = groupsCsv,
+                    onValueChange = { groupsCsv = it },
+                    label = { Text("Optional Sections (comma-separated)") },
+                    placeholder = { Text("e.g., Trader Joe's, Costco, Amazon") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = listTitle.isNotBlank(),
+                onClick = {
+                    val groups = groupsCsv.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                    onConfirm(listTitle.trim(), groups)
+                }
+            ) { Text("Create List", fontWeight = FontWeight.Bold) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = colors.inkMuted)
+            }
+        }
+    )
+}
+
+@Composable
+private fun ChoreEditorDialog(
+    existing: ChoreItem?,
+    onDismiss: () -> Unit,
+    onSave: (ChoreItem) -> Unit,
+    onDelete: (() -> Unit)?
+) {
+    val colors = LocalMarkColors.current
+    var title by remember(existing?.title) { mutableStateOf(existing?.title.orEmpty()) }
+    var preset by remember(existing?.title) {
+        mutableStateOf(existing?.recurrencePreset() ?: ChoreRecurrencePreset.WEEKLY)
+    }
+    var customDaysText by remember(existing?.title) {
+        mutableStateOf((existing?.intervalCount ?: 3).coerceAtLeast(1).toString())
+    }
+    var isOutOfHouse by remember(existing?.title) { mutableStateOf(existing?.isOutOfHouse() == true) }
+    var weightValue by remember(existing?.title) {
+        mutableStateOf(existing?.resolvedWeightValue() ?: EffortWeightCodec.DEFAULT_LIGHT_WEIGHT)
+    }
+    var weightConfirmed by remember(existing?.title) {
+        mutableStateOf(existing?.weightConfirmed == true)
+    }
+    var assignedDay by remember(existing?.title) {
+        mutableStateOf(existing?.assignedDay?.ifBlank { "Weekend" } ?: "Weekend")
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.modalBg,
+        titleContentColor = colors.inkPrimary,
+        title = { Text(if (existing == null) "Add Recurring Chore" else "Edit Chore", fontWeight = FontWeight.ExtraBold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text("Chore Title") },
+                    placeholder = { Text("e.g., Laundry, Oil change, Vacuum") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Text("RECURRENCE", color = colors.inkMuted, fontSize = 9.5.sp, fontWeight = FontWeight.ExtraBold)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    ChoreRecurrencePreset.entries.forEach { option ->
+                        val sel = preset == option
+                        Surface(
+                            color = if (sel) colors.accentCyan.copy(alpha = 0.22f) else colors.glassRow,
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, if (sel) colors.accentCyan else colors.borderSubtle),
+                            modifier = Modifier.clickable { preset = option }
+                        ) {
+                            Text(
+                                text = option.label,
+                                color = if (sel) colors.accentCyan else colors.inkSecondary,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+                if (preset == ChoreRecurrencePreset.EVERY_X_DAYS) {
+                    OutlinedTextField(
+                        value = customDaysText,
+                        onValueChange = { customDaysText = it.filter(Char::isDigit).take(3) },
+                        label = { Text("Every X days") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                Text("LOCATION", color = colors.inkMuted, fontSize = 9.5.sp, fontWeight = FontWeight.ExtraBold)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(false to "In-House", true to "Out-of-House / Errand").forEach { (errand, label) ->
+                        val sel = isOutOfHouse == errand
+                        val accent = if (errand) colors.accentAmber else colors.accentEmerald
+                        Surface(
+                            color = if (sel) accent.copy(alpha = 0.22f) else colors.glassRow,
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, if (sel) accent else colors.borderSubtle),
+                            modifier = Modifier.clickable { isOutOfHouse = errand }
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (sel) accent else colors.inkSecondary,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+
+                Text("EFFORT WEIGHT", color = colors.inkMuted, fontSize = 9.5.sp, fontWeight = FontWeight.ExtraBold)
+                MarkContinuousWeightSlider(
+                    value = weightValue,
+                    onValueChange = {
+                        weightValue = it
+                        weightConfirmed = true
+                    },
+                    isConfirmed = weightConfirmed,
+                    accentColor = colors.accentViolet
+                )
+
+                Text("PREFERRED DAY", color = colors.inkMuted, fontSize = 9.5.sp, fontWeight = FontWeight.ExtraBold)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    listOf("Weekend", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun").forEach { day ->
+                        val sel = assignedDay.equals(day, ignoreCase = true)
+                        Surface(
+                            color = if (sel) colors.activePillBg else colors.glassRow,
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, if (sel) colors.activePillBg else colors.borderSubtle),
+                            modifier = Modifier.clickable { assignedDay = day }
+                        ) {
+                            Text(
+                                text = day,
+                                color = if (sel) colors.activePillInk else colors.inkSecondary,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = title.isNotBlank(),
+                onClick = {
+                    val base = existing ?: ChoreItem(title = title.trim())
+                    val days = customDaysText.toIntOrNull()?.coerceIn(1, 365) ?: 3
+                    onSave(
+                        base.copy(
+                            title = title.trim(),
+                            assignedDay = assignedDay,
+                            anchorDay = assignedDay,
+                            location = if (isOutOfHouse) "OUT_OF_HOUSE" else "IN_HOUSE"
+                        ).withWeightValue(weightValue, confirmed = weightConfirmed).withRecurrence(preset, days)
+                    )
+                }
+            ) { Text("Save", fontWeight = FontWeight.Bold) }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (onDelete != null) {
+                    TextButton(onClick = onDelete) {
+                        Text("Delete", color = colors.accentCoral, fontWeight = FontWeight.Bold)
+                    }
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("Cancel", color = colors.inkMuted)
+                }
+            }
+        }
+    )
 }
 
 @Composable
@@ -1208,6 +2572,7 @@ fun ObsidianMarkdownEditorView(
 
     fun launchNativeShare() {
         runCatching {
+            com.example.mark2.MarkApplication.pruneStaleSharedExports(context.cacheDir)
             val exportDir = File(context.cacheDir, "shared_exports").apply { mkdirs() }
             val exportFile = File(exportDir, file.name)
             exportFile.writeText(rawText)
@@ -1278,7 +2643,7 @@ fun ObsidianMarkdownEditorView(
                 mutable[index] = newLineContent
             }
             rawText = mutable.joinToString("\n")
-            runCatching { file.writeText(rawText) }
+            VaultFileStore.atomicWriteText(file, rawText)
         }
     }
 
@@ -1346,7 +2711,7 @@ fun ObsidianMarkdownEditorView(
                             }
                     ) {
                         Text(
-                            text = if (isRawSourceMode) "</> Source" else "👁 Preview",
+                            text = if (isRawSourceMode) "Source" else "Preview",
                             color = if (isRawSourceMode) colors.accentViolet else colors.inkSecondary,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
@@ -1399,7 +2764,7 @@ fun ObsidianMarkdownEditorView(
                     value = rawText,
                     onValueChange = {
                         rawText = it
-                        runCatching { file.writeText(it) }
+                        VaultFileStore.atomicWriteText(file, it)
                     },
                     modifier = Modifier
                         .weight(1f)
@@ -1414,10 +2779,22 @@ fun ObsidianMarkdownEditorView(
                     cursorBrush = SolidColor(colors.accentPrimary)
                 )
             } else {
+                val editorHazeState = LocalHazeState.current
                 LazyColumn(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
+                        .then(
+                            if (editorHazeState != null) {
+                                Modifier.hazeSource(
+                                    state = editorHazeState,
+                                    zIndex = MarkHazeLayers.SCROLL_CONTENT_Z,
+                                    key = "library_editor_scroll"
+                                )
+                            } else {
+                                Modifier
+                            }
+                        )
                         .padding(horizontal = 20.dp),
                     contentPadding = PaddingValues(top = 16.dp, bottom = 80.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -1571,7 +2948,7 @@ fun ObsidianMarkdownEditorView(
                     "[[Link]]" to { updateLine(targetIdx, "$currentLine [[Note]]") },
                     "+ Line" to {
                         rawText = "$rawText\n"
-                        runCatching { file.writeText(rawText) }
+                        VaultFileStore.atomicWriteText(file, rawText)
                         activeLineIdx = lines.size
                     }
                 )
@@ -1627,7 +3004,7 @@ fun ObsidianMarkdownEditorView(
             ) {
                 Column(modifier = Modifier.padding(vertical = 6.dp)) {
                     EditorOverflowActionRow(
-                        icon = "📤",
+                        icon = Icons.Rounded.Share,
                         title = "Share",
                         subtitle = "Send file via Android sheet",
                         onClick = {
@@ -1637,7 +3014,7 @@ fun ObsidianMarkdownEditorView(
                     )
                     HorizontalDivider(color = colors.borderSubtle, thickness = 0.75.dp)
                     EditorOverflowActionRow(
-                        icon = "🖨️",
+                        icon = MarkIcons.Print,
                         title = "Print / PDF",
                         subtitle = "Styled document or Save PDF",
                         onClick = {
@@ -1647,7 +3024,7 @@ fun ObsidianMarkdownEditorView(
                     )
                     HorizontalDivider(color = colors.borderSubtle, thickness = 0.75.dp)
                     EditorOverflowActionRow(
-                        icon = "💾",
+                        icon = MarkIcons.Download,
                         title = "Save As…",
                         subtitle = "Export copy to device",
                         onClick = {
@@ -1663,7 +3040,7 @@ fun ObsidianMarkdownEditorView(
 
 @Composable
 private fun EditorOverflowActionRow(
-    icon: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
     title: String,
     subtitle: String,
     onClick: () -> Unit
@@ -1677,7 +3054,12 @@ private fun EditorOverflowActionRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Text(text = icon, fontSize = 15.sp)
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = colors.inkPrimary,
+            modifier = Modifier.size(16.dp)
+        )
         Column {
             Text(
                 text = title,
@@ -2068,14 +3450,14 @@ private fun folderDisplayLabel(folderKey: String): String = when {
 
 private fun folderStarColor(folderKey: String, isDark: Boolean): Color = when {
     folderKey.startsWith("00_") -> if (isDark) Color(0xFFFBBF24) else Color(0xFFB45309) // Warm Amber / Ochre
-    folderKey.startsWith("01_") -> if (isDark) Color(0xFFFB7185) else Color(0xFFE05A47) // Coral / Vermilion
-    folderKey.startsWith("02_") -> if (isDark) Color(0xFF38BDF8) else Color(0xFF0369A1) // Celestial Cyan / Cobalt
+    folderKey.startsWith("01_") -> if (isDark) Color(0xFFF65E1D) else Color(0xFFDF4716) // Burnt Orange
+    folderKey.startsWith("02_") -> if (isDark) Color(0xFF00FFFF) else Color(0xFF0E7490) // Optical Cyan / Teal
     folderKey.startsWith("03_") -> if (isDark) Color(0xFF34D399) else Color(0xFF047857) // Emerald / Pine
-    folderKey.startsWith("04_") -> if (isDark) Color(0xFFC084FC) else Color(0xFF7C3AED) // Amethyst / Plum
-    folderKey.startsWith("05_") -> if (isDark) Color(0xFF818CF8) else Color(0xFF4338CA) // Indigo / Royal Blue
+    folderKey.startsWith("04_") -> if (isDark) Color(0xFFDF4716) else Color(0xFFC2410C) // Burnt Terracotta / Copper
+    folderKey.startsWith("05_") -> if (isDark) Color(0xFFE9E2CF) else Color(0xFF45464C) // Warm Cream / Slate
     folderKey.startsWith("10_") -> if (isDark) Color(0xFF94A3B8) else Color(0xFF475569) // Silver / Slate
-    folderKey.startsWith("99_") -> if (isDark) Color(0xFF9CA3AF) else Color(0xFF6B7280) // Muted Taupe
-    else -> if (isDark) Color(0xFF67E8F9) else Color(0xFF0E7490)
+    folderKey.startsWith("99_") -> if (isDark) Color(0xFF8A8579) else Color(0xFF6B6C73) // Warm Muted Neutral
+    else -> if (isDark) Color(0xFF00FFFF) else Color(0xFF0E7490)
 }
 
 private fun satelliteShortLabel(file: File): String = when (file.name.lowercase(Locale.US)) {
@@ -2099,7 +3481,7 @@ private fun satelliteShortLabel(file: File): String = when (file.name.lowercase(
     "coach_telemetry.json" -> "TELEMETRY"
     "station_sitreps.json" -> "SITREPS"
     "persistent_trackers.json" -> "TRACKERS"
-    "odysseus_profile.json" -> "ODYSSEUS"
+    "odysseus_profile.json" -> "RESEARCH"
     "editorial_queue.json" -> "EDITORIAL"
     "wellness_checkins.json" -> "WELLNESS"
     "workspace_ui_state.json" -> "UI STATE"
@@ -2201,26 +3583,34 @@ fun NodesView(
             .sorted()
     }
 
-    // Continuous subtle twinkle animation for recently modified nodes
-    val infiniteTransition = rememberInfiniteTransition(label = "node_twinkle")
-    val twinklePulse by infiniteTransition.animateFloat(
-        initialValue = 0.35f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1250, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "twinkle_alpha"
-    )
-    val twinkleRadiusMultiplier by infiniteTransition.animateFloat(
-        initialValue = 1.6f,
-        targetValue = 2.95f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1250, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "twinkle_radius"
-    )
+    // Continuous subtle twinkle animation for recently modified nodes (disabled under reduced motion)
+    val reducedMotion = rememberReducedMotionEnabled()
+    val twinklePulse: Float
+    val twinkleRadiusMultiplier: Float
+    if (reducedMotion) {
+        twinklePulse = 0.72f
+        twinkleRadiusMultiplier = 2.0f
+    } else {
+        val infiniteTransition = rememberInfiniteTransition(label = "node_twinkle")
+        twinklePulse = infiniteTransition.animateFloat(
+            initialValue = 0.35f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1250, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "twinkle_alpha"
+        ).value
+        twinkleRadiusMultiplier = infiniteTransition.animateFloat(
+            initialValue = 1.6f,
+            targetValue = 2.95f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1250, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "twinkle_radius"
+        ).value
+    }
 
     val labelPaint = remember {
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -2280,13 +3670,13 @@ fun NodesView(
             val regularMdFiles = allMdFiles.filterNot {
                 it.absolutePath in operationalPaths ||
                     it.absolutePath in coreThreePaths ||
-                    it.name.equals("Mark_Soul.md", true) ||
-                    it.name.equals("User_Information.md", true) ||
-                    it.name.equals("Preferences.md", true) ||
-                    it.name.equals("Grocery_List.md", true) ||
-                    it.name.equals("Household_Inventory.md", true) ||
-                    it.name.equals("Meal_Plan.md", true) ||
-                    it.name.equals("Athletics_Log.md", true)
+                    it.name.equals(MarkConfig.SOUL_FILE.name, true) ||
+                    it.name.equals(MarkConfig.USER_INFO_FILE.name, true) ||
+                    it.name.equals(MarkConfig.PREFERENCES_FILE.name, true) ||
+                    it.name.equals(MarkConfig.GROCERY_FILE.name, true) ||
+                    it.name.equals(MarkConfig.INVENTORY_FILE.name, true) ||
+                    it.name.equals(MarkConfig.MEALS_FILE.name, true) ||
+                    it.name.equals(MarkConfig.ATHLETICS_LOG_FILE.name, true)
             }.sortedWith(compareBy<File> { resolveFolderKey(it) }.thenBy { it.name })
 
             val stepPx = 74f
@@ -2298,7 +3688,7 @@ fun NodesView(
             builtNodes.add(
                 NodeInfo(
                     file = markSoulFile,
-                    title = "Mark_Soul.md",
+                    title = "Mark Voice",
                     x = cx - anchorSpanX,
                     y = cy + 16f,
                     role = "left_anchor",
@@ -2308,7 +3698,7 @@ fun NodesView(
             builtNodes.add(
                 NodeInfo(
                     file = prefsMdFile,
-                    title = "Preferences.md",
+                    title = "Preferences",
                     x = cx,
                     y = cy - 26f,
                     role = "center_hub",
@@ -2318,7 +3708,7 @@ fun NodesView(
             builtNodes.add(
                 NodeInfo(
                     file = userInfoFile,
-                    title = "User_Information.md",
+                    title = "About You",
                     x = cx + anchorSpanX,
                     y = cy + 16f,
                     role = "right_anchor",
@@ -2965,20 +4355,31 @@ fun NodesView(
                                 .tactilePressScale()
                                 .clickable { showModelMenu = true }
                         ) {
-                            val badgeText = buildString {
-                                append(if (isNativeEmbeddingActive) "✦ EmbeddingGemma" else "◈ Hash Fallback")
-                                if (isIndexingSemantic) append(" …")
-                                else if (showSemanticEdges && semanticEdges.isNotEmpty()) append(" (${semanticEdges.size})")
-                            }
-                            Text(
-                                text = badgeText,
-                                color = if (isNativeEmbeddingActive) colors.accentViolet else colors.inkPrimary,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                softWrap = false,
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                            )
+                            ) {
+                                Icon(
+                                    imageVector = MarkIcons.Spark,
+                                    contentDescription = null,
+                                    tint = if (isNativeEmbeddingActive) colors.accentViolet else colors.inkPrimary,
+                                    modifier = Modifier.size(11.dp)
+                                )
+                                val badgeText = buildString {
+                                    append("Smart Links")
+                                    if (isIndexingSemantic) append(" …")
+                                    else if (showSemanticEdges && semanticEdges.isNotEmpty()) append(" (${semanticEdges.size})")
+                                }
+                                Text(
+                                    text = badgeText,
+                                    color = if (isNativeEmbeddingActive) colors.accentViolet else colors.inkPrimary,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
                         }
 
                         DropdownMenu(
@@ -2988,7 +4389,7 @@ fun NodesView(
                             DropdownMenuItem(
                                 text = {
                                     Text(
-                                        text = if (showSemanticEdges) "Hide Semantic Edges" else "Show Semantic Edges",
+                                        text = if (showSemanticEdges) "Hide Related Links" else "Show Related Links",
                                         fontWeight = FontWeight.Bold
                                     )
                                 },
@@ -2998,31 +4399,13 @@ fun NodesView(
                                 }
                             )
                             DropdownMenuItem(
-                                text = { Text("↻ Re-index Semantic Edges") },
+                                text = { Text("Refresh Links") },
                                 onClick = {
                                     showSemanticEdges = true
                                     semanticRefreshTick++
                                     showModelMenu = false
                                 }
                             )
-                            HorizontalDivider()
-                            availableModels.forEach { model ->
-                                val isCurrent = model.equals(activeEmbedModelName, ignoreCase = true)
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            text = if (isCurrent) "✓ $model" else model,
-                                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal
-                                        )
-                                    },
-                                    onClick = {
-                                        repository.setEmbedModel(model)
-                                        LlmEngine.switchEmbeddingModel(model)
-                                        semanticRefreshTick++
-                                        showModelMenu = false
-                                    }
-                                )
-                            }
                         }
                     }
 
@@ -3167,7 +4550,7 @@ fun NodesView(
                                 fontWeight = FontWeight.ExtraBold
                             )
                             Text(
-                                text = "Orbit Ops",
+                                text = "Live Lists",
                                 color = colors.inkSecondary,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -3205,13 +4588,24 @@ fun NodesView(
                             shape = RoundedCornerShape(50),
                             border = BorderStroke(1.dp, colors.accentCyan.copy(alpha = 0.55f))
                         ) {
-                            Text(
-                                text = "✨ ${recentMutations.size} Live Update(s)",
-                                color = colors.accentCyan,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                            )
+                            ) {
+                                Icon(
+                                    imageVector = MarkIcons.Spark,
+                                    contentDescription = null,
+                                    tint = colors.accentCyan,
+                                    modifier = Modifier.size(11.dp)
+                                )
+                                Text(
+                                    text = "${recentMutations.size} Recent Update(s)",
+                                    color = colors.accentCyan,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                     }
                 }
@@ -3241,7 +4635,7 @@ fun NodesView(
                 decorationBox = { innerTextField ->
                     if (searchQuery.isEmpty()) {
                         Text(
-                            text = "Filter constellations, satellites, or semantic vector search…",
+                            text = "Search notes, folders, and related topics…",
                             color = colors.inkMuted,
                             fontSize = 12.5.sp
                         )
@@ -3253,65 +4647,13 @@ fun NodesView(
     }
 }
 
-@OptIn(ExperimentalSharedTransitionApi::class)
-@Composable
-fun ArtifactsView(
-    repository: VaultRepository,
-    onLaunchArtifact: (PrepArtifact) -> Unit,
-    onEditArtifact: (PrepArtifact) -> Unit,
-    sharedTransitionScope: SharedTransitionScope?,
-    animatedVisibilityScope: AnimatedVisibilityScope?
-) {
-    val artifacts by repository.artifacts.collectAsState()
-
-    Box(modifier = Modifier.fillMaxSize()) {
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(2),
-            modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
-            contentPadding = PaddingValues(top = 16.dp, bottom = 40.dp)
-        ) {
-            items(artifacts, key = { it.id }) { artifact ->
-                ArtifactGlassCard(
-                    artifact = artifact,
-                    onLaunch = { onLaunchArtifact(artifact) },
-                    onEdit = { onEditArtifact(artifact) },
-                    onDelete = { repository.deleteArtifact(artifact.id) },
-                    sharedTransitionScope = sharedTransitionScope,
-                    animatedVisibilityScope = animatedVisibilityScope
-                )
-            }
-        }
-    }
-}
-
 @Composable
 fun ArtifactScreenOverlay(
     artifact: PrepArtifact,
-    initialEditMode: Boolean = false,
-    onSaveHtml: ((PrepArtifact, String) -> Unit)? = null,
-    onTweakWithMark: ((PrepArtifact) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val colors = LocalMarkColors.current
-    val context = LocalContext.current
-    androidx.activity.compose.BackHandler { onDismiss() }
-
-    val initialDiskHtml = remember(artifact.id, artifact.filePath, artifact.htmlContent) {
-        if (artifact.htmlContent.isNotBlank()) {
-            artifact.htmlContent
-        } else if (artifact.filePath.isNotBlank()) {
-            val f = File(artifact.filePath)
-            if (f.exists()) runCatching { f.readText() }.getOrDefault("") else ""
-        } else ""
-    }
-
-    val isWebApp = artifact.artifactType == "WEB_APP" || initialDiskHtml.isNotBlank()
-    var activeHtml by remember(artifact.id) { mutableStateOf(initialDiskHtml) }
-    var editableHtml by remember(artifact.id) { mutableStateOf(initialDiskHtml) }
-    var isEditMode by remember(artifact.id, initialEditMode) { mutableStateOf(initialEditMode && isWebApp) }
-    var reloadNonce by remember(artifact.id) { mutableIntStateOf(0) }
+    BackHandler { onDismiss() }
 
     Box(
         modifier = Modifier
@@ -3325,7 +4667,6 @@ fun ArtifactScreenOverlay(
             modifier = Modifier.fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // --- HEADER ROW ---
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -3333,7 +4674,7 @@ fun ArtifactScreenOverlay(
             ) {
                 Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                     Text(
-                        text = if (isWebApp) "🧪 INTERACTIVE ARTIFACT" else "✨ PREP ARTIFACT",
+                        text = "SAVED GUIDE",
                         color = colors.accentViolet,
                         fontSize = 9.5.sp,
                         fontWeight = FontWeight.ExtraBold,
@@ -3367,350 +4708,32 @@ fun ArtifactScreenOverlay(
                 }
             }
 
-            // --- ACTION BAR: [▶ Play | ✎ Edit] + [✦ Tweak with Mark] ---
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                if (isWebApp) {
+                if (artifact.summary.isNotBlank()) {
+                    Text(text = artifact.summary, color = colors.inkSecondary, fontSize = 14.sp)
+                }
+
+                artifact.steps.forEachIndexed { idx, step ->
                     Surface(
                         color = colors.glassCard,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, colors.borderSubtle)
-                    ) {
-                        Row(modifier = Modifier.padding(3.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Surface(
-                                color = if (!isEditMode) colors.activePillBg else Color.Transparent,
-                                shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier
-                                    .tactilePressScale()
-                                    .clickable { isEditMode = false }
-                            ) {
-                                Text(
-                                    text = "▶ Play",
-                                    color = if (!isEditMode) colors.activePillInk else colors.inkSecondary,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                                )
-                            }
-                            Surface(
-                                color = if (isEditMode) colors.activePillBg else Color.Transparent,
-                                shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier
-                                    .tactilePressScale()
-                                    .clickable { isEditMode = true }
-                            ) {
-                                Text(
-                                    text = "✎ Edit",
-                                    color = if (isEditMode) colors.activePillInk else colors.inkSecondary,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                                )
-                            }
-                        }
-                    }
-                } else {
-                    Spacer(modifier = Modifier.width(1.dp))
-                }
-
-                if (onTweakWithMark != null) {
-                    Surface(
-                        color = colors.accentCyan.copy(alpha = if (colors.isDark) 0.18f else 0.12f),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, colors.accentCyan.copy(alpha = 0.50f)),
-                        modifier = Modifier
-                            .tactilePressScale()
-                            .clickable { onTweakWithMark(artifact.copy(htmlContent = activeHtml)) }
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, colors.borderSubtle),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = "✦ Tweak with Mark",
-                            color = colors.accentCyan,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
+                            text = "${idx + 1}. $step",
+                            color = colors.inkPrimary,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(12.dp)
                         )
                     }
                 }
-            }
-
-            // --- BODY: PLAY WEBVIEW / EDIT CODE / LEGACY PREP STEPS ---
-            if (isWebApp && !isEditMode) {
-                Surface(
-                    color = colors.glassCard,
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, colors.borderStrong),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                        .clip(RoundedCornerShape(16.dp))
-                ) {
-                    androidx.compose.ui.viewinterop.AndroidView(
-                        modifier = Modifier.fillMaxSize(),
-                        factory = { ctx ->
-                            WebView(ctx).apply {
-                                settings.javaScriptEnabled = true
-                                settings.domStorageEnabled = false
-                                settings.allowFileAccess = false
-                                settings.allowContentAccess = false
-                                settings.useWideViewPort = true
-                                settings.loadWithOverviewMode = true
-                                webViewClient = object : WebViewClient() {
-                                    override fun shouldInterceptRequest(
-                                        view: WebView?,
-                                        request: WebResourceRequest?
-                                    ): WebResourceResponse? {
-                                        val urlStr = request?.url?.toString().orEmpty()
-                                        val scheme = request?.url?.scheme?.lowercase(Locale.US).orEmpty()
-                                        if (urlStr.equals("about:blank", ignoreCase = true) ||
-                                            scheme == "data" ||
-                                            scheme == "about"
-                                        ) {
-                                            return null
-                                        }
-                                        return WebResourceResponse(
-                                            "text/plain",
-                                            "utf-8",
-                                            403,
-                                            "Blocked",
-                                            emptyMap(),
-                                            ByteArrayInputStream(ByteArray(0))
-                                        )
-                                    }
-
-                                    override fun shouldOverrideUrlLoading(
-                                        view: WebView?,
-                                        request: WebResourceRequest?
-                                    ): Boolean = true
-                                }
-                                setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                                setOnTouchListener { v, _ ->
-                                    v.parent?.requestDisallowInterceptTouchEvent(true)
-                                    false
-                                }
-                                loadDataWithBaseURL(null, activeHtml, "text/html", "utf-8", null)
-                                tag = reloadNonce
-                            }
-                        },
-                        update = { webView ->
-                            if (webView.tag != reloadNonce) {
-                                webView.tag = reloadNonce
-                                webView.loadDataWithBaseURL(null, activeHtml, "text/html", "utf-8", null)
-                            }
-                        }
-                    )
-                }
-            } else if (isWebApp && isEditMode) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Surface(
-                        color = colors.glassInput,
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, colors.borderStrong),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .verticalScroll(rememberScrollState())
-                                .padding(12.dp)
-                        ) {
-                            BasicTextField(
-                                value = editableHtml,
-                                onValueChange = { editableHtml = it },
-                                textStyle = TextStyle(
-                                    color = colors.inkPrimary,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 12.sp,
-                                    lineHeight = 18.sp
-                                ),
-                                cursorBrush = SolidColor(colors.accentCyan),
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = artifact.filePath.substringAfterLast('/').ifBlank { "06_Artifacts/*.html" },
-                            color = colors.inkMuted,
-                            fontSize = 11.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f).padding(end = 8.dp)
-                        )
-                        Surface(
-                            color = colors.accentEmerald,
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier
-                                .tactilePressScale()
-                                .clickable {
-                                    activeHtml = editableHtml
-                                    reloadNonce++
-                                    onSaveHtml?.invoke(artifact, editableHtml)
-                                    isEditMode = false
-                                    Toast.makeText(context, "Saved & reloaded mini-app", Toast.LENGTH_SHORT).show()
-                                }
-                        ) {
-                            Text(
-                                text = "▶ Save & Play",
-                                color = colors.heroInk,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
-                            )
-                        }
-                    }
-                }
-            } else {
-                // Legacy PREP artifact fallback
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    if (artifact.summary.isNotBlank()) {
-                        Text(text = artifact.summary, color = colors.inkSecondary, fontSize = 14.sp)
-                    }
-
-                    artifact.steps.forEachIndexed { idx, step ->
-                        Surface(
-                            color = colors.glassCard,
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, colors.borderSubtle),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                text = "${idx + 1}. $step",
-                                color = colors.inkPrimary,
-                                fontSize = 13.sp,
-                                modifier = Modifier.padding(12.dp)
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalSharedTransitionApi::class)
-@Composable
-fun ArtifactGlassCard(
-    artifact: PrepArtifact,
-    onLaunch: () -> Unit,
-    onEdit: () -> Unit,
-    onDelete: () -> Unit,
-    sharedTransitionScope: SharedTransitionScope?,
-    animatedVisibilityScope: AnimatedVisibilityScope?
-) {
-    val colors = LocalMarkColors.current
-    var drawerOpen by remember { mutableStateOf(false) }
-
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Box(
-            modifier = Modifier
-                .size(160.dp)
-                .markGlass(cornerRadius = 24.dp)
-                .border(1.dp, colors.borderGlass, RoundedCornerShape(24.dp))
-                .pointerInput(Unit) {
-                    detectTapGestures(
-                        onLongPress = { onDelete() },
-                        onTap = {
-                            if (drawerOpen) {
-                                onLaunch()
-                            } else {
-                                drawerOpen = true
-                            }
-                        }
-                    )
-                }
-        ) {
-            val modifierWithSharedBounds = if (sharedTransitionScope != null && animatedVisibilityScope != null) {
-                with(sharedTransitionScope) {
-                    Modifier.sharedBounds(
-                        sharedContentState = rememberSharedContentState(key = "artifact_${artifact.id}"),
-                        animatedVisibilityScope = animatedVisibilityScope
-                    )
-                }
-            } else Modifier
-
-            Column(
-                modifier = modifierWithSharedBounds
-                    .fillMaxSize()
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.Center,
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(64.dp)
-                        .clip(CircleShape)
-                        .background(colors.accentCyan.copy(alpha = 0.18f))
-                        .border(1.dp, colors.accentCyan, CircleShape),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text("📦", fontSize = 32.sp)
-                }
-                Spacer(modifier = Modifier.height(12.dp))
-                Text(
-                    text = artifact.taskTitle,
-                    color = colors.inkPrimary,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-
-        AnimatedVisibility(
-            visible = drawerOpen,
-            enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
-            exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut()
-        ) {
-            Row(
-                modifier = Modifier
-                    .padding(top = 8.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(colors.glassCardElevated)
-                    .border(1.dp, colors.borderSubtle, RoundedCornerShape(16.dp))
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(24.dp)
-            ) {
-                Text(
-                    text = "✏️",
-                    fontSize = 20.sp,
-                    modifier = Modifier.clickable {
-                        drawerOpen = false
-                        onEdit()
-                    }
-                )
-                Text(
-                    text = "▶️",
-                    fontSize = 20.sp,
-                    modifier = Modifier.clickable {
-                        drawerOpen = false
-                        onLaunch()
-                    }
-                )
             }
         }
     }

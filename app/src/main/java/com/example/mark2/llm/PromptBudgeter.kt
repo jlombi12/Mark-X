@@ -55,6 +55,53 @@ enum class ContextTier(
 object PromptBudgeter {
     const val MAX_SOUL_VOICE_CHARS = 600
 
+    private val gemmaControlTokenRegex = Regex("""<\|[^|>]+\|?>|<[^|>]*\|>""", RegexOption.IGNORE_CASE)
+    private val thinkTagRegex = Regex("""</?think>""", RegexOption.IGNORE_CASE)
+    private val compiledBriefTagRegex = Regex("""</?compiled_situation_brief>""", RegexOption.IGNORE_CASE)
+    private val silentVerifierRegex = Regex("""\[SILENT TOOL VERIFIER[^\]]*\]?""", RegexOption.IGNORE_CASE)
+    private val silentRecoveryRegex = Regex("""\[SILENT RECOVERY[^\]]*\]?""", RegexOption.IGNORE_CASE)
+    private val liveStateHeaderRegex = Regex("""##\s*Live State\b""", RegexOption.IGNORE_CASE)
+    private val structuralRolePrefixRegex = Regex("""(?i)\b(?:User|Mark)\s*:""")
+    private val untrustedWrapperTagRegex = Regex("""</?(?:untrusted_capture|untrusted_input|source_excerpt)>""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Strips Gemma 4 control tokens (`<|...|>` / `<|...>` / `<...|>`), `<think>` tags,
+     * and Mark structural markers (`<compiled_situation_brief>`, `[SILENT TOOL VERIFIER`,
+     * `[SILENT RECOVERY`, `## Live State`, `User:`, `Mark:`) from untrusted pasted text,
+     * attached files, RAG notes, and web snippets before prompt assembly.
+     */
+    fun sanitizeUntrustedText(raw: String): String {
+        if (raw.isBlank()) return ""
+        return raw
+            .replace(gemmaControlTokenRegex, " ")
+            .replace(thinkTagRegex, " ")
+            .replace(compiledBriefTagRegex, " ")
+            .replace(silentVerifierRegex, " ")
+            .replace(silentRecoveryRegex, " ")
+            .replace(liveStateHeaderRegex, " ")
+            .replace(structuralRolePrefixRegex, " ")
+            .replace(untrustedWrapperTagRegex, " ")
+            .replace(Regex("""[ \t]{2,}"""), " ")
+            .replace(Regex("""\n{3,}"""), "\n\n")
+            .trim()
+    }
+
+    /**
+     * Strips only raw model control tokens from trusted internal blocks (like Live State)
+     * without stripping Mark's own structural headings.
+     */
+    fun stripControlTokensOnly(raw: String): String {
+        if (raw.isBlank()) return ""
+        return raw
+            .replace(gemmaControlTokenRegex, " ")
+            .replace(thinkTagRegex, " ")
+    }
+
+    fun wrapUntrustedCapture(raw: String): String {
+        val safe = sanitizeUntrustedText(raw)
+        return "<untrusted_capture>\n$safe\n</untrusted_capture>"
+    }
+
     data class BudgetedPrompt(
         val systemPrefix: String,
         val dynamicTail: String,
@@ -134,7 +181,7 @@ object PromptBudgeter {
         }
 
         val cleanPrefix = systemInstruction.trim().take(tier.maxPrefixChars)
-        val cleanPrompt = userPrompt.trim().take(tier.maxPromptChars)
+        val cleanPrompt = sanitizeUntrustedText(userPrompt).take(tier.maxPromptChars)
         var liveBudget = tier.maxLiveTailChars
         var ragBudget = tier.maxRagChars
         var historyBudget = tier.maxHistoryChars
@@ -150,8 +197,8 @@ object PromptBudgeter {
             historyBudget = if (tier.maxHistoryChars > 0) (historyBudget * scale).toInt().coerceAtLeast(200) else 0
         }
 
-        val trimmedLive = liveContextBlock.trim().take(liveBudget)
-        val trimmedRag = if (ragBudget > 0) ragContext.trim().take(ragBudget) else ""
+        val trimmedLive = stripControlTokensOnly(liveContextBlock.trim()).take(liveBudget)
+        val trimmedRag = if (ragBudget > 0) sanitizeUntrustedText(ragContext).take(ragBudget) else ""
 
         // Keep newest turns first; gracefully drop the oldest turns if over budget
         val keptTurns = mutableListOf<String>()
@@ -159,7 +206,7 @@ object PromptBudgeter {
         if (historyBudget > 0) {
             for (turn in recentTurns.takeLast(8).asReversed()) {
                 val speaker = if (turn.role == "user") "User" else "Mark"
-                val text = sanitizeTurn(turn.text).take(360)
+                val text = sanitizeUntrustedText(sanitizeTurn(turn.text)).take(360)
                 if (text.isBlank()) continue
                 val line = "$speaker: $text"
                 if (usedHistoryChars + line.length > historyBudget && keptTurns.isNotEmpty()) break

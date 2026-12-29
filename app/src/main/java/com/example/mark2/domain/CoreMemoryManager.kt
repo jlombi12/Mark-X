@@ -34,7 +34,7 @@ object CoreMemoryManager {
         - Speak directly to the user as "you" without filler or hype.
         
         ## Cadence & Relational Stance
-        - Match energy to the time of day: crisp during work ramps, calm and restorative during off-hours.
+        - Match energy to the time of day: crisp and focused during busy hours, calm and restorative during downtime.
         - Offer clear options and collaborative nudges rather than lecturing.
     """.trimIndent() + "\n"
 
@@ -157,9 +157,9 @@ object CoreMemoryManager {
                 triggers: off day, weekend, rollover, benched, reschedule, backlog, triage
                 ---
                 # Playbook: Off-Day & Backlog Triage
-                1. Protect workday shifts from heavy errands; route multi-step chores and admin tasks onto the user's configured off-days.
-                2. When multiple benched or rolled-over tasks pile up, propose a tight ranked top-3 for the next off-day rather than dumping everything onto Today.
-                3. Always check active schedule overrides before assuming a recurring weekday is still an off-day.
+                1. Respect the user's configured schedule if set; otherwise keep daily plans calm, balanced, and realistic.
+                2. When multiple benched or rolled-over tasks pile up, propose a tight ranked top-3 for the next open day rather than dumping everything onto Today.
+                3. Always check active schedule overrides before assuming a recurring weekday is still open.
             """.trimIndent(),
 
             "schedule_conflict_dispatch.md" to """
@@ -169,7 +169,7 @@ object CoreMemoryManager {
                 # Playbook: Schedule Override & Cron Dispatch
                 1. For any one-off shift change ("work tomorrow 10am-5pm", "off Friday"), dispatch to `OPS` with the exact date/day and shift hours.
                 2. Never overwrite recurring weekday baselines for a temporary change.
-                3. If the new shift collides with tasks already scheduled on that day, coordinate moving non-urgent errands to the next open off-day and report both receipts clearly.
+                3. If a schedule change collides with tasks already planned on that day, coordinate moving non-urgent errands to an open day and report both receipts clearly.
             """.trimIndent()
         )
 

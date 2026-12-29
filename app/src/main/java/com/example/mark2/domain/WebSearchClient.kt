@@ -26,7 +26,7 @@ object WebSearchClient {
     private const val MAX_PAGE_TEXT_CHARS = 12_000
 
     const val OFFLINE_GATE_BLOCK_MSG =
-        "Outbound web access blocked: Offline Hard-Gate (Local-Only Lock) is enabled."
+        "Web lookup is turned off in Settings. Turn on 'Allow web lookup for current facts' to search the web."
 
     @Volatile
     var offlineGateProvider: () -> Boolean = { false }
@@ -85,7 +85,7 @@ object WebSearchClient {
         limit: Int = 4
     ): SearchResponse = withContext(Dispatchers.IO) {
         if (isOfflineGateActive()) {
-            return@withContext SearchResponse("Blocked (Local-Only)", emptyList())
+            return@withContext SearchResponse("Web Lookup Off", emptyList())
         }
         val boundedLimit = limit.coerceIn(1, 4)
         if (firecrawlKey.isNotBlank()) {
@@ -368,31 +368,51 @@ object WebSearchClient {
 
     suspend fun fetchJinaReaderMarkdown(urlStr: String): String? = withContext(Dispatchers.IO) {
         if (isOfflineGateActive()) return@withContext null
+        val normalized = normalizeUrl(urlStr)
+        val validated = validatePublicHttpsUrl(normalized) ?: return@withContext null
         withTimeoutOrNull(FETCH_TIMEOUT_MS) {
             NetworkProofMonitor.setActiveWebProvider("Jina")
             try {
                 runCatching {
-                    val normalized = normalizeUrl(urlStr)
-                    val jinaUrl = URL("https://r.jina.ai/$normalized")
-                    val conn = (jinaUrl.openConnection() as HttpURLConnection).apply {
-                        requestMethod = "GET"
-                        instanceFollowRedirects = true
-                        setRequestProperty("User-Agent", BROWSER_UA)
-                        setRequestProperty("Accept", "text/markdown, text/plain;q=0.9")
-                        connectTimeout = CONNECT_TIMEOUT_MS
-                        readTimeout = READ_TIMEOUT_MS
-                    }
-                    try {
-                        val code = conn.responseCode
-                        val body = if (code in 200..299) {
-                            readBoundedText(conn.inputStream, MAX_PAGE_TEXT_CHARS).trim()
-                        } else {
-                            ""
+                    var currentUrl = "https://r.jina.ai/$validated"
+                    var redirects = 0
+                    val maxRedirects = 5
+                    while (true) {
+                        val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                            requestMethod = "GET"
+                            instanceFollowRedirects = false
+                            setRequestProperty("User-Agent", BROWSER_UA)
+                            setRequestProperty("Accept", "text/markdown, text/plain;q=0.9")
+                            connectTimeout = CONNECT_TIMEOUT_MS
+                            readTimeout = READ_TIMEOUT_MS
                         }
-                        body.takeIf { it.length >= 120 && !it.startsWith("Warning: Target URL returned error", true) }
-                    } finally {
-                        runCatching { conn.disconnect() }
+                        try {
+                            val code = conn.responseCode
+                            if (code in 300..399) {
+                                val location = conn.getHeaderField("Location")
+                                if (location.isNullOrBlank() || redirects >= maxRedirects) {
+                                    return@runCatching null
+                                }
+                                val resolvedNext = runCatching { URL(URL(currentUrl), location).toString() }.getOrNull()
+                                val validatedNext = resolvedNext?.let { validatePublicHttpsUrl(it) }
+                                    ?: return@runCatching null
+                                currentUrl = validatedNext
+                                redirects++
+                                continue
+                            }
+                            val body = if (code in 200..299) {
+                                readBoundedText(conn.inputStream, MAX_PAGE_TEXT_CHARS).trim()
+                            } else {
+                                ""
+                            }
+                            return@runCatching body.takeIf {
+                                it.length >= 120 && !it.startsWith("Warning: Target URL returned error", true)
+                            }
+                        } finally {
+                            runCatching { conn.disconnect() }
+                        }
                     }
+                    null
                 }.getOrNull()
             } finally {
                 NetworkProofMonitor.setActiveWebProvider(null)
@@ -424,6 +444,8 @@ object WebSearchClient {
         if (isOfflineGateActive()) {
             return@withContext ScrapedPage(url = normalizedUrl, error = OFFLINE_GATE_BLOCK_MSG)
         }
+        val validated = validatePublicHttpsUrl(normalizedUrl)
+            ?: return@withContext ScrapedPage(url = normalizedUrl, error = "Blocked non-public or non-HTTPS URL")
         val errors = mutableListOf<String>()
 
         // Layer 1: Firecrawl v2 (Primary scrape when API key is configured)
@@ -443,7 +465,7 @@ object WebSearchClient {
                         }
                         try {
                             val jsonBody = JSONObject().apply {
-                                put("url", normalizedUrl)
+                                put("url", validated)
                                 put("formats", JSONArray().apply {
                                     put("markdown")
                                     put("rawHtml")

@@ -58,7 +58,11 @@ class SleepTimeWorker(
             ) {
                 runCatching {
                     Planner(repository).autoApproveExpiredProposals()
-                    repository.refreshHorizonRadar(notifyNewMilestones = true)
+                    val isQuietSleepWindow = SchedulePhaseResolver.resolveCurrentPhase(
+                        workSchedule = repository.effectiveWorkSchedule(),
+                        scheduleOverrides = repository.effectiveScheduleOverrides()
+                    ).phase == DayPhase.SLEEP_WINDOW
+                    repository.refreshHorizonRadar(notifyNewMilestones = !isQuietSleepWindow)
                 }
             }
 

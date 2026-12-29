@@ -9,6 +9,11 @@ import android.provider.CalendarContract
 import android.util.Log
 import androidx.core.content.ContextCompat
 import java.text.SimpleDateFormat
+import java.time.DayOfWeek
+import java.time.LocalDate
+import java.time.YearMonth
+import java.time.ZoneId
+import java.time.temporal.TemporalAdjusters
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
@@ -38,6 +43,13 @@ data class DeviceCalendarEvent(
     val allDay: Boolean,
     val location: String,
     val description: String
+)
+
+data class RecurringShiftCandidate(
+    val title: String,
+    val calendarId: Long,
+    val calendarName: String,
+    val occurrenceCount: Int
 )
 
 /**
@@ -123,7 +135,7 @@ object AndroidCalendarBridge {
     }
 
     /**
-     * * Reads expanded event instances (including recurring events) across [daysBack] to [daysAhead].
+     * Reads expanded event instances (including recurring events) across [daysBack] to [daysAhead].
      * If [allowedCalendarIds] is empty, reads all visible calendars on the device.
      */
     fun fetchEventsWindow(
@@ -149,9 +161,57 @@ object AndroidCalendarBridge {
             set(Calendar.MILLISECOND, 999)
         }
 
+        return fetchEventsRange(
+            context = context,
+            startMillis = startCal.timeInMillis,
+            endMillis = endCal.timeInMillis,
+            allowedCalendarIds = allowedCalendarIds
+        )
+    }
+
+    /**
+     * Fetches expanded event instances for the full Monday-start visible month grid of [yearMonth].
+     * Pads query range by +-1 day so UTC-midnight all-day events are never dropped across timezones,
+     * then filters strictly to the visible grid ISO dates.
+     */
+    fun fetchEventsForMonthGrid(
+        context: Context,
+        yearMonth: YearMonth,
+        allowedCalendarIds: Set<Long> = emptySet()
+    ): List<DeviceCalendarEvent> {
+        if (!hasReadPermission(context)) return emptyList()
+
+        val gridStart = yearMonth.atDay(1).with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+        val gridEnd = yearMonth.atEndOfMonth().with(TemporalAdjusters.nextOrSame(DayOfWeek.SUNDAY))
+        val zone = ZoneId.systemDefault()
+        val queryStartMs = gridStart.minusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        val queryEndMs = gridEnd.plusDays(2).atStartOfDay(zone).toInstant().toEpochMilli() - 1L
+        val gridStartIso = gridStart.toString()
+        val gridEndIso = gridEnd.toString()
+
+        return fetchEventsRange(
+            context = context,
+            startMillis = queryStartMs,
+            endMillis = queryEndMs,
+            allowedCalendarIds = allowedCalendarIds
+        ).filter { it.dateIso in gridStartIso..gridEndIso }
+    }
+
+    /**
+     * Reads expanded event instances (including recurring events) between [startMillis] and [endMillis].
+     * If [allowedCalendarIds] is empty, reads all visible calendars on the device.
+     */
+    fun fetchEventsRange(
+        context: Context,
+        startMillis: Long,
+        endMillis: Long,
+        allowedCalendarIds: Set<Long> = emptySet()
+    ): List<DeviceCalendarEvent> {
+        if (!hasReadPermission(context)) return emptyList()
+
         val uri = CalendarContract.Instances.CONTENT_URI.buildUpon().apply {
-            ContentUris.appendId(this, startCal.timeInMillis)
-            ContentUris.appendId(this, endCal.timeInMillis)
+            ContentUris.appendId(this, startMillis)
+            ContentUris.appendId(this, endMillis)
         }.build()
 
         val projection = arrayOf(
@@ -442,5 +502,70 @@ object AndroidCalendarBridge {
         if (amPm == "AM" && hour == 12) hour = 0
         if (hour !in 0..23 || minute !in 0..59) return null
         return hour to minute
+    }
+
+    /**
+     * Scans [events] and returns the top recurring event titles (occurring on >= 2 distinct days),
+     * sorted descending by occurrence count (tie-breaking timed events ahead of all-day, then A–Z).
+     * One-off events (count == 1) are strictly excluded.
+     */
+    fun detectRecurringShiftCandidates(
+        events: List<DeviceCalendarEvent>,
+        maxCandidates: Int = 5
+    ): List<RecurringShiftCandidate> {
+        if (maxCandidates <= 0 || events.isEmpty()) return emptyList()
+        data class GroupedCandidate(
+            val title: String,
+            val calendarId: Long,
+            val calendarName: String,
+            val distinctDays: Int,
+            val hasTimedEvent: Boolean
+        )
+        return events
+            .filter { it.title.isNotBlank() && it.dateIso.isNotBlank() }
+            .groupBy { it.calendarId to it.title.trim().lowercase(Locale.US) }
+            .mapNotNull { (_, group) ->
+                val distinctDays = group.map { it.dateIso }.distinct().size
+                if (distinctDays < 2) return@mapNotNull null
+                val preferredTitle = group
+                    .groupingBy { it.title.trim() }
+                    .eachCount()
+                    .maxByOrNull { it.value }
+                    ?.key
+                    ?: group.first().title.trim()
+                val calName = group.firstOrNull { it.calendarName.isNotBlank() }?.calendarName.orEmpty()
+                GroupedCandidate(
+                    title = preferredTitle,
+                    calendarId = group.first().calendarId,
+                    calendarName = calName,
+                    distinctDays = distinctDays,
+                    hasTimedEvent = group.any { !it.allDay }
+                )
+            }
+            .sortedWith(
+                compareByDescending<GroupedCandidate> { it.distinctDays }
+                    .thenByDescending { it.hasTimedEvent }
+                    .thenBy { it.title.lowercase(Locale.US) }
+            )
+            .take(maxCandidates)
+            .map {
+                RecurringShiftCandidate(
+                    title = it.title,
+                    calendarId = it.calendarId,
+                    calendarName = it.calendarName,
+                    occurrenceCount = it.distinctDays
+                )
+            }
+    }
+
+    /**
+     * Convenience wrapper scanning the next 30 days on-device for recurring work-shift titles.
+     */
+    fun detectRecurringShiftCandidatesInNext30Days(
+        context: Context,
+        maxCandidates: Int = 5
+    ): List<RecurringShiftCandidate> {
+        val events = fetchEventsWindow(context = context, daysBack = 0, daysAhead = 30)
+        return detectRecurringShiftCandidates(events = events, maxCandidates = maxCandidates)
     }
 }

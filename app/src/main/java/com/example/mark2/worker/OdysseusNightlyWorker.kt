@@ -48,8 +48,8 @@ class OdysseusNightlyWorker(
             Log.i(TAG, "Deferring nightly Odysseus run due to thermal/memory backoff or foreground activity.")
             return@withContext Result.retry()
         }
-        if (repository.preferences.value.offlineHardGate) {
-            Log.i(TAG, "Skipping nightly Odysseus run: Offline Hard-Gate is enabled.")
+        if (repository.preferences.value.offlineHardGate || !repository.preferences.value.allowWebLookup) {
+            Log.i(TAG, "Skipping nightly research run: web lookup disabled or local-only lock enabled.")
             return@withContext Result.success()
         }
         if (!LlmEngine.isChatModelLoaded) {

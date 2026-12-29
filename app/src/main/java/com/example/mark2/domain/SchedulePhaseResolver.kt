@@ -151,7 +151,7 @@ object SchedulePhaseResolver {
                     isSpillover = true
                     activeShift = yestShiftText
                     overrideActive = yestOverride != null
-                    defaultGreetingPrefix = "On shift"
+                    defaultGreetingPrefix = "In focus"
                 }
                 in (yEnd + 1)..windDownEnd -> {
                     resolvedPhase = DayPhase.POST_SHIFT_WIND_DOWN
@@ -189,11 +189,11 @@ object SchedulePhaseResolver {
                     }
                     curMin in preShiftStart until tStart -> {
                         resolvedPhase = DayPhase.PRE_SHIFT_RAMP
-                        defaultGreetingPrefix = if (curMin < 720) "Good morning" else "Pre-shift"
+                        defaultGreetingPrefix = if (curMin < 720) "Good morning" else "Getting ready"
                     }
                     curMin in tStart..tEnd -> {
                         resolvedPhase = DayPhase.ACTIVE_SHIFT
-                        defaultGreetingPrefix = "On shift"
+                        defaultGreetingPrefix = "In focus"
                     }
                     curMin in (tEnd + 1)..sleepNightStart -> {
                         resolvedPhase = DayPhase.POST_SHIFT_WIND_DOWN
@@ -245,13 +245,13 @@ object SchedulePhaseResolver {
 
         val badgeLabel = when (resolvedPhase) {
             DayPhase.SLEEP_WINDOW -> "LATE NIGHT"
-            DayPhase.MORNING_WINDOW -> "MORNING WINDOW"
-            DayPhase.PRE_SHIFT_RAMP -> "PRE-SHIFT RAMP"
-            DayPhase.ACTIVE_SHIFT -> "ACTIVE SHIFT"
-            DayPhase.POST_SHIFT_WIND_DOWN -> "POST-SHIFT WIND-DOWN"
-            DayPhase.OFF_DAY_MORNING -> "OFF-DAY MORNING"
-            DayPhase.OFF_DAY_AFTERNOON -> "OFF-DAY AFTERNOON"
-            DayPhase.OFF_DAY_EVENING -> "OFF-DAY EVENING"
+            DayPhase.MORNING_WINDOW -> "MORNING"
+            DayPhase.PRE_SHIFT_RAMP -> "DAY AHEAD"
+            DayPhase.ACTIVE_SHIFT -> "ON THE LINE"
+            DayPhase.POST_SHIFT_WIND_DOWN -> "WINDING DOWN"
+            DayPhase.OFF_DAY_MORNING -> "MORNING"
+            DayPhase.OFF_DAY_AFTERNOON -> "AFTERNOON"
+            DayPhase.OFF_DAY_EVENING -> "EVENING"
         }
 
         val (customGreeting, customDirective) = extractUserPhasePreferences(resolvedPhase)

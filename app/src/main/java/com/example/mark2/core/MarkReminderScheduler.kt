@@ -298,16 +298,8 @@ object MarkReminderScheduler {
     /**
      * Formats a fired reminder notification/message cleanly without duplicating identical title & body.
      */
-    fun formatFiredReminderText(title: String, body: String): String {
-        val cleanTitle = title.trim()
-        val cleanBody = body.trim()
-        return when {
-            cleanTitle.isBlank() && cleanBody.isBlank() -> "⏰ Reminder"
-            cleanBody.isBlank() || cleanBody.equals(cleanTitle, ignoreCase = true) -> "⏰ $cleanTitle"
-            cleanTitle.isBlank() -> "⏰ $cleanBody"
-            else -> "⏰ $cleanTitle: $cleanBody"
-        }
-    }
+    fun formatFiredReminderText(title: String, body: String): String =
+        MarkFriendVoice.formatFiredReminder(title, body)
 
     private fun resolveDateRelativeTo(rawDaySpec: String, baseDate: LocalDate): LocalDate {
         val clean = rawDaySpec.trim().replace("\"", "")
@@ -376,7 +368,7 @@ object MarkReminderScheduler {
                         alarmKey = "task_${task.title}_${task.scheduledDate}_${task.scheduledTime}",
                         triggerAtMillis = alertTime,
                         station = MarkStation.OPS,
-                        message = "Heads up — \"${task.title}\" is coming up at ${task.scheduledTime}. Reply here if you want me to check it off or push it."
+                        message = MarkFriendVoice.formatUpcomingTaskNudge(task.title, task.scheduledTime)
                     )
                 }
             }
@@ -387,13 +379,12 @@ object MarkReminderScheduler {
                 val triggerAt = parseDateTimeMillis(ev.date, ev.startTime) ?: return@forEach
                 val alertTime = (triggerAt - 15L * 60L * 1000L).coerceAtLeast(now + 5_000L)
                 if (triggerAt in now..windowEnd) {
-                    val locSuffix = if (ev.location.isNotBlank()) " at ${ev.location}" else ""
                     scheduleAlarm(
                         context = context,
                         alarmKey = "event_${ev.title}_${ev.date}_${ev.startTime}",
                         triggerAtMillis = alertTime,
                         station = MarkStation.OPS,
-                        message = "Reminder: \"${ev.title}\" starts at ${ev.startTime}$locSuffix."
+                        message = MarkFriendVoice.formatUpcomingEventNudge(ev.title, ev.startTime, ev.location)
                     )
                 }
             }

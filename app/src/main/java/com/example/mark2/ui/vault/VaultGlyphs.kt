@@ -9,6 +9,8 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.dp
+import com.example.mark2.ui.theme.DarkMarkColors
+import com.example.mark2.ui.theme.LightMarkColors
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -36,7 +38,7 @@ object VaultGlyphs {
     ) {
         val thinStroke = 1.05.dp.toPx()
         val hairline = 0.75.dp.toPx()
-        val highlight = if (isDark) Color.White else Color(0xFF18181B)
+        val highlight = if (isDark) Color.White else LightMarkColors.inkPrimary
 
         // Soft astronomical glow
         drawCircle(
@@ -326,7 +328,7 @@ object VaultGlyphs {
             }
             close()
         }
-        drawPath(path = hexPath, color = if (isDark) Color(0xFF140D28).copy(alpha = 0.86f * alpha) else Color.White.copy(alpha = 0.90f * alpha))
+        drawPath(path = hexPath, color = if (isDark) DarkMarkColors.drawerBg.copy(alpha = 0.86f * alpha) else Color.White.copy(alpha = 0.90f * alpha))
         drawPath(path = hexPath, color = fillColor)
         drawPath(path = hexPath, color = frameColor, style = Stroke(width = strokeMain, join = StrokeJoin.Miter))
 

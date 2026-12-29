@@ -80,7 +80,11 @@ object ProposalEngine {
 
         if (deliverProactively) {
             val card = toInjectedCard(normalized)
-            val pitchText = "Chief of Staff proposal: ${normalized.title}. Tap ${normalized.actionLabel} below to execute or Dismiss to snooze for 14 days."
+            val pitchText = com.example.mark2.core.MarkFriendVoice.formatProposalPitch(
+                title = normalized.title,
+                content = normalized.content,
+                actionLabel = normalized.actionLabel
+            )
             repository.appendAiProactiveMessage(
                 sessionId = MarkStation.MAIN.sessionFileName,
                 markText = pitchText,
@@ -91,7 +95,10 @@ object ProposalEngine {
                 context = context,
                 station = MarkStation.MAIN,
                 sessionId = MarkStation.MAIN.sessionFileName,
-                latestMessage = "💡 Proposal: ${normalized.title} — ${normalized.content.take(90)}"
+                latestMessage = com.example.mark2.core.MarkFriendVoice.formatProposalNotificationPreview(
+                    title = normalized.title,
+                    content = normalized.content
+                )
             )
         }
         return normalized

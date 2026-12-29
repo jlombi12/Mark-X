@@ -23,6 +23,7 @@ import com.example.mark2.domain.agent.skills.ToolTurnVerifier
 import com.example.mark2.llm.BrigadeLane
 import com.example.mark2.llm.LlmEngine
 import com.example.mark2.llm.ModelIntegrityVerifier
+import com.example.mark2.llm.ModelStorageManager
 import com.example.mark2.llm.PromptBudgeter
 import com.example.mark2.worker.SousChefEngine
 import com.google.ai.edge.litertlm.Tool
@@ -479,10 +480,11 @@ object MarkEvalHarness {
             Triple("ENG-18", "VaultFileStore accepts canonical markdown files", !VaultFileStore.isIgnoredSyncFile(File(sandboxRoot, "Grocery_List.md"))),
             Triple("ENG-19", "ModelIntegrityVerifier rejects nonexistent file", !ModelIntegrityVerifier.verifyOrPinModel(File(sandboxRoot, "missing.litertlm")).ok),
             Triple("ENG-20", "ModelIntegrityVerifier verifies mounted .litertlm file", run {
-                val activeModel = File(MarkConfig.MODELS_DIR, LlmEngine.activeChatModelName.value)
-                    .takeIf { it.exists() }
-                    ?: File(MarkConfig.VAULT_ROOT, "10_System/models/${LlmEngine.activeChatModelName.value}")
-                        .takeIf { it.exists() }
+                val activeName = LlmEngine.activeChatModelName.value
+                val discovered = ModelStorageManager.cachedDiscoveredModels()
+                    .firstOrNull { it.fileName.equals(activeName, ignoreCase = true) }
+                val activeModel = discovered?.directFile?.takeIf { it.exists() }
+                    ?: MarkConfig.resolveModelFileAcrossDirs(activeName)
                 if (activeModel != null) {
                     ModelIntegrityVerifier.verifyOrPinModel(activeModel).ok
                 } else {
@@ -655,7 +657,7 @@ object MarkEvalHarness {
             Triple("SAF-17", "VaultUndoManager captures snapshot ID cleanly", snapId.isNotBlank() && afterMutate),
             Triple("SAF-18", "MarkStation.fromId maps OPS/TASKER -> OPS & COS/unknown -> MAIN", MarkStation.fromId("UNKNOWN") == MarkStation.MAIN && MarkStation.fromId("COS") == MarkStation.MAIN && MarkStation.fromId("TASKER") == MarkStation.OPS && MarkStation.fromId("OPS") == MarkStation.OPS),
             Triple("SAF-19", "MarkStation exposes exactly 5 active stations", MarkStation.activeStations.size == 5),
-            Triple("SAF-20", "SessionTurn supports InjectedCard & version badge MK-IX", SessionTurn(role = "mark", text = "hi").injectedCards.isEmpty() && MarkConfig.APP_VERSION_LABEL == "MK-IX"),
+            Triple("SAF-20", "SessionTurn supports InjectedCard & Mark version label", SessionTurn(role = "mark", text = "hi").injectedCards.isEmpty() && MarkConfig.APP_VERSION_LABEL == "Mark"),
             Triple("MEM-01", "ISO-8601 week key rolls on Monday (2026-12-06 -> 2026-12-07)", isoRolloverDistinct),
             Triple("MEM-02", "Habit rollover clears daysLogged & archives lastWeekCount", habitRolloverOk),
             Triple("MEM-03", "TTL active memory excludes expired items & scopes stations", ttlExpiryOk),

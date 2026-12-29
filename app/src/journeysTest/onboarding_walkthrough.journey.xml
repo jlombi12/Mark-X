@@ -1,15 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <journey name="Onboarding Walkthrough Preview">
     <description>
-        Opens Settings from the top bar, taps "Preview Onboarding Walkthrough", steps cleanly through all 4 onboarding screens in preview mode, and completes back to the Today dashboard without mutating existing vault items or crashing.
+        Opens full-screen Settings via the gear icon, launches "Replay Intro" from Privacy &amp; Help,
+        steps cleanly through Meet Mark, Private Folder, Give Mark His Brain, Booting Up (single Skip link),
+        and all 7 full-screen editorial slides (Name, Work, Calendar Shifts, Habits, Goals, Chores, Location Spot)
+        in preview mode without mutating user data.
     </description>
     <actions>
-        <action>Open Settings by tapping the MK-IX badge in the top bar</action>
-        <action>Tap "Preview Onboarding Walkthrough"</action>
-        <action>Verify Step 1 ("Meet Your 5 Human Folders") is visible with PREVIEW MODE badge and tap "Next"</action>
-        <action>Verify Step 2 ("Schedule &amp; Off-Days") is visible and tap "Next"</action>
-        <action>Verify Step 3 ("Local Models &amp; Search Keys") is visible and tap "Next"</action>
-        <action>Verify Step 4 ("Quick Starting Seeds") is visible and tap "Finish Preview"</action>
-        <action>Verify the onboarding modal closes back to the Today dashboard cleanly without crashing</action>
+        <action>Open Settings by tapping the Settings gear icon in the top bar</action>
+        <action>Scroll down to "PRIVACY &amp; HELP" and tap "Replay Intro"</action>
+        <action>Verify Step 1 ("Meet Mark.") is visible with "PREVIEW" and "Tap to Continue", then tap "Tap to Continue"</action>
+        <action>Verify Step 2 ("Mark Needs a Place to Operate") is visible, then advance to Step 3</action>
+        <action>Verify Step 3 ("Give Mark His Brain") shows "Gemma 4 E4B", "Memory Indexer", "Mark's Voice", and "Download Mark's Brain", then tap "Download Mark's Brain"</action>
+        <action>Verify Step 4 ("Booting Up") shows the trapezoidal mascot animation and only a single "Skip setup for now" link at the bottom, then tap "Skip setup for now"</action>
+        <action>Verify Step 5 shows the 7 full-screen editorial slides ("What's your name?" through "Share location for arrival reminders?"), tap through using Skip / Not now, and confirm zero grocery slide appears</action>
+        <action>Verify the onboarding screen closes cleanly back to the Today dashboard without crashing</action>
     </actions>
 </journey>

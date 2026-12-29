@@ -26,7 +26,53 @@ object OfflineAudioRecorder {
     private const val SAMPLE_RATE = 16_000
     private const val CHANNEL_CONFIG = AudioFormat.CHANNEL_IN_MONO
     private const val AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT
-    private const val MAX_RECORDING_SECONDS = 30
+    const val MAX_RECORDING_SECONDS = 30
+    const val PROJECT_CREATOR_MAX_SECONDS = 25
+    const val DEFAULT_SILENCE_AUTO_STOP_MS = 2_000L
+    const val DEFAULT_SILENCE_AMPLITUDE_THRESHOLD = 0.032f
+
+    enum class CaptureStopReason {
+        NONE,
+        SILENCE_AUTO_STOP,
+        MAX_DURATION_CAP
+    }
+
+    /**
+     * Pure, testable silence auto-stop and max-duration safety cap tracker.
+     */
+    class SilenceAndCapTracker(
+        maxDurationSeconds: Int = MAX_RECORDING_SECONDS,
+        val silenceAutoStopMs: Long = 0L,
+        val silenceAmplitudeThreshold: Float = DEFAULT_SILENCE_AMPLITUDE_THRESHOLD,
+        val initialGraceMs: Long = 6_000L
+    ) {
+        val effectiveMaxSeconds: Int = maxDurationSeconds.coerceIn(1, MAX_RECORDING_SECONDS)
+        var hasDetectedSpeech: Boolean = false
+            private set
+        private var startMs: Long = -1L
+        private var lastSpeechMs: Long = -1L
+
+        fun evaluate(nowMs: Long, amplitude: Float): CaptureStopReason {
+            if (startMs < 0L) startMs = nowMs
+            val elapsedMs = (nowMs - startMs).coerceAtLeast(0L)
+            if (elapsedMs >= effectiveMaxSeconds * 1000L) {
+                return CaptureStopReason.MAX_DURATION_CAP
+            }
+            if (amplitude >= silenceAmplitudeThreshold) {
+                hasDetectedSpeech = true
+                lastSpeechMs = nowMs
+            }
+            if (silenceAutoStopMs > 0L) {
+                if (hasDetectedSpeech && lastSpeechMs >= 0L && (nowMs - lastSpeechMs) >= silenceAutoStopMs) {
+                    return CaptureStopReason.SILENCE_AUTO_STOP
+                }
+                if (!hasDetectedSpeech && initialGraceMs > 0L && elapsedMs >= initialGraceMs) {
+                    return CaptureStopReason.SILENCE_AUTO_STOP
+                }
+            }
+            return CaptureStopReason.NONE
+        }
+    }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val pcmLock = Any()
@@ -51,7 +97,13 @@ object OfflineAudioRecorder {
     )
 
     @SuppressLint("MissingPermission")
-    fun startRecording(onMaxDurationReached: (RecordedClip) -> Unit = {}): Boolean {
+    fun startRecording(
+        maxDurationSeconds: Int = MAX_RECORDING_SECONDS,
+        silenceAutoStopMs: Long = 0L,
+        silenceAmplitudeThreshold: Float = DEFAULT_SILENCE_AMPLITUDE_THRESHOLD,
+        onAutoStopped: ((RecordedClip?) -> Unit)? = null,
+        onMaxDurationReached: (RecordedClip) -> Unit = {}
+    ): Boolean {
         if (_isRecording.value) return true
 
         val minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT)
@@ -82,12 +134,19 @@ object OfflineAudioRecorder {
         _amplitudeLevel.value = 0f
         _isRecording.value = true
 
+        val tracker = SilenceAndCapTracker(
+            maxDurationSeconds = maxDurationSeconds,
+            silenceAutoStopMs = silenceAutoStopMs,
+            silenceAmplitudeThreshold = silenceAmplitudeThreshold
+        )
+
         recorder.startRecording()
 
         captureJob = scope.launch {
             val readBuf = ByteArray(bufferSize)
             while (isActive && _isRecording.value) {
                 val read = recorder.read(readBuf, 0, readBuf.size)
+                var currentAmp = 0f
                 if (read > 0) {
                     synchronized(pcmLock) {
                         pcmBuffer.write(readBuf, 0, read)
@@ -101,15 +160,29 @@ object OfflineAudioRecorder {
                         if (sample > maxSample) maxSample = sample
                         i += 4
                     }
-                    _amplitudeLevel.value = (maxSample / 32768f).coerceIn(0f, 1f)
+                    currentAmp = (maxSample / 32768f).coerceIn(0f, 1f)
+                    _amplitudeLevel.value = currentAmp
                 }
 
-                val elapsed = ((System.currentTimeMillis() - recordStartMs) / 1000L).toInt()
+                val nowMs = System.currentTimeMillis()
+                val elapsed = ((nowMs - recordStartMs) / 1000L).toInt()
                 _elapsedSeconds.value = elapsed
-                if (elapsed >= MAX_RECORDING_SECONDS) {
-                    val clip = stopAndBuildWavInternal()
-                    if (clip != null) onMaxDurationReached(clip)
-                    break
+
+                when (tracker.evaluate(nowMs, currentAmp)) {
+                    CaptureStopReason.MAX_DURATION_CAP -> {
+                        val clip = stopAndBuildWavInternal()
+                        if (clip != null) onMaxDurationReached(clip)
+                        break
+                    }
+                    CaptureStopReason.SILENCE_AUTO_STOP -> {
+                        val clip = if (tracker.hasDetectedSpeech) stopAndBuildWavInternal() else {
+                            cancelRecording()
+                            null
+                        }
+                        onAutoStopped?.invoke(clip)
+                        break
+                    }
+                    CaptureStopReason.NONE -> Unit
                 }
             }
         }

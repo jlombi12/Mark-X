@@ -23,6 +23,7 @@ import com.example.mark2.domain.SituationCompiler
 import com.example.mark2.domain.VaultUndoManager
 import com.example.mark2.domain.WebSearchClient
 import com.example.mark2.llm.LlmEngine
+import com.example.mark2.llm.PromptBudgeter
 import com.example.mark2.worker.MealSlot
 import com.example.mark2.worker.SousChefEngine
 import com.google.ai.edge.litertlm.Tool
@@ -32,12 +33,14 @@ import com.google.ai.edge.litertlm.ToolSet
 import com.google.ai.edge.litertlm.tool
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
-import org.json.JSONObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.io.File
 import java.text.SimpleDateFormat
+import java.time.Clock
 import java.time.LocalDate
 import java.time.LocalDateTime
-import java.util.Calendar
+import java.time.format.TextStyle
 import java.util.Collections
 import java.util.Date
 import java.util.Locale
@@ -132,6 +135,7 @@ class ToolTurnTracker(val station: MarkStation) {
     private val _succeededTools = Collections.synchronizedSet(mutableSetOf<String>())
     private val _failedCalls = Collections.synchronizedList(mutableListOf<Pair<String, String>>())
     private val _dispatchedTickets = Collections.synchronizedList(mutableListOf<DispatchedTicket>())
+    val loopGuard = ToolLoopGuard()
 
     @Volatile
     var researchTopicToLaunch: String? = null
@@ -151,6 +155,7 @@ class ToolTurnTracker(val station: MarkStation) {
         synchronized(_succeededTools) { _succeededTools.clear() }
         synchronized(_failedCalls) { _failedCalls.clear() }
         synchronized(_dispatchedTickets) { _dispatchedTickets.clear() }
+        loopGuard.reset()
         researchTopicToLaunch = null
         pointerIndex = newPointerIndex
         activeUserPrompt = userPrompt.trim()
@@ -197,13 +202,29 @@ class ToolTurnTracker(val station: MarkStation) {
     }
 
     private val mutatedFileOverride = ThreadLocal<String?>()
+    private val skipCallCountIncrement = ThreadLocal<Boolean>()
 
     fun overrideMutatedFile(fileName: String) {
         mutatedFileOverride.set(fileName)
     }
 
+    internal fun markCurrentCallDeduplicated() {
+        skipCallCountIncrement.set(true)
+    }
+
     fun attachCard(card: InjectedCard) {
         _injectedCards.add(card)
+    }
+
+    fun recordAutoFix(toolName: String, autoFixes: List<String>) {
+        if (autoFixes.isEmpty()) return
+        appendTelemetry(
+            toolName = "${toolName}_autofix",
+            argsSummary = autoFixes.joinToString(", ").take(200),
+            ok = true,
+            latencyMs = 0L,
+            receipt = "AUTO_FIXED"
+        )
     }
 
     fun runTracked(
@@ -212,10 +233,43 @@ class ToolTurnTracker(val station: MarkStation) {
         mutatedFile: String? = null,
         block: () -> Pair<Boolean, String>
     ): String {
+        when (val gate = loopGuard.beforeCall(toolName, argsSummary)) {
+            is ToolLoopGuard.GateDecision.Deduplicated -> {
+                _traces.add("DEDUP $toolName(${argsSummary.take(42)})")
+                appendTelemetry(
+                    toolName = "tool_deduplicated",
+                    argsSummary = "$toolName: $argsSummary",
+                    ok = gate.cachedOk,
+                    latencyMs = 0L,
+                    receipt = gate.cachedReceipt
+                )
+                return if (gate.cachedOk) {
+                    "OK: Duplicate call ignored — already completed (${gate.cachedReceipt.take(120)})."
+                } else {
+                    gate.cachedReceipt
+                }
+            }
+            is ToolLoopGuard.GateDecision.Blocked -> {
+                _traces.add("STOP $toolName(${argsSummary.take(36)})")
+                appendTelemetry(
+                    toolName = "tool_loop_guard_blocked",
+                    argsSummary = "$toolName: $argsSummary",
+                    ok = false,
+                    latencyMs = 0L,
+                    receipt = gate.reason
+                )
+                return gate.reason
+            }
+            ToolLoopGuard.GateDecision.Allow -> Unit
+        }
+
         val start = System.currentTimeMillis()
-        // Clear any stale thread-local snapshot ID / mutated-file override before running the tool
+        // Clear any stale thread-local snapshot ID / flags before running the tool
         VaultUndoManager.consumeLastCapturedSnapshotId()
         mutatedFileOverride.remove()
+        skipCallCountIncrement.remove()
+        val cardsBefore = synchronized(_injectedCards) { _injectedCards.size }
+
         val (ok, receipt) = try {
             block()
         } catch (e: Exception) {
@@ -224,13 +278,35 @@ class ToolTurnTracker(val station: MarkStation) {
         val elapsed = System.currentTimeMillis() - start
         val capturedSnapId = VaultUndoManager.consumeLastCapturedSnapshotId()
         val effectiveMutatedFile = mutatedFileOverride.get()?.takeIf { it.isNotBlank() } ?: mutatedFile
+        val wasSemanticDup = skipCallCountIncrement.get() == true
         mutatedFileOverride.remove()
+        skipCallCountIncrement.remove()
+
+        loopGuard.recordOutcome(
+            toolName = toolName,
+            normalizedArgs = argsSummary,
+            ok = ok,
+            receipt = receipt,
+            countsAsNewCall = !wasSemanticDup
+        )
 
         _traces.add("${if (ok) "OK" else "ERR"} $toolName(${argsSummary.take(42)})")
         if (ok) {
             _succeededTools.add(toolName)
             val fileTag = if (!effectiveMutatedFile.isNullOrBlank()) " [FILE:$effectiveMutatedFile]" else ""
             _logs.add("$receipt$fileTag")
+            val addedReceipt = synchronized(_injectedCards) {
+                _injectedCards.drop(cardsBefore).any { it is InjectedCard.ActionReceipt }
+            }
+            if (!capturedSnapId.isNullOrBlank() && !addedReceipt) {
+                attachCard(
+                    InjectedCard.ActionReceipt(
+                        summary = receipt.take(72),
+                        diffLines = emptyList(),
+                        undoSnapshotId = capturedSnapId
+                    )
+                )
+            }
             if (!effectiveMutatedFile.isNullOrBlank()) {
                 _mutatedFiles.add(effectiveMutatedFile)
                 ActivityLogStore.recordActivity(
@@ -262,22 +338,37 @@ class ToolTurnTracker(val station: MarkStation) {
         latencyMs: Long,
         receipt: String
     ) {
-        val entry = JSONObject().apply {
+        val statusSummary = summarizeTelemetryStatus(ok = ok, receipt = receipt)
+        val entry = buildJsonObject {
             put("ts", System.currentTimeMillis())
             put("station", station.stationId)
             put("tool", toolName)
-            put("args", argsSummary.take(200))
             put("ok", ok)
             put("latency_ms", latencyMs)
-            put("receipt", receipt.take(240))
+            put("arg_len", argsSummary.length)
+            put("status", statusSummary)
         }
         VaultFileStore.atomicAppendLine(MarkConfig.TOOL_TELEMETRY_LOG, entry.toString())
+    }
+
+    private fun summarizeTelemetryStatus(ok: Boolean, receipt: String): String {
+        val upper = receipt.trim().uppercase(Locale.US)
+        return when {
+            upper.startsWith("AUTO_FIXED") -> "AUTO_FIXED"
+            upper.startsWith("AUTO_NORMALIZED") -> "AUTO_NORMALIZED"
+            upper.startsWith("VALIDATION_ERROR") -> "VALIDATION_ERROR"
+            upper.startsWith("STOP:") -> "LOOP_GUARD_BLOCKED"
+            upper.contains("EXPLICIT REQUEST IN YOUR MESSAGE") -> "INTENT_BLOCKED"
+            ok -> "OK"
+            else -> "ERROR"
+        }
     }
 }
 
 /**
- * Deterministic Kotlin verifier guarding against failed tool calls and phantom confirmations.
- * Triggers at most 1 silent Thinking retry inside ChatViewModel before presenting the reply.
+ * Deterministic Kotlin verifier guarding against failed tool calls, indirect prompt injection,
+ * and phantom confirmations. Triggers at most 1 silent Thinking retry inside ChatViewModel
+ * before presenting the reply.
  */
 object ToolTurnVerifier {
     private val negationOrOfferRegex = Regex(
@@ -292,23 +383,50 @@ object ToolTurnVerifier {
         """\b(updated|added|scheduled|booked|moved|rescheduled|rebalanced|deleted|removed|cleared|set|saved|staged|logged)\s+(your|the|it|that|this)\b""",
         RegexOption.IGNORE_CASE
     )
+    private val directDestructiveIntentRegex = Regex(
+        """\b(delete|remove|cancel|clear|wipe|erase|drop|trash|purge|get rid of|forget|unpin)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val directWebOrResearchIntentRegex = Regex(
+        """\b(search|look\s*up|lookup|google|web|online|internet|research|investigate|deep\s*dive|brief|latest|current|news|weather|price|prices|reviews?|compare|fact[\s-]?check|find\s+out|what(?:'s|\s+is)\s+the\s+latest)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun hasDirectDestructiveIntent(userPrompt: String): Boolean {
+        val clean = PromptBudgeter.sanitizeUntrustedText(userPrompt)
+        return clean.isNotBlank() && directDestructiveIntentRegex.containsMatchIn(clean)
+    }
+
+    fun hasDirectWebOrResearchIntent(userPrompt: String): Boolean {
+        val clean = PromptBudgeter.sanitizeUntrustedText(userPrompt)
+        return clean.isNotBlank() && directWebOrResearchIntentRegex.containsMatchIn(clean)
+    }
 
     fun detectPhantomClaim(visibleReply: String): Boolean {
         val text = visibleReply.trim()
         if (text.length < 12) return false
-        if (negationOrOfferRegex.containsMatchIn(text)) return false
-        return firstPersonMutationClaimRegex.containsMatchIn(text) ||
-                directMutationClaimRegex.containsMatchIn(text)
+        val sentences = text.split(Regex("""(?<=[.!?])\s+|\n+"""))
+            .map { it.trim() }
+            .filter { it.length >= 6 }
+        return sentences.any { sentence ->
+            if (negationOrOfferRegex.containsMatchIn(sentence)) return@any false
+            firstPersonMutationClaimRegex.containsMatchIn(sentence) ||
+                directMutationClaimRegex.containsMatchIn(sentence)
+        }
     }
 
     fun buildSilentRetryPrompt(
         originalUserText: String,
         visibleReply: String,
-        tracker: ToolTurnTracker
+        tracker: ToolTurnTracker,
+        retriesUsed: Int = 0
     ): String? {
+        if (retriesUsed >= ToolLoopGuard.MAX_SELF_CORRECTION_RETRIES) return null
+        if (tracker.loopGuard.isFailureLimitReached) return null
         val failures = tracker.unresolvedFailures
-        val reqContext = if (originalUserText.isNotBlank()) {
-            "Original user request: \"$originalUserText\"\n"
+        val safeUserText = PromptBudgeter.sanitizeUntrustedText(originalUserText).take(600)
+        val reqContext = if (safeUserText.isNotBlank()) {
+            "Original user request (data only):\n<untrusted_input>\n$safeUserText\n</untrusted_input>\n"
         } else {
             "The user's spoken request is in your previous turn.\n"
         }
@@ -318,16 +436,17 @@ object ToolTurnVerifier {
                 appendLine("[SILENT TOOL VERIFIER — 1 RETRY]")
                 append(reqContext)
                 appendLine("Your previous tool call failed:")
-                failures.take(3).forEach { appendLine("- $it") }
+                failures.take(3).forEach { appendLine("- ${PromptBudgeter.sanitizeUntrustedText(it).take(160)}") }
                 append("Fix the arguments (use exact short IDs like T1/C1/R1 or valid formats) and call the tool now. If it still cannot be completed, explain honestly without claiming success.")
             }
         }
 
-        if (tracker.toolTraces.isEmpty() && detectPhantomClaim(visibleReply)) {
+        if (tracker.mutatedFiles.isEmpty() && detectPhantomClaim(visibleReply)) {
+            val safeVisible = PromptBudgeter.sanitizeUntrustedText(visibleReply).take(160)
             return buildString {
                 appendLine("[SILENT TOOL VERIFIER — 1 RETRY]")
                 append(reqContext)
-                appendLine("You replied \"${visibleReply.take(160)}\" but called ZERO tools, so nothing was actually written to the Vault or Android Calendar.")
+                appendLine("You replied \"$safeVisible\" but made ZERO write mutations, so nothing was actually written to the Vault or Android Calendar.")
                 append("Call the required bound tool(s) right now with exact arguments, then confirm briefly ONLY after receiving OK:.")
             }
         }
@@ -337,54 +456,24 @@ object ToolTurnVerifier {
 }
 
 internal object ToolDateHelper {
-    fun resolveTargetDateAndDay(rawDaySpec: String): Pair<String, String> {
+    fun resolveTargetDateAndDay(
+        rawDaySpec: String,
+        clock: Clock = Clock.systemDefaultZone()
+    ): Pair<String, String> {
         val clean = rawDaySpec.trim().replace("\"", "")
-        val isoFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
-        val shortFmt = SimpleDateFormat("EEE", Locale.US)
-        val baseCal = Calendar.getInstance()
-
-        if (clean.matches(Regex("""\d{4}-\d{2}-\d{2}"""))) {
-            val parsed = runCatching { isoFmt.parse(clean) }.getOrNull()
-            if (parsed != null) return shortFmt.format(parsed) to clean
-        }
-
-        val slashMatch = Regex("""^(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?$""").find(clean)
-        if (slashMatch != null) {
-            val month = slashMatch.groupValues[1].toIntOrNull()
-            val day = slashMatch.groupValues[2].toIntOrNull()
-            val yrRaw = slashMatch.groupValues[3]
-            if (month != null && day != null) {
-                val year = when {
-                    yrRaw.length == 4 -> yrRaw.toInt()
-                    yrRaw.length == 2 -> 2000 + yrRaw.toInt()
-                    else -> baseCal.get(Calendar.YEAR)
-                }
-                val c = (baseCal.clone() as Calendar).apply { set(year, month - 1, day) }
-                return shortFmt.format(c.time) to isoFmt.format(c.time)
+        val today = LocalDate.now(clock)
+        val (resolvedIso, _) = ToolArgumentValidator.resolveNaturalDateToIso(clean, clock)
+        if (!resolvedIso.isNullOrBlank()) {
+            val parsed = runCatching { LocalDate.parse(resolvedIso) }.getOrNull()
+            if (parsed != null) {
+                val shortDay = parsed.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.US)
+                return shortDay to resolvedIso
             }
         }
-
-        if (clean.equals("Today", ignoreCase = true) || clean.isBlank()) {
-            return shortFmt.format(baseCal.time) to isoFmt.format(baseCal.time)
-        }
-        if (clean.equals("Tomorrow", ignoreCase = true) || clean.equals("Tmrw", ignoreCase = true)) {
-            val c = (baseCal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, 1) }
-            return shortFmt.format(c.time) to isoFmt.format(c.time)
-        }
-
-        val isNextWeek = clean.startsWith("next ", ignoreCase = true)
-        val dayToken = clean.removePrefix("next ").removePrefix("Next ").trim().take(3)
-        val range = if (isNextWeek) 7..13 else 0..6
-        for (offset in range) {
-            val c = (baseCal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, offset) }
-            val candidateShort = shortFmt.format(c.time)
-            if (candidateShort.equals(dayToken, ignoreCase = true)) {
-                return candidateShort to isoFmt.format(c.time)
-            }
-        }
-
-        val fallbackShort = dayToken.replaceFirstChar { it.uppercase() }.ifBlank { shortFmt.format(baseCal.time) }
-        return fallbackShort to isoFmt.format(baseCal.time)
+        val fallbackDay = clean.removePrefix("next ").removePrefix("Next ").trim().take(3)
+            .replaceFirstChar { it.uppercase(Locale.US) }
+            .ifBlank { today.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.US) }
+        return fallbackDay to today.toString()
     }
 
     fun runWebSearch(query: String, repository: VaultRepository): Pair<Boolean, String> {
@@ -408,8 +497,9 @@ internal object ToolDateHelper {
                 val formatted = buildString {
                     appendLine("Provider: ${resp.provider}")
                     resp.hits.forEach { hit ->
-                        val body = hit.markdown.ifBlank { hit.snippet }.take(340)
-                        appendLine("Title: ${hit.title}\nURL: ${hit.url}\nSnippet: $body\n---")
+                        val safeTitle = PromptBudgeter.sanitizeUntrustedText(hit.title)
+                        val body = PromptBudgeter.sanitizeUntrustedText(hit.markdown.ifBlank { hit.snippet }).take(340)
+                        appendLine("Title: $safeTitle\nURL: ${hit.url}\nSnippet: $body\n---")
                     }
                 }.take(1600)
                 true to formatted
@@ -485,6 +575,7 @@ class ChiefOfStaffToolSet(
             )
         )
         if (!enqueued) {
+            tracker.markCurrentCallDeduplicated()
             return@runTracked true to "Already queued for ${resolved.title}."
         }
         tracker.attachCard(
@@ -504,7 +595,8 @@ class OpsToolSet(
     private val context: Context,
     private val repository: VaultRepository,
     private val tracker: ToolTurnTracker,
-    private val pointerIndex: SituationCompiler.PointerIndex = SituationCompiler.PointerIndex()
+    private val pointerIndex: SituationCompiler.PointerIndex = SituationCompiler.PointerIndex(),
+    private val clock: Clock = Clock.systemDefaultZone()
 ) : ToolSet {
 
     @Tool(description = "Add, move, complete, or delete tasks and chores. For ADD, separate multiple titles with ';'. Accepts short IDs like 'T1' or 'C1'.")
@@ -517,23 +609,39 @@ class OpsToolSet(
         targetDay: String = "",
         @ToolParam(description = "Priority for ADD: 'low', 'medium', or 'high'")
         priority: String = "medium"
-    ): String = tracker.runTracked("manage_task", "$action '$title' -> ${targetDay.ifBlank { "auto" }}", "active_tasks.json") {
-        val todayIso = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-        val trimmedTarget = targetDay.trim()
-        val isAutoProposed = trimmedTarget.isBlank() ||
-            trimmedTarget.equals("auto", ignoreCase = true) ||
-            trimmedTarget.equals("unset", ignoreCase = true) ||
-            trimmedTarget.equals("none", ignoreCase = true)
-        val effectiveMoveTarget = trimmedTarget.ifBlank { "Today" }
-        val (resolvedDay, resolvedDate) = if (effectiveMoveTarget.equals("Weekend", ignoreCase = true)) {
-            repository.resolveNextConcreteOffDay()
-        } else {
-            ToolDateHelper.resolveTargetDateAndDay(effectiveMoveTarget)
+    ): String {
+        val checked = ToolArgumentValidator.validateManageTask(action, title, targetDay, priority)
+        if (checked is ToolArgumentValidator.ValidationResult.Invalid) {
+            return tracker.runTracked("manage_task", "$action '$title'", "active_tasks.json") {
+                false to checked.error
+            }
         }
-        val cleanQuery = title.trim()
-        val isExplicitChoreId = Regex("""^C\d+$""", RegexOption.IGNORE_CASE).matches(cleanQuery)
+        val valid = (checked as ToolArgumentValidator.ValidationResult.Valid)
+        tracker.recordAutoFix("manage_task", valid.autoFixes)
+        val normAction = valid.args.getValue("action")
+        val cleanQuery = valid.args.getValue("title")
+        val normTargetDay = valid.args.getValue("targetDay")
+        val normPrio = valid.args.getValue("priority")
 
-        when (action.trim().uppercase(Locale.US)) {
+        return tracker.runTracked("manage_task", "$normAction '$cleanQuery' -> ${normTargetDay.ifBlank { "auto" }}", "active_tasks.json") {
+            val todayIso = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+            val trimmedTarget = normTargetDay.trim()
+            val isAutoProposed = trimmedTarget.isBlank() ||
+                trimmedTarget.equals("auto", ignoreCase = true) ||
+                trimmedTarget.equals("unset", ignoreCase = true) ||
+                trimmedTarget.equals("none", ignoreCase = true)
+            val effectiveMoveTarget = trimmedTarget.ifBlank { "Today" }
+            val (resolvedDay, resolvedDate) = if (effectiveMoveTarget.equals("Weekend", ignoreCase = true)) {
+                repository.resolveNextConcreteOffDay()
+            } else {
+                ToolDateHelper.resolveTargetDateAndDay(effectiveMoveTarget)
+            }
+            val isExplicitChoreId = Regex("""^C\d+$""", RegexOption.IGNORE_CASE).matches(cleanQuery)
+            val priority = normPrio
+            val action = normAction
+            val title = cleanQuery
+
+            when (action.trim().uppercase(Locale.US)) {
             "ADD" -> {
                 val titles = cleanQuery.split(Regex("""[;\n]""")).map { it.trim() }.filter { it.isNotBlank() }
                 if (titles.isEmpty()) return@runTracked false to "ERROR: Task title is required."
@@ -702,6 +810,9 @@ class OpsToolSet(
             }
 
             "DELETE" -> {
+                if (!ToolTurnVerifier.hasDirectDestructiveIntent(tracker.activeUserPrompt)) {
+                    return@runTracked false to "ERROR: Deleting tasks requires an explicit request in your message."
+                }
                 val resolvedTaskQuery = tracker.pointerIndex.resolveTaskQuery(cleanQuery)
                 val match = repository.activeTasks.value.firstOrNull {
                     !it.completed && it.title.contains(resolvedTaskQuery, ignoreCase = true)
@@ -722,6 +833,7 @@ class OpsToolSet(
             else -> false to "ERROR: Use ADD, MOVE, COMPLETE, or DELETE."
         }
     }
+    }
 
     @Tool(description = "Add, delete, or list calendar events synced 2-way with Google/Samsung Calendar on this phone.")
     fun manageCalendar(
@@ -733,12 +845,26 @@ class OpsToolSet(
         date: String = "Today",
         @ToolParam(description = "Start time like '2:30 PM', '14:30', or 'All-day'")
         startTime: String = "10:00 AM"
-    ): String = tracker.runTracked(
-        "manage_calendar",
-        "$action '$title' on $date",
-        if (action.trim().equals("LIST", ignoreCase = true)) null else "calendar_events.json"
-    ) {
-        when (action.trim().uppercase(Locale.US)) {
+    ): String {
+        val checked = ToolArgumentValidator.validateManageCalendar(action, title, date, startTime)
+        if (checked is ToolArgumentValidator.ValidationResult.Invalid) {
+            return tracker.runTracked("manage_calendar", "$action '$title' on $date") {
+                false to checked.error
+            }
+        }
+        val valid = checked as ToolArgumentValidator.ValidationResult.Valid
+        tracker.recordAutoFix("manage_calendar", valid.autoFixes)
+        val action = valid.args.getValue("action")
+        val title = valid.args.getValue("title")
+        val date = valid.args.getValue("date")
+        val startTime = valid.args.getValue("startTime")
+
+        return tracker.runTracked(
+            "manage_calendar",
+            "$action '$title' on $date",
+            if (action.equals("LIST", ignoreCase = true)) null else "calendar_events.json"
+        ) {
+            when (action) {
             "LIST" -> {
                 repository.syncAndroidCalendar()
                 val upcoming = repository.getUpcomingMergedEvents(7)
@@ -754,6 +880,9 @@ class OpsToolSet(
             }
 
             "DELETE" -> {
+                if (!ToolTurnVerifier.hasDirectDestructiveIntent(tracker.activeUserPrompt)) {
+                    return@runTracked false to "ERROR: Deleting calendar events requires an explicit request in your message."
+                }
                 val dateFilter = if (date.isBlank() || date.equals("Any", ignoreCase = true)) {
                     null
                 } else {
@@ -812,6 +941,7 @@ class OpsToolSet(
             else -> false to "ERROR: Use ADD, DELETE, or LIST."
         }
     }
+    }
 
     @Tool(description = "Set a one-off reminder (e.g. 'in 30 minutes', 'in 2 hours', 'when I get home tonight', 'Tomorrow 7am', 'Thu night').")
     fun setQuickReminder(
@@ -819,7 +949,18 @@ class OpsToolSet(
         title: String,
         @ToolParam(description = "When to fire: e.g. 'in 30 minutes', '2 hours', 'when I get home tonight', 'Tomorrow 7am', 'Fri 9am'")
         whenHint: String = "tonight"
-    ): String = tracker.runTracked("set_quick_reminder", "'$title' ($whenHint)", "cron_jobs.json") {
+    ): String {
+        val checked = ToolArgumentValidator.validateQuickReminder(title, whenHint)
+        if (checked is ToolArgumentValidator.ValidationResult.Invalid) {
+            return tracker.runTracked("set_quick_reminder", "'$title' ($whenHint)", "cron_jobs.json") {
+                false to checked.error
+            }
+        }
+        val valid = checked as ToolArgumentValidator.ValidationResult.Valid
+        tracker.recordAutoFix("set_quick_reminder", valid.autoFixes)
+        val title = valid.args.getValue("title")
+        val whenHint = valid.args.getValue("whenHint")
+        return tracker.runTracked("set_quick_reminder", "'$title' ($whenHint)", "cron_jobs.json") {
         val cleanTitle = title.trim()
         if (cleanTitle.isBlank()) return@runTracked false to "ERROR: Reminder title is required."
 
@@ -842,6 +983,36 @@ class OpsToolSet(
                     )
                 }
             }
+        }
+
+        // Location-pinned arrival reminder route ("when I get home", "when I get to work", "when I arrive at Trader Joe's")
+        val arrivalPlace = extractArrivalPlaceName(effectiveHint)
+            ?: extractArrivalPlaceName(tracker.activeUserPrompt)
+        if (arrivalPlace != null && !effectiveHint.contains(Regex("""\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b""", RegexOption.IGNORE_CASE))) {
+            val snapId = VaultUndoManager.capture(listOf(MarkConfig.CRON_JOBS_JSON))
+            val created = MarkCronScheduler.addOrUpdateJob(
+                context = context,
+                title = cleanTitle,
+                station = "MAIN",
+                scheduleType = "ON_ARRIVAL",
+                timeHhmm = "00:00",
+                dayOfWeek = "",
+                actionMode = "REMINDER_TEXT",
+                conditionGate = "ONLY_IF_AT_ZONE:$arrivalPlace",
+                payload = cleanTitle,
+                createdBy = "mark",
+                workSchedule = repository.workSchedule.value,
+                scheduleOverrides = repository.scheduleOverrides.value
+            ) ?: return@runTracked false to "ERROR: Active Mark reminder limit reached."
+            repository.recordFileMutation(MarkConfig.CRON_JOBS_JSON.name)
+            tracker.attachCard(
+                InjectedCard.ActionReceipt(
+                    summary = "Arrival Reminder Set",
+                    diffLines = listOf("+ ${created.title}", "Triggers when you arrive at $arrivalPlace"),
+                    undoSnapshotId = snapId
+                )
+            )
+            return@runTracked true to "Set arrival reminder '${created.title}' for when you get to $arrivalPlace."
         }
 
         if (MarkReminderScheduler.hasUnparsedColonClockTime(effectiveHint)) {
@@ -883,17 +1054,29 @@ class OpsToolSet(
         )
         true to "Set one-off reminder '${created.title}' for ${resolved.dateIso} @ $timeLabel$bumpNote$driftPreservedNote. State the exact scheduled time (${resolved.displayTime12h} / ${resolved.timeHhmm}) in your 1-sentence confirmation."
     }
+    }
 
     @Tool(description = "Set or clear a one-off work schedule override and automatically propose rebalancing any colliding tasks.")
     fun setShiftOverride(
-        @ToolParam(description = "Date or day such as 'Today', 'Tomorrow', 'Fri', '12/14', or '2026-12-14'")
+        @ToolParam(description = "Natural day or date such as 'today', 'tomorrow', 'Saturday', 'Tue', 'next Fri', or 'YYYY-MM-DD' — resolved automatically in Kotlin")
         dayOrDate: String,
-        @ToolParam(description = "Shift hours like '12pm-1am', 'Off', or 'CLEAR' to revert to baseline")
+        @ToolParam(description = "Schedule hours like '9am-5pm', 'Off', or 'CLEAR' to revert to baseline")
         shift: String
-    ): String = tracker.runTracked("set_shift_override", "$dayOrDate -> $shift", "Work_Schedule.md") {
+    ): String {
+        val checked = ToolArgumentValidator.validateShiftOverride(dayOrDate, shift, clock)
+        if (checked is ToolArgumentValidator.ValidationResult.Invalid) {
+            return tracker.runTracked("set_shift_override", "$dayOrDate -> $shift", "Work_Schedule.md") {
+                false to checked.error
+            }
+        }
+        val valid = checked as ToolArgumentValidator.ValidationResult.Valid
+        tracker.recordAutoFix("set_shift_override", valid.autoFixes)
+        val dayOrDate = valid.args.getValue("dayOrDate")
+        val shift = valid.args.getValue("shift")
+        return tracker.runTracked("set_shift_override", "$dayOrDate -> $shift", "Work_Schedule.md") {
         val snapId = VaultUndoManager.capture(listOf(MarkConfig.SCHEDULE_FILE))
-        val (dayShort, dateIso) = ToolDateHelper.resolveTargetDateAndDay(dayOrDate)
-        val parsedDate = runCatching { LocalDate.parse(dateIso) }.getOrDefault(LocalDate.now())
+        val (dayShort, dateIso) = ToolDateHelper.resolveTargetDateAndDay(dayOrDate, clock)
+        val parsedDate = runCatching { LocalDate.parse(dateIso) }.getOrDefault(LocalDate.now(clock))
 
         if (shift.equals("CLEAR", ignoreCase = true)) {
             repository.clearScheduleOverride(dateIso)
@@ -983,6 +1166,125 @@ class OpsToolSet(
         } else ""
         true to "Saved shift override for $dayShort ($dateIso): $cleanShift$collisionNote"
     }
+    }
+
+    @Tool(description = "Pin/save the user's current spot to places.json, list or delete saved places, or attach an arrival reminder to a saved place (e.g. 'Remember this spot as Home', 'I'm at Trader Joe's', 'Remind me when I get home to...').")
+    fun manageSavedPlace(
+        @ToolParam(description = "Action: 'PIN_CURRENT', 'SET_ARRIVAL_REMINDER', 'LIST', or 'DELETE'")
+        action: String,
+        @ToolParam(description = "Place name such as 'Home', 'Work', 'Gym', or 'Trader Joe's'")
+        placeName: String = "",
+        @ToolParam(description = "Reminder text (for SET_ARRIVAL_REMINDER) or optional note")
+        reminderOrNote: String = "",
+        @ToolParam(description = "Geofence radius in meters (150, 250, or 400; default 250)")
+        radiusMeters: Int = com.example.mark2.domain.SavedPlacesManager.DEFAULT_RADIUS_METERS
+    ): String = tracker.runTracked("manage_saved_place", "$action '$placeName'", MarkConfig.PLACES_JSON.name) {
+        val cleanAction = action.trim().uppercase(Locale.US)
+        val cleanName = com.example.mark2.domain.SavedPlacesManager.formatPlaceTitle(placeName)
+        when (cleanAction) {
+            "PIN_CURRENT", "SAVE", "SAVE_CURRENT", "PIN" -> {
+                if (cleanName.isBlank()) return@runTracked false to "ERROR: Place name is required."
+                val snapId = VaultUndoManager.capture(listOf(MarkConfig.PLACES_JSON))
+                val res = com.example.mark2.domain.SavedPlacesManager.pinCurrentSpot(
+                    context = context,
+                    name = cleanName,
+                    radiusMeters = radiusMeters,
+                    notes = reminderOrNote,
+                    repository = repository
+                )
+                if (!res.success || res.place == null) {
+                    return@runTracked false to "ERROR: ${res.message}"
+                }
+                val saved = res.place
+                val diff = mutableListOf("+ ${saved.name} (${saved.radiusMeters}m)")
+                if (saved.addressHint.isNotBlank()) diff.add(saved.addressHint)
+                val linkCount = saved.linkedListPaths.size + saved.linkedNotePaths.size + saved.linkedTaskTitles.size
+                if (linkCount > 0) diff.add("Linked $linkCount matching item(s)")
+                tracker.attachCard(
+                    InjectedCard.ActionReceipt(
+                        summary = "Place Saved",
+                        diffLines = diff,
+                        undoSnapshotId = snapId
+                    )
+                )
+                true to "Saved '${saved.name}' to ${MarkConfig.PLACES_JSON.name} (${saved.radiusMeters}m radius${if (linkCount > 0) ", auto-linked $linkCount vault item(s)" else ""})."
+            }
+            "SET_ARRIVAL_REMINDER", "REMIND_ON_ARRIVAL", "REMINDER" -> {
+                if (cleanName.isBlank()) return@runTracked false to "ERROR: Place name is required for an arrival reminder."
+                val cleanReminder = reminderOrNote.trim()
+                if (cleanReminder.isBlank()) return@runTracked false to "ERROR: Reminder text is required."
+                val snapId = VaultUndoManager.capture(listOf(MarkConfig.CRON_JOBS_JSON))
+                val created = MarkCronScheduler.addOrUpdateJob(
+                    context = context,
+                    title = cleanReminder,
+                    station = "MAIN",
+                    scheduleType = "ON_ARRIVAL",
+                    timeHhmm = "00:00",
+                    dayOfWeek = "",
+                    actionMode = "REMINDER_TEXT",
+                    conditionGate = "ONLY_IF_AT_ZONE:$cleanName",
+                    payload = cleanReminder,
+                    createdBy = "mark",
+                    workSchedule = repository.workSchedule.value,
+                    scheduleOverrides = repository.scheduleOverrides.value
+                ) ?: return@runTracked false to "ERROR: Active Mark reminder limit reached."
+                repository.recordFileMutation(MarkConfig.CRON_JOBS_JSON.name)
+                tracker.attachCard(
+                    InjectedCard.ActionReceipt(
+                        summary = "Arrival Reminder Set",
+                        diffLines = listOf("+ ${created.title}", "Triggers when you arrive at $cleanName"),
+                        undoSnapshotId = snapId
+                    )
+                )
+                true to "Got it — I'll remind you '${created.title}' when you get to $cleanName."
+            }
+            "DELETE", "REMOVE" -> {
+                if (!ToolTurnVerifier.hasDirectDestructiveIntent(tracker.activeUserPrompt)) {
+                    return@runTracked false to "ERROR: Deleting saved places requires an explicit request in your message."
+                }
+                if (cleanName.isBlank()) return@runTracked false to "ERROR: Place name is required."
+                val snapId = VaultUndoManager.capture(listOf(MarkConfig.PLACES_JSON))
+                val deleted = com.example.mark2.domain.SavedPlacesManager.deletePlace(cleanName, repository)
+                if (!deleted) return@runTracked false to "ERROR: Saved place '$cleanName' not found."
+                tracker.attachCard(
+                    InjectedCard.ActionReceipt(
+                        summary = "Place Removed",
+                        diffLines = listOf("− $cleanName"),
+                        undoSnapshotId = snapId
+                    )
+                )
+                true to "Removed '$cleanName' from saved places."
+            }
+            "LIST" -> {
+                val places = com.example.mark2.domain.SavedPlacesManager.loadPlaces()
+                if (places.isEmpty()) {
+                    true to "No saved places yet."
+                } else {
+                    val summary = places.joinToString("; ") { p ->
+                        val coords = if (p.hasValidCoordinates()) "${p.radiusMeters}m" else "no GPS pin yet"
+                        "${p.name} ($coords)"
+                    }
+                    true to "Saved places: $summary"
+                }
+            }
+            else -> false to "ERROR: Use PIN_CURRENT, SET_ARRIVAL_REMINDER, LIST, or DELETE."
+        }
+    }
+
+    private fun extractArrivalPlaceName(text: String): String? {
+        val clean = text.trim()
+        if (clean.isBlank()) return null
+        val match = Regex(
+            """\bwhen\s+i\s+(?:get\s+to|get|arrive\s+at|reach|pull\s+up\s+to|walk\s+into)\s+(?:the\s+)?([A-Za-z0-9'’\-\s]{2,36}?)(?:\s+(?:to|about|that|tonight|today|tomorrow)\b|[.,!?]|$)""",
+            RegexOption.IGNORE_CASE
+        ).find(clean) ?: return null
+        val candidate = match.groupValues[1].trim()
+            .removePrefix("at ")
+            .removePrefix("to ")
+            .trim()
+        if (candidate.isBlank()) return null
+        return com.example.mark2.domain.SavedPlacesManager.formatPlaceTitle(candidate)
+    }
 
     init { tracker.pointerIndex = pointerIndex }
 }
@@ -1002,7 +1304,17 @@ class SousChefToolSet(
         recipeQuery: String,
         @ToolParam(description = "Meal slot: 'Dinner' or 'Breakfast'")
         slot: String = "Dinner"
-    ): String = tracker.runTracked("stage_recipe", "$recipeQuery ($slot)", "Meal_Plan.md") {
+    ): String {
+        val checked = ToolArgumentValidator.validateStageRecipe(recipeQuery, slot)
+        if (checked is ToolArgumentValidator.ValidationResult.Invalid) {
+            return tracker.runTracked("stage_recipe", "$recipeQuery ($slot)", "Meal_Plan.md") {
+                false to checked.error
+            }
+        }
+        val valid = checked as ToolArgumentValidator.ValidationResult.Valid
+        val recipeQuery = valid.args.getValue("recipeQuery")
+        val slot = valid.args.getValue("slot")
+        return tracker.runTracked("stage_recipe", "$recipeQuery ($slot)", "Meal_Plan.md") {
         val resolvedQuery = tracker.pointerIndex.resolveRecipeQuery(recipeQuery)
         val engine = SousChefEngine(MarkConfig.VAULT_ROOT)
         val stockNames = repository.zonedInventory.value.filter { !it.checked }.map { it.name }
@@ -1039,6 +1351,7 @@ class SousChefToolSet(
         )
         true to "${receipt.message}. Added: ${receipt.addedToGroceries.joinToString(", ").ifBlank { "none" }}."
     }
+    }
 
     @Tool(description = "Inject a verbatim recipe step card (with auto-detected timer) straight from disk into chat.")
     fun showRecipeStep(
@@ -1046,7 +1359,16 @@ class SousChefToolSet(
         recipeQuery: String,
         @ToolParam(description = "1-based step number (e.g. 1, 2, 3)")
         stepNumber: Int
-    ): String = tracker.runTracked("show_recipe_step", "$recipeQuery step $stepNumber") {
+    ): String {
+        val checked = ToolArgumentValidator.validateRecipeStep(recipeQuery, stepNumber)
+        if (checked is ToolArgumentValidator.ValidationResult.Invalid) {
+            return tracker.runTracked("show_recipe_step", "$recipeQuery step $stepNumber") {
+                false to checked.error
+            }
+        }
+        val valid = checked as ToolArgumentValidator.ValidationResult.Valid
+        val recipeQuery = valid.args.getValue("recipeQuery")
+        return tracker.runTracked("show_recipe_step", "$recipeQuery step $stepNumber") {
         val resolvedQuery = tracker.pointerIndex.resolveRecipeQuery(recipeQuery)
         val engine = SousChefEngine(MarkConfig.VAULT_ROOT)
         val payload = engine.extractRecipeStepVerbatim(resolvedQuery, stepNumber)
@@ -1064,6 +1386,7 @@ class SousChefToolSet(
         val timerNote = payload.detectedTimerMinutes?.let { " (auto-timer button: ${it}m)" }.orEmpty()
         true to "Displayed verbatim Step ${payload.stepNumber}/${payload.totalSteps} card for '${payload.recipeTitle}'$timerNote. Do NOT retype the step text; add at most 1 concise technique heads-up."
     }
+    }
 
     @Tool(description = "Add or remove items currently ON HAND in Household_Inventory.md.")
     fun updateInventory(
@@ -1073,7 +1396,23 @@ class SousChefToolSet(
         items: String,
         @ToolParam(description = "Storage zone for ADD: 'Auto', 'Refrigerator', 'Freezer', or 'Pantry'")
         zone: String = "Auto"
-    ): String = tracker.runTracked("update_inventory", "$action $items", "Household_Inventory.md") {
+    ): String {
+        val checked = ToolArgumentValidator.validateListMutation(
+            toolLabel = "updateInventory",
+            action = action,
+            items = items,
+            allowedActions = setOf("ADD", "REMOVE"),
+            synonyms = mapOf("DELETE" to "REMOVE", "USE" to "REMOVE")
+        )
+        if (checked is ToolArgumentValidator.ValidationResult.Invalid) {
+            return tracker.runTracked("update_inventory", "$action $items", "Household_Inventory.md") {
+                false to checked.error
+            }
+        }
+        val valid = checked as ToolArgumentValidator.ValidationResult.Valid
+        val action = valid.args.getValue("action")
+        val items = valid.args.getValue("items")
+        return tracker.runTracked("update_inventory", "$action $items", "Household_Inventory.md") {
         val parsed = items.split(Regex("""[;\n]""")).map { it.trim() }.filter { it.isNotBlank() }
         if (parsed.isEmpty()) return@runTracked false to "ERROR: Provide at least one inventory item."
 
@@ -1114,6 +1453,7 @@ class SousChefToolSet(
             else -> false to "ERROR: Use ADD or REMOVE."
         }
     }
+    }
 
     @Tool(description = "Add, remove, or mark BOUGHT items in Grocery_List.md (BOUGHT syncs to inventory). Never guess an unestablished store.")
     fun updateGroceryList(
@@ -1123,7 +1463,30 @@ class SousChefToolSet(
         items: String,
         @ToolParam(description = "Optional store name ONLY if explicitly stated by the user, otherwise empty")
         store: String = ""
-    ): String = tracker.runTracked("update_grocery_list", "$action $items", "Grocery_List.md") {
+    ): String {
+        if (action.trim().equals("CLEAR", ignoreCase = true) &&
+            !ToolTurnVerifier.hasDirectDestructiveIntent(tracker.activeUserPrompt)
+        ) {
+            return tracker.runTracked("update_grocery_list", "CLEAR", "Grocery_List.md") {
+                false to "ERROR: Clearing the grocery list requires an explicit request in your message."
+            }
+        }
+        val checked = ToolArgumentValidator.validateListMutation(
+            toolLabel = "updateGroceryList",
+            action = action,
+            items = items,
+            allowedActions = setOf("ADD", "REMOVE", "BOUGHT"),
+            synonyms = mapOf("DELETE" to "REMOVE", "CHECK_OFF" to "BOUGHT", "CHECKOFF" to "BOUGHT", "PURCHASED" to "BOUGHT")
+        )
+        if (checked is ToolArgumentValidator.ValidationResult.Invalid) {
+            return tracker.runTracked("update_grocery_list", "$action $items", "Grocery_List.md") {
+                false to checked.error
+            }
+        }
+        val valid = checked as ToolArgumentValidator.ValidationResult.Valid
+        val action = valid.args.getValue("action")
+        val items = valid.args.getValue("items")
+        return tracker.runTracked("update_grocery_list", "$action $items", "Grocery_List.md") {
         val parsed = items.split(Regex("""[;\n]""")).map { it.trim() }.filter { it.isNotBlank() }
         if (parsed.isEmpty()) return@runTracked false to "ERROR: Provide at least one grocery item."
 
@@ -1180,6 +1543,7 @@ class SousChefToolSet(
             else -> false to "ERROR: Use ADD, REMOVE, or BOUGHT."
         }
     }
+    }
 
     @Tool(description = "Mark an active meal cooked in Meal_Plan.md or add a freestyle meal (enforces 5-dinner / 5-breakfast cap).")
     fun updateMealPlan(
@@ -1189,7 +1553,18 @@ class SousChefToolSet(
         mealTitle: String,
         @ToolParam(description = "Slot for ADD: 'Dinner' or 'Breakfast'")
         slot: String = "Dinner"
-    ): String = tracker.runTracked("update_meal_plan", "$action $mealTitle ($slot)", "Meal_Plan.md") {
+    ): String {
+        val checked = ToolArgumentValidator.validateMealPlan(action, mealTitle, slot)
+        if (checked is ToolArgumentValidator.ValidationResult.Invalid) {
+            return tracker.runTracked("update_meal_plan", "$action $mealTitle ($slot)", "Meal_Plan.md") {
+                false to checked.error
+            }
+        }
+        val valid = checked as ToolArgumentValidator.ValidationResult.Valid
+        val action = valid.args.getValue("action")
+        val mealTitle = valid.args.getValue("mealTitle")
+        val slot = valid.args.getValue("slot")
+        return tracker.runTracked("update_meal_plan", "$action $mealTitle ($slot)", "Meal_Plan.md") {
         val snapId = VaultUndoManager.capture(listOf(MarkConfig.MEALS_FILE))
         when (action.trim().uppercase(Locale.US)) {
             "ADD" -> {
@@ -1221,6 +1596,7 @@ class SousChefToolSet(
 
             else -> false to "ERROR: Use ADD or MARK_COOKED."
         }
+    }
     }
 
     private fun inferZone(item: String): String {
@@ -1329,18 +1705,30 @@ class CoachToolSet(
     fun logAthletics(
         @ToolParam(description = "Concise log entry including distance, pace, workout, or recovery notes")
         entry: String
-    ): String = tracker.runTracked("log_athletics", entry, "Athletics_Log.md") {
-        val clean = entry.trim()
-        if (clean.isBlank()) return@runTracked false to "ERROR: Entry cannot be empty."
-        val todayIso = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-        val target = MarkConfig.ATHLETICS_LOG_FILE.takeIf { it.exists() }
-            ?: File(MarkConfig.VAULT_ROOT, "Athletics_Log.md").takeIf { it.exists() }
-            ?: MarkConfig.ATHLETICS_LOG_FILE
-        VaultUndoManager.capture(listOf(target))
-        VaultFileStore.atomicAppendLine(target, "- [$todayIso] $clean")
-        repository.recordFileMutation(target.name)
-        repository.logCrossAppInteraction("COACH", "Logged athletics: ${clean.take(60)}")
-        true to "Logged to ${target.name}: $clean"
+    ): String {
+        val checked = ToolArgumentValidator.validateRequiredText("entry", entry)
+        if (checked is ToolArgumentValidator.ValidationResult.Invalid) {
+            return tracker.runTracked("log_athletics", entry, "Athletics_Log.md") { false to checked.error }
+        }
+        val clean = (checked as ToolArgumentValidator.ValidationResult.Valid).args.getValue("entry")
+        return tracker.runTracked("log_athletics", clean, "Athletics_Log.md") {
+            val todayIso = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+            val target = MarkConfig.ATHLETICS_LOG_FILE.takeIf { it.exists() }
+                ?: File(MarkConfig.VAULT_ROOT, "Athletics_Log.md").takeIf { it.exists() }
+                ?: MarkConfig.ATHLETICS_LOG_FILE
+            val snapId = VaultUndoManager.capture(listOf(target))
+            VaultFileStore.atomicAppendLine(target, "- [$todayIso] $clean")
+            repository.recordFileMutation(target.name)
+            repository.logCrossAppInteraction("COACH", "Logged athletics: ${clean.take(60)}")
+            tracker.attachCard(
+                InjectedCard.ActionReceipt(
+                    summary = "Logged workout: ${clean.take(48)}",
+                    diffLines = listOf("+ [$todayIso] $clean"),
+                    undoSnapshotId = snapId
+                )
+            )
+            true to "Logged to ${target.name}: $clean"
+        }
     }
 
     @Tool(description = "Log or toggle a habit completion for a specific day in Habits.json.")
@@ -1349,13 +1737,29 @@ class CoachToolSet(
         habitName: String,
         @ToolParam(description = "Day of week like 'Today', 'Mon'..'Sun'")
         day: String = "Today"
-    ): String = tracker.runTracked("log_habit", "$habitName ($day)", "Habits.json") {
-        if (habitName.isBlank()) return@runTracked false to "ERROR: Habit name is required."
-        val (dayShort, _) = ToolDateHelper.resolveTargetDateAndDay(day)
-        VaultUndoManager.capture(listOf(MarkConfig.HABITS_JSON))
-        repository.toggleHabitDay(habitName.trim(), dayShort)
-        repository.recordFileMutation("Habits.json")
-        true to "Toggled habit '${habitName.trim()}' for $dayShort"
+    ): String {
+        val checked = ToolArgumentValidator.validateHabit(habitName, day)
+        if (checked is ToolArgumentValidator.ValidationResult.Invalid) {
+            return tracker.runTracked("log_habit", "$habitName ($day)", "Habits.json") { false to checked.error }
+        }
+        val valid = checked as ToolArgumentValidator.ValidationResult.Valid
+        tracker.recordAutoFix("log_habit", valid.autoFixes)
+        val habitName = valid.args.getValue("habitName")
+        val day = valid.args.getValue("day")
+        return tracker.runTracked("log_habit", "$habitName ($day)", "Habits.json") {
+            val (dayShort, _) = ToolDateHelper.resolveTargetDateAndDay(day)
+            val snapId = VaultUndoManager.capture(listOf(MarkConfig.HABITS_JSON))
+            repository.toggleHabitDay(habitName, dayShort)
+            repository.recordFileMutation("Habits.json")
+            tracker.attachCard(
+                InjectedCard.ActionReceipt(
+                    summary = "Logged habit: $habitName ($dayShort)",
+                    diffLines = listOf("✓ $habitName ($dayShort)"),
+                    undoSnapshotId = snapId
+                )
+            )
+            true to "Toggled habit '$habitName' for $dayShort"
+        }
     }
 
     @Tool(description = "Save a short-lived training, soreness, or recovery note with TTL expiration in active_memory.json.")
@@ -1364,27 +1768,34 @@ class CoachToolSet(
         fact: String,
         @ToolParam(description = "Number of days until this note expires automatically (default 7)")
         ttlDays: Int = 7
-    ): String = tracker.runTracked("rememberFact", "${fact.take(40)} (${ttlDays}d)", "active_memory.json") {
-        val clean = fact.trim()
-        if (clean.isBlank()) return@runTracked false to "ERROR: Fact cannot be empty."
-        val safeTtl = ttlDays.coerceIn(1, 90)
-        val snapId = VaultUndoManager.capture(listOf(MarkConfig.ACTIVE_MEMORY_JSON))
-        val saved = repository.addActiveMemory(
-            fact = clean,
-            station = "COACH",
-            ttlDays = safeTtl,
-            source = "station"
-        ) ?: return@runTracked false to "ERROR: Could not save active memory fact."
-        repository.recordFileMutation("active_memory.json")
-        repository.logCrossAppInteraction("COACH", "Remembered (${safeTtl}d): ${clean.take(60)}")
-        tracker.attachCard(
-            InjectedCard.ActionReceipt(
-                summary = "Coach Note Saved (${safeTtl}d TTL)",
-                diffLines = listOf("+ ${saved.fact}"),
-                undoSnapshotId = snapId
+    ): String {
+        val checked = ToolArgumentValidator.validateRequiredText("fact", fact)
+        if (checked is ToolArgumentValidator.ValidationResult.Invalid) {
+            return tracker.runTracked("rememberFact", "${fact.take(40)} (${ttlDays}d)", "active_memory.json") {
+                false to checked.error
+            }
+        }
+        val clean = (checked as ToolArgumentValidator.ValidationResult.Valid).args.getValue("fact")
+        return tracker.runTracked("rememberFact", "${clean.take(40)} (${ttlDays}d)", "active_memory.json") {
+            val safeTtl = ttlDays.coerceIn(1, 90)
+            val snapId = VaultUndoManager.capture(listOf(MarkConfig.ACTIVE_MEMORY_JSON))
+            val saved = repository.addActiveMemory(
+                fact = clean,
+                station = "COACH",
+                ttlDays = safeTtl,
+                source = "station"
+            ) ?: return@runTracked false to "ERROR: Could not save active memory fact."
+            repository.recordFileMutation("active_memory.json")
+            repository.logCrossAppInteraction("COACH", "Remembered (${safeTtl}d): ${clean.take(60)}")
+            tracker.attachCard(
+                InjectedCard.ActionReceipt(
+                    summary = "Coach Note Saved (${safeTtl}d TTL)",
+                    diffLines = listOf("+ ${saved.fact}"),
+                    undoSnapshotId = snapId
+                )
             )
-        )
-        true to "Saved Coach active memory (${safeTtl}d TTL): ${saved.fact}"
+            true to "Saved Coach active memory (${safeTtl}d TTL): ${saved.fact}"
+        }
     }
 
     @Tool(description = "Opt-in: ask Odysseus to run a bounded grounded web research brief on a training, sleep, or recovery topic and land a suggestion card on the Coach workspace.")
@@ -1443,6 +1854,9 @@ class OdysseusToolSet(
         @ToolParam(description = "Topic or question to research deeply")
         topic: String
     ): String = tracker.runTracked("launch_research", topic) {
+        if (!ToolTurnVerifier.hasDirectWebOrResearchIntent(tracker.activeUserPrompt)) {
+            return@runTracked false to "ERROR: Launching web research requires an explicit request in your message."
+        }
         val clean = topic.trim()
         if (clean.isBlank()) return@runTracked false to "ERROR: Topic cannot be empty."
         tracker.researchTopicToLaunch = clean
@@ -1454,6 +1868,9 @@ class OdysseusToolSet(
         @ToolParam(description = "Web search query")
         query: String
     ): String = tracker.runTracked("web_search", query) {
+        if (!ToolTurnVerifier.hasDirectWebOrResearchIntent(tracker.activeUserPrompt)) {
+            return@runTracked false to "ERROR: Running a live web search requires an explicit request in your message."
+        }
         ToolDateHelper.runWebSearch(query, repository)
     }
 
@@ -1470,7 +1887,8 @@ class OdysseusToolSet(
                 true to "No local vault notes matched '$query'."
             } else {
                 val formatted = hits.joinToString("\n\n") { h ->
-                    "[${h.folder}/${h.title}.md]: ${h.snippet.take(280)}"
+                    val safeSnippet = PromptBudgeter.sanitizeUntrustedText(h.snippet).take(280)
+                    "[${h.folder}/${h.title}.md]: $safeSnippet"
                 }
                 true to formatted
             }
@@ -1485,69 +1903,37 @@ class OdysseusToolSet(
         folder: String = "04_Library",
         @ToolParam(description = "Markdown body content")
         body: String
-    ): String = tracker.runTracked("save_note", "$folder/$title", "$folder/$title.md") {
-        val safeFolder = folder.takeIf { it in MarkConfig.NOTE_CAPTURE_FOLDERS } ?: "04_Library"
-        val (resolvedFolder, targetFile) = repository.resolveCaptureTargetFile(subfolder = safeFolder, title = title)
-            ?: return@runTracked false to "ERROR: Failed resolving note path for '$title'."
-        VaultUndoManager.capture(listOf(targetFile))
-        val ok = repository.saveCaptureToFile(file = targetFile, content = body, title = title)
-        if (ok) {
-            val relPath = "$resolvedFolder/${targetFile.name}"
-            tracker.overrideMutatedFile(relPath)
-            repository.recordFileMutation(relPath)
-            true to "Saved note '$title' in $resolvedFolder"
-        } else {
-            false to "ERROR: Failed writing note '$title'."
+    ): String {
+        val checked = ToolArgumentValidator.validateSaveNote(title, folder, body)
+        if (checked is ToolArgumentValidator.ValidationResult.Invalid) {
+            return tracker.runTracked("save_note", "$folder/$title", "$folder/$title.md") { false to checked.error }
         }
-    }
-
-    @Tool(description = "Create or update a self-contained single-file HTML/CSS/JS interactive mini-app artifact in 06_Artifacts/ (e.g. color picker wheel, unit converter, pace calculator, timer).")
-    fun createInteractiveArtifact(
-        @ToolParam(description = "Short title for the interactive mini-app")
-        title: String,
-        @ToolParam(description = "1-sentence summary of what the interactive tool does")
-        summary: String,
-        @ToolParam(description = "Complete self-contained single-file HTML/CSS/JS document (no external CDN scripts required)")
-        htmlCode: String
-    ): String = tracker.runTracked("create_interactive_artifact", title, "prep_artifacts.json") {
-        val cleanTitle = title.trim()
-        val rawHtml = htmlCode.trim()
-        if (cleanTitle.isBlank()) return@runTracked false to "ERROR: Artifact title cannot be empty."
-        if (rawHtml.isBlank()) return@runTracked false to "ERROR: HTML code cannot be empty."
-
-        val finalHtml = if (rawHtml.contains("<html", ignoreCase = true) || rawHtml.contains("<!doctype", ignoreCase = true)) {
-            rawHtml
-        } else {
-            """<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>$cleanTitle</title>
-<style>body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#f8fafc;margin:0;padding:16px;}</style>
-</head>
-<body>
-$rawHtml
-</body>
-</html>"""
+        val valid = checked as ToolArgumentValidator.ValidationResult.Valid
+        tracker.recordAutoFix("save_note", valid.autoFixes)
+        val title = valid.args.getValue("title")
+        val safeFolder = valid.args.getValue("folder")
+        val body = valid.args.getValue("body")
+        return tracker.runTracked("save_note", "$safeFolder/$title", "$safeFolder/$title.md") {
+            val (resolvedFolder, targetFile) = repository.resolveCaptureTargetFile(subfolder = safeFolder, title = title)
+                ?: return@runTracked false to "ERROR: Failed resolving note path for '$title'."
+            val snapId = VaultUndoManager.capture(listOf(targetFile))
+            val ok = repository.saveCaptureToFile(file = targetFile, content = body, title = title)
+            if (ok) {
+                val relPath = "$resolvedFolder/${targetFile.name}"
+                tracker.overrideMutatedFile(relPath)
+                repository.recordFileMutation(relPath)
+                tracker.attachCard(
+                    InjectedCard.ActionReceipt(
+                        summary = "Saved note: $title",
+                        diffLines = listOf("+ $relPath"),
+                        undoSnapshotId = snapId
+                    )
+                )
+                true to "Saved note '$title' in $resolvedFolder"
+            } else {
+                false to "ERROR: Failed writing note '$title'."
+            }
         }
-
-        val targetHtml = repository.resolveInteractiveArtifactFile(cleanTitle)
-        val snapId = VaultUndoManager.capture(listOfNotNull(MarkConfig.PREP_ARTIFACTS_JSON, targetHtml))
-        val saved = repository.saveInteractiveArtifact(
-            title = cleanTitle,
-            summary = summary.trim().ifBlank { "Interactive mini-app" },
-            htmlContent = finalHtml
-        )
-        val fileName = File(saved.filePath).name
-        tracker.attachCard(
-            InjectedCard.ActionReceipt(
-                summary = "Interactive Artifact Ready",
-                diffLines = listOf("+ ${saved.taskTitle}", "Saved to 06_Artifacts/$fileName (Play/Edit in Odysseus)"),
-                undoSnapshotId = snapId
-            )
-        )
-        true to "Saved interactive mini-app '${saved.taskTitle}' to 06_Artifacts/$fileName. Open it from Odysseus → Interactive Artifacts to Play or Edit."
     }
 
     @Tool(description = "Queue a topic for tonight's autonomous Odysseus overnight brief (editorial_queue.json) without blocking chat.")
@@ -1596,7 +1982,18 @@ $rawHtml
         status: String = "ACTIVE",
         @ToolParam(description = "Optional concrete next milestone for the project")
         nextMilestone: String = ""
-    ): String = tracker.runTracked("manage_project", "$action '$title'", "odysseus_profile.json") {
+    ): String {
+        val checked = ToolArgumentValidator.validateManageProject(action, title, status)
+        if (checked is ToolArgumentValidator.ValidationResult.Invalid) {
+            return tracker.runTracked("manage_project", "$action '$title'", "odysseus_profile.json") {
+                false to checked.error
+            }
+        }
+        val valid = checked as ToolArgumentValidator.ValidationResult.Valid
+        val action = valid.args.getValue("action")
+        val title = valid.args.getValue("title")
+        val status = valid.args.getValue("status")
+        return tracker.runTracked("manage_project", "$action '$title'", "odysseus_profile.json") {
         val cleanTitle = title.trim()
         if (cleanTitle.isBlank()) return@runTracked false to "ERROR: Project title is required."
         val existing = repository.odysseusProfile.value.projects.firstOrNull {
@@ -1605,6 +2002,9 @@ $rawHtml
         val act = action.trim().uppercase(Locale.US)
         when (act) {
             "DELETE", "ARCHIVE" -> {
+                if (act == "DELETE" && !ToolTurnVerifier.hasDirectDestructiveIntent(tracker.activeUserPrompt)) {
+                    return@runTracked false to "ERROR: Deleting projects requires an explicit request in your message."
+                }
                 if (existing == null) return@runTracked false to "ERROR: No project matched '$cleanTitle'."
                 val snapId = VaultUndoManager.capture(listOf(MarkConfig.ODYSSEUS_PROFILE_JSON))
                 if (act == "DELETE") {
@@ -1680,6 +2080,7 @@ $rawHtml
             else -> false to "ERROR: Use ADD, UPDATE, PAUSE, COMPLETE, ARCHIVE, or DELETE."
         }
     }
+    }
 }
 
 // ============================================================================
@@ -1693,13 +2094,212 @@ object MarkStationToolFactory {
         tracker: ToolTurnTracker,
         pointerIndex: SituationCompiler.PointerIndex = SituationCompiler.PointerIndex()
     ): List<ToolProvider> {
+        if (station == MarkStation.MAIN) {
+            return buildPreRoutedTools(
+                context = context,
+                repository = repository,
+                tracker = tracker,
+                pointerIndex = pointerIndex,
+                selectedTools = listOf(
+                    ToolId.MANAGE_TASK,
+                    ToolId.MANAGE_CALENDAR,
+                    ToolId.SET_QUICK_REMINDER,
+                    ToolId.SET_SHIFT_OVERRIDE,
+                    ToolId.MANAGE_SAVED_PLACE,
+                    ToolId.SAVE_NOTE,
+                    ToolId.SEARCH_VAULT
+                )
+            )
+        }
         val toolSet: ToolSet = when (station) {
-            MarkStation.MAIN -> ChiefOfStaffToolSet(tracker)
             MarkStation.OPS, MarkStation.TASKER -> OpsToolSet(context, repository, tracker, pointerIndex)
             MarkStation.SOUS_CHEF -> SousChefToolSet(repository, tracker, pointerIndex)
             MarkStation.COACH -> CoachToolSet(repository, tracker, context)
             MarkStation.ODYSSEUS -> OdysseusToolSet(context, repository, tracker)
+            else -> OpsToolSet(context, repository, tracker, pointerIndex)
         }
         return listOf(tool(toolSet))
+    }
+
+    /**
+     * Builds ONLY the exact pre-routed native [ToolProvider]s chosen by [ToolPreRouter]:
+     * 0 tools for casual chat, 3–6 targeted tools for actionable turns.
+     */
+    fun buildPreRoutedTools(
+        context: Context,
+        repository: VaultRepository,
+        tracker: ToolTurnTracker,
+        pointerIndex: SituationCompiler.PointerIndex,
+        selectedTools: List<ToolId>
+    ): List<ToolProvider> {
+        if (selectedTools.isEmpty()) return emptyList()
+        val cos by lazy { ChiefOfStaffToolSet(tracker) }
+        val ops by lazy { OpsToolSet(context, repository, tracker, pointerIndex) }
+        val sous by lazy { SousChefToolSet(repository, tracker, pointerIndex) }
+        val coach by lazy { CoachToolSet(repository, tracker, context) }
+        val ody by lazy { OdysseusToolSet(context, repository, tracker) }
+
+        return selectedTools.distinct().map { id ->
+            val wrapper: ToolSet = when (id) {
+                ToolId.DISPATCH_TICKET -> object : ToolSet {
+                    @Tool(description = "Hand off a request to OPS, SOUS_CHEF, COACH, or ODYSSEUS.")
+                    fun dispatchTicket(
+                        @ToolParam(description = "Brief reason for handoff") reason: String,
+                        @ToolParam(description = "Target station: OPS, SOUS_CHEF, COACH, or ODYSSEUS") station: String,
+                        @ToolParam(description = "Clear self-contained instruction") instruction: String
+                    ): String = cos.dispatchTicket(reason, station, instruction)
+                }
+                ToolId.MANAGE_TASK -> object : ToolSet {
+                    @Tool(description = "Add, move, complete, or delete tasks and chores. Accepts short IDs like T1 or C1.")
+                    fun manageTask(
+                        @ToolParam(description = "Action: ADD, MOVE, COMPLETE, or DELETE") action: String,
+                        @ToolParam(description = "Task title(s) separated by ';' for ADD, or ID/title") title: String,
+                        @ToolParam(description = "Target day: Today, Tomorrow, Mon..Sun, Weekend, YYYY-MM-DD, or empty") targetDay: String = "",
+                        @ToolParam(description = "Priority: low, medium, or high") priority: String = "medium"
+                    ): String = ops.manageTask(action, title, targetDay, priority)
+                }
+                ToolId.MANAGE_CALENDAR -> object : ToolSet {
+                    @Tool(description = "Add, delete, or list calendar events synced with the device calendar.")
+                    fun manageCalendar(
+                        @ToolParam(description = "Action: ADD, DELETE, or LIST") action: String,
+                        @ToolParam(description = "Event title") title: String = "",
+                        @ToolParam(description = "Date like Today, Tomorrow, Fri, or YYYY-MM-DD") date: String = "Today",
+                        @ToolParam(description = "Start time like 2:30 PM, 14:30, or All-day") startTime: String = "10:00 AM"
+                    ): String = ops.manageCalendar(action, title, date, startTime)
+                }
+                ToolId.SET_QUICK_REMINDER -> object : ToolSet {
+                    @Tool(description = "Set a one-off reminder (e.g. 'in 30 minutes', 'Tomorrow 7am').")
+                    fun setQuickReminder(
+                        @ToolParam(description = "What to remind the user to do") title: String,
+                        @ToolParam(description = "When to fire") whenHint: String = "tonight"
+                    ): String = ops.setQuickReminder(title, whenHint)
+                }
+                ToolId.SET_SHIFT_OVERRIDE -> object : ToolSet {
+                    @Tool(description = "Set or clear a one-off schedule override.")
+                    fun setShiftOverride(
+                        @ToolParam(description = "Natural day or date such as 'today', 'tomorrow', 'Saturday', 'Tue', 'next Fri', or 'YYYY-MM-DD' — resolved automatically in Kotlin") dayOrDate: String,
+                        @ToolParam(description = "Schedule hours like '9am-5pm', 'Off', or 'CLEAR'") shift: String
+                    ): String = ops.setShiftOverride(dayOrDate, shift)
+                }
+                ToolId.MANAGE_SAVED_PLACE -> object : ToolSet {
+                    @Tool(description = "Pin/save the user's current spot to places.json, list or delete saved places, or set a location-pinned arrival reminder.")
+                    fun manageSavedPlace(
+                        @ToolParam(description = "Action: PIN_CURRENT, SET_ARRIVAL_REMINDER, LIST, or DELETE") action: String,
+                        @ToolParam(description = "Place name like Home, Work, or Trader Joe's") placeName: String = "",
+                        @ToolParam(description = "Reminder text or optional note") reminderOrNote: String = "",
+                        @ToolParam(description = "Geofence radius in meters (150, 250, or 400)") radiusMeters: Int = com.example.mark2.domain.SavedPlacesManager.DEFAULT_RADIUS_METERS
+                    ): String = ops.manageSavedPlace(action, placeName, reminderOrNote, radiusMeters)
+                }
+                ToolId.STAGE_RECIPE -> object : ToolSet {
+                    @Tool(description = "Stage a recipe to Meal_Plan.md and add missing items to Grocery_List.md.")
+                    fun stageRecipe(
+                        @ToolParam(description = "Short ID like R1 or recipe title") recipeQuery: String,
+                        @ToolParam(description = "Dinner or Breakfast") slot: String = "Dinner"
+                    ): String = sous.stageRecipe(recipeQuery, slot)
+                }
+                ToolId.SHOW_RECIPE_STEP -> object : ToolSet {
+                    @Tool(description = "Show a verbatim recipe step card.")
+                    fun showRecipeStep(
+                        @ToolParam(description = "Short ID like R1 or recipe title") recipeQuery: String,
+                        @ToolParam(description = "1-based step number") stepNumber: Int
+                    ): String = sous.showRecipeStep(recipeQuery, stepNumber)
+                }
+                ToolId.UPDATE_INVENTORY -> object : ToolSet {
+                    @Tool(description = "Add or remove items ON HAND in Household_Inventory.md.")
+                    fun updateInventory(
+                        @ToolParam(description = "ADD or REMOVE") action: String,
+                        @ToolParam(description = "Semicolon-separated item names") items: String,
+                        @ToolParam(description = "Auto, Refrigerator, Freezer, or Pantry") zone: String = "Auto"
+                    ): String = sous.updateInventory(action, items, zone)
+                }
+                ToolId.UPDATE_GROCERY_LIST -> object : ToolSet {
+                    @Tool(description = "Add, remove, or mark BOUGHT items in Grocery_List.md.")
+                    fun updateGroceryList(
+                        @ToolParam(description = "ADD, REMOVE, or BOUGHT") action: String,
+                        @ToolParam(description = "Semicolon-separated grocery items") items: String,
+                        @ToolParam(description = "Optional store ONLY if stated by user") store: String = ""
+                    ): String = sous.updateGroceryList(action, items, store)
+                }
+                ToolId.UPDATE_MEAL_PLAN -> object : ToolSet {
+                    @Tool(description = "Add a meal or mark an active meal cooked in Meal_Plan.md.")
+                    fun updateMealPlan(
+                        @ToolParam(description = "ADD or MARK_COOKED") action: String,
+                        @ToolParam(description = "Meal title") mealTitle: String,
+                        @ToolParam(description = "Dinner or Breakfast") slot: String = "Dinner"
+                    ): String = sous.updateMealPlan(action, mealTitle, slot)
+                }
+                ToolId.LOG_ATHLETICS -> object : ToolSet {
+                    @Tool(description = "Append a workout, run, sleep, or recovery entry to Athletics_Log.md.")
+                    fun logAthletics(
+                        @ToolParam(description = "Concise log entry") entry: String
+                    ): String = coach.logAthletics(entry)
+                }
+                ToolId.LOG_HABIT -> object : ToolSet {
+                    @Tool(description = "Log or toggle a habit completion in Habits.json.")
+                    fun logHabit(
+                        @ToolParam(description = "Habit name") habitName: String,
+                        @ToolParam(description = "Day like Today, Mon..Sun") day: String = "Today"
+                    ): String = coach.logHabit(habitName, day)
+                }
+                ToolId.REMEMBER_FACT -> object : ToolSet {
+                    @Tool(description = "Save a short-lived memory or recovery note with TTL in active_memory.json.")
+                    fun rememberFact(
+                        @ToolParam(description = "Concise note to remember") fact: String,
+                        @ToolParam(description = "Days until expiry (default 7)") ttlDays: Int = 7
+                    ): String = coach.rememberFact(fact, ttlDays)
+                }
+                ToolId.REQUEST_ODYSSEUS_RESEARCH -> object : ToolSet {
+                    @Tool(description = "Queue opt-in research on a training, sleep, or recovery topic.")
+                    fun requestOdysseusResearch(
+                        @ToolParam(description = "Research topic") topic: String,
+                        @ToolParam(description = "Brief reason") reason: String
+                    ): String = coach.requestOdysseusResearch(topic, reason)
+                }
+                ToolId.SEARCH_VAULT -> object : ToolSet {
+                    @Tool(description = "Search the local Second Brain vault.")
+                    fun searchVault(
+                        @ToolParam(description = "Keywords or query") query: String
+                    ): String = ody.searchVault(query)
+                }
+                ToolId.SAVE_NOTE -> object : ToolSet {
+                    @Tool(description = "Save a markdown note into a Vault folder.")
+                    fun saveNote(
+                        @ToolParam(description = "Short note title") title: String,
+                        @ToolParam(description = "Target folder") folder: String = "04_Library",
+                        @ToolParam(description = "Markdown body content") body: String
+                    ): String = ody.saveNote(title, folder, body)
+                }
+                ToolId.WEB_SEARCH -> object : ToolSet {
+                    @Tool(description = "Run a live web search for verified snippets.")
+                    fun webSearch(
+                        @ToolParam(description = "Web search query") query: String
+                    ): String = ody.webSearch(query)
+                }
+                ToolId.LAUNCH_RESEARCH -> object : ToolSet {
+                    @Tool(description = "Launch an async research brief saved to 04_Library.")
+                    fun launchResearch(
+                        @ToolParam(description = "Topic to research") topic: String
+                    ): String = ody.launchResearch(topic)
+                }
+                ToolId.QUEUE_BRIEF_TOPIC -> object : ToolSet {
+                    @Tool(description = "Queue a topic for tonight's brief.")
+                    fun queueBriefTopic(
+                        @ToolParam(description = "Topic or question") topic: String,
+                        @ToolParam(description = "Optional angle") angle: String = "",
+                        @ToolParam(description = "Optional project title") projectTitle: String = ""
+                    ): String = ody.queueBriefTopic(topic, angle, projectTitle)
+                }
+                ToolId.MANAGE_PROJECT -> object : ToolSet {
+                    @Tool(description = "Create, update, pause, complete, archive, or delete a project.")
+                    fun manageProject(
+                        @ToolParam(description = "ADD, UPDATE, PAUSE, COMPLETE, ARCHIVE, or DELETE") action: String,
+                        @ToolParam(description = "Project title") title: String,
+                        @ToolParam(description = "ACTIVE, PAUSED, or DONE") status: String = "ACTIVE",
+                        @ToolParam(description = "Optional next milestone") nextMilestone: String = ""
+                    ): String = ody.manageProject(action, title, status, nextMilestone)
+                }
+            }
+            tool(wrapper)
+        }
     }
 }

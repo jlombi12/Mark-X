@@ -7,6 +7,7 @@ import android.os.BatteryManager
 import android.util.Log
 import com.example.mark2.core.MarkConfig
 import com.example.mark2.data.SessionTurn
+import com.example.mark2.data.VaultStorageManager
 import com.example.mark2.data.synapse.SynapseDatabase
 import com.example.mark2.data.synapse.VectorSearch
 import com.example.mark2.domain.MarkStation
@@ -32,6 +33,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -43,12 +45,17 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -59,6 +66,13 @@ enum class BrigadeLane(val label: String) {
     TIER0_FAST_PATH("Tier-0 Kotlin"),
     FAST_E2B("Fast Lane"),
     DEEP_E4B("Deep Lane")
+}
+
+enum class ModelEngineState {
+    NO_MODEL_INSTALLED,
+    WARMING_UP,
+    READY,
+    ERROR
 }
 
 enum class LlmExecutionLane {
@@ -202,10 +216,14 @@ object LlmEngine {
     private const val MAX_WARM_TURNS = 4
     private const val MAX_WARM_TOKENS = 2400
     private const val THINKING_TOKEN_BUDGET = -1
+    private const val ENGINE_INIT_TIMEOUT_MS = 60_000L
 
     private class RepetitionLoopAbort : CancellationException("Thinking repetition loop aborted")
 
     private val llmDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+    private val engineInitExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "Mark-EngineInit").apply { isDaemon = true }
+    }
     private val inferenceMutex = Mutex()
     private val embeddingMutex = Mutex()
     private val embeddingScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -258,6 +276,7 @@ object LlmEngine {
         val enableThinking: Boolean,
         val usedFastEngine: Boolean,
         val conversation: Conversation,
+        val toolsSignature: String = "",
         var turnCount: Int = 0,
         var estimatedTokens: Int = 0,
         var lastLiveContextHash: Int = 0
@@ -269,13 +288,21 @@ object LlmEngine {
     private val _backendStatus = MutableStateFlow("Initializing Engine...")
     val backendStatus: StateFlow<String> = _backendStatus.asStateFlow()
 
+    private val _engineState = MutableStateFlow(ModelEngineState.NO_MODEL_INSTALLED)
+    val engineState: StateFlow<ModelEngineState> = _engineState.asStateFlow()
+
+    private val _engineErrorMessage = MutableStateFlow<String?>(null)
+    val engineErrorMessage: StateFlow<String?> = _engineErrorMessage.asStateFlow()
+
+    fun isWarmUpActive(): Boolean = warmUpInProgress.get()
+
     private val _activeChatModelName = MutableStateFlow(MarkConfig.DEFAULT_CHAT_MODEL)
     val activeChatModelName: StateFlow<String> = _activeChatModelName.asStateFlow()
 
     private val _fastChatModelName = MutableStateFlow<String?>(null)
     val fastChatModelName: StateFlow<String?> = _fastChatModelName.asStateFlow()
 
-    private val _activeEmbedModelName = MutableStateFlow(MarkConfig.DEFAULT_EMBED_MODEL)
+    private val _activeEmbedModelName = MutableStateFlow(MarkConfig.UNIVERSAL_EMBED_MODEL)
     val activeEmbedModelName: StateFlow<String> = _activeEmbedModelName.asStateFlow()
 
     private val _isNativeEmbeddingActive = MutableStateFlow(false)
@@ -313,6 +340,249 @@ object LlmEngine {
 
     var isAudioInputSupported = false
         private set
+
+    /**
+     * Pure state machine resolver distinguishing missing model files from an installed model
+     * that is currently warming up on-device, errored out, or fully ready.
+     */
+    fun resolveModelEngineState(
+        hasInstalledChatModel: Boolean,
+        isChatModelLoaded: Boolean,
+        isWarmingUp: Boolean = false,
+        lastError: String? = null
+    ): ModelEngineState = when {
+        isChatModelLoaded -> ModelEngineState.READY
+        isWarmingUp -> ModelEngineState.WARMING_UP
+        !lastError.isNullOrBlank() -> ModelEngineState.ERROR
+        hasInstalledChatModel -> ModelEngineState.WARMING_UP
+        else -> ModelEngineState.NO_MODEL_INSTALLED
+    }
+
+    /**
+     * Plain-English banner label for Today & Mark's Brain UI:
+     * - [ModelEngineState.NO_MODEL_INSTALLED] -> tappable setup prompt
+     * - [ModelEngineState.WARMING_UP] -> honest warm-up indicator
+     * - [ModelEngineState.ERROR] -> plain-English failure with Retry
+     * - [ModelEngineState.READY] -> null (silent, zero clutter)
+     */
+    fun statusBannerLabel(state: ModelEngineState): String? = when (state) {
+        ModelEngineState.NO_MODEL_INSTALLED -> "No local model yet · Set up in Settings"
+        ModelEngineState.WARMING_UP -> "Waking up Mark on-device…"
+        ModelEngineState.ERROR -> "Mark couldn't wake up · Tap to retry"
+        ModelEngineState.READY -> null
+    }
+
+    const val CRASH_LOOP_QUARANTINE_MESSAGE =
+        "This model file couldn't load safely—tap Retry or pick another file"
+
+    private val quarantinedModelHashes = ConcurrentHashMap.newKeySet<String>()
+
+    internal fun computeModelSentinelHash(modelIdentifier: String): String {
+        val normalized = File(modelIdentifier.trim()).name
+            .ifBlank { modelIdentifier.trim() }
+            .lowercase(Locale.US)
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(normalized.toByteArray(Charsets.UTF_8))
+        return digest.take(8).joinToString("") { "%02x".format(it) }
+    }
+
+    internal fun initPendingSentinelFile(filesDir: File, modelIdentifier: String): File {
+        val hash = computeModelSentinelHash(modelIdentifier)
+        return File(filesDir, "init_pending_${hash}.flag")
+    }
+
+    internal fun writeInitPendingSentinel(filesDir: File?, modelIdentifier: String): File? {
+        val dir = filesDir ?: return null
+        return runCatching {
+            if (!dir.exists()) dir.mkdirs()
+            val sentinel = initPendingSentinelFile(dir, modelIdentifier)
+            sentinel.writeText("${System.currentTimeMillis()}|${File(modelIdentifier).name}\n")
+            sentinel
+        }.getOrNull()
+    }
+
+    internal fun deleteInitPendingSentinel(filesDir: File?, modelIdentifier: String) {
+        val dir = filesDir ?: return
+        runCatching {
+            val sentinel = initPendingSentinelFile(dir, modelIdentifier)
+            if (sentinel.exists()) sentinel.delete()
+        }
+        quarantinedModelHashes.remove(computeModelSentinelHash(modelIdentifier))
+    }
+
+    internal fun hasInitPendingSentinel(filesDir: File?, modelIdentifier: String): Boolean {
+        val dir = filesDir ?: return false
+        return runCatching { initPendingSentinelFile(dir, modelIdentifier).exists() }.getOrDefault(false)
+    }
+
+    fun quarantineModelIfSentinelExists(
+        filesDir: File?,
+        modelIdentifier: String
+    ): Boolean {
+        if (hasInitPendingSentinel(filesDir, modelIdentifier)) {
+            quarantinedModelHashes.add(computeModelSentinelHash(modelIdentifier))
+            transitionToError(
+                userMessage = CRASH_LOOP_QUARANTINE_MESSAGE,
+                technicalStatus = "Quarantined after native init crash (${File(modelIdentifier).name})"
+            )
+            return true
+        }
+        return false
+    }
+
+    fun isModelQuarantined(
+        context: Context? = appContext,
+        modelIdentifier: String
+    ): Boolean {
+        val hash = computeModelSentinelHash(modelIdentifier)
+        if (quarantinedModelHashes.contains(hash)) return true
+        val dir = context?.applicationContext?.filesDir ?: appContext?.filesDir
+        return hasInitPendingSentinel(dir, modelIdentifier)
+    }
+
+    fun clearModelQuarantine(
+        context: Context? = appContext,
+        modelIdentifier: String
+    ) {
+        val dir = context?.applicationContext?.filesDir ?: appContext?.filesDir
+        deleteInitPendingSentinel(dir, modelIdentifier)
+    }
+
+    private fun transitionToError(userMessage: String, technicalStatus: String) {
+        isChatModelLoaded = false
+        isAudioInputSupported = false
+        _engineErrorMessage.value = userMessage
+        setBaseBackendStatus(technicalStatus)
+        _engineState.value = ModelEngineState.ERROR
+    }
+
+    private fun initializeEngineWithTimeout(
+        config: EngineConfig,
+        modelIdentifier: String = File(config.modelPath).name,
+        sentinelDir: File? = appContext?.filesDir,
+        timeoutMs: Long = ENGINE_INIT_TIMEOUT_MS
+    ): Engine {
+        val future = engineInitExecutor.submit<Engine> {
+            val engine = Engine(config)
+            try {
+                writeInitPendingSentinel(sentinelDir, modelIdentifier)
+                engine.initialize()
+                deleteInitPendingSentinel(sentinelDir, modelIdentifier)
+                engine
+            } catch (t: Throwable) {
+                runCatching { engine.close() }
+                throw t
+            }
+        }
+        return try {
+            future.get(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (te: TimeoutException) {
+            future.cancel(true)
+            throw te
+        } catch (ee: ExecutionException) {
+            throw (ee.cause ?: ee)
+        }
+    }
+
+    /**
+     * Runs a tracked load attempt with guaranteed exit from [ModelEngineState.WARMING_UP]
+     * into either [ModelEngineState.READY] or [ModelEngineState.ERROR].
+     */
+    internal suspend fun runTrackedLoadLifecycle(
+        modelDisplayName: String,
+        timeoutMs: Long = ENGINE_INIT_TIMEOUT_MS,
+        loader: suspend () -> Unit
+    ): Boolean {
+        warmUpInProgress.set(true)
+        _engineErrorMessage.value = null
+        _engineState.value = ModelEngineState.WARMING_UP
+        return try {
+            withTimeout(timeoutMs) {
+                loader()
+            }
+            isChatModelLoaded = true
+            _engineErrorMessage.value = null
+            _engineState.value = ModelEngineState.READY
+            true
+        } catch (_: TimeoutCancellationException) {
+            transitionToError(
+                userMessage = "Starting $modelDisplayName timed out. Tap Retry to try again.",
+                technicalStatus = "Init timeout ($modelDisplayName)"
+            )
+            false
+        } catch (ce: CancellationException) {
+            _engineState.value = ModelEngineState.NO_MODEL_INSTALLED
+            throw ce
+        } catch (t: Throwable) {
+            val detail = t.message?.takeIf { it.isNotBlank() }
+            transitionToError(
+                userMessage = detail ?: "Couldn't start $modelDisplayName on-device. Tap Retry to try again.",
+                technicalStatus = "Engine Error: ${detail?.take(48) ?: "load failed"}"
+            )
+            false
+        } finally {
+            warmUpInProgress.set(false)
+        }
+    }
+
+    internal fun resetStateForTesting() {
+        warmUpInProgress.set(false)
+        isChatModelLoaded = false
+        isFastModelLoaded = false
+        isAudioInputSupported = false
+        quarantinedModelHashes.clear()
+        _engineErrorMessage.value = null
+        _engineState.value = ModelEngineState.NO_MODEL_INSTALLED
+        setBaseBackendStatus("Initializing Engine...")
+    }
+
+    /**
+     * Inspects local model storage on disk and updates [engineState] accurately without
+     * ever reporting "Offline mode" when a model file is already installed or overwriting
+     * an explicit [ModelEngineState.ERROR] back into `WARMING_UP`.
+     */
+    fun refreshEngineStateFromDisk(
+        context: Context? = appContext,
+        preferredChatModelName: String = VaultStorageManager.selectedChatModelName.value
+            ?: MarkConfig.DEFAULT_CHAT_MODEL
+    ): Boolean {
+        val ctx = context?.applicationContext ?: appContext
+        if (isChatModelLoaded) {
+            _engineErrorMessage.value = null
+            _engineState.value = ModelEngineState.READY
+            return true
+        }
+        val chatHandle = if (ctx != null) {
+            if (preferredChatModelName.contains("e2b", ignoreCase = true)) {
+                ModelStorageManager.resolveChatModelHandle(ctx, preferredChatModelName)
+            } else {
+                ModelStorageManager.resolveChatModelHandle(ctx, preferredChatModelName, excludeSubstring = "e2b")
+                    ?: ModelStorageManager.resolveChatModelHandle(ctx, preferredChatModelName)
+            }
+        } else {
+            null
+        }
+        val installed = chatHandle != null
+        val sentinelTarget = chatHandle?.fileName ?: preferredChatModelName
+        if (installed && (
+                quarantineModelIfSentinelExists(ctx?.filesDir, sentinelTarget) ||
+                quarantineModelIfSentinelExists(ctx?.filesDir, preferredChatModelName)
+            )
+        ) {
+            return true
+        }
+        _engineState.value = resolveModelEngineState(
+            hasInstalledChatModel = installed,
+            isChatModelLoaded = isChatModelLoaded,
+            isWarmingUp = warmUpInProgress.get(),
+            lastError = _engineErrorMessage.value
+        )
+        return installed
+    }
+
+    fun bindContext(context: Context) {
+        appContext = context.applicationContext
+    }
 
     fun readDeviceTempCelsius(context: Context): Float {
         val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
@@ -362,45 +632,52 @@ object LlmEngine {
             MarkConfig.TABLET_EMBED_MODEL,
             MarkConfig.PHONE_EMBED_MODEL
         )
-        val dirs = listOf(
-            MarkConfig.MODELS_DIR,
-            File(MarkConfig.VAULT_ROOT, "10_System/models"),
-            File("/sdcard/Download")
-        )
-        dirs.forEach { dir ->
-            if (dir.exists()) {
-                dir.listFiles()?.forEach { file ->
-                    if (file.isFile && (
-                                file.name.endsWith(".litertlm", true) ||
-                                        file.name.endsWith(".tflite", true) ||
-                                        file.name.endsWith(".gguf", true)
-                                )
-                    ) {
-                        found.add(file.name)
-                    }
-                }
-            }
+        ModelStorageManager.discoverStoredModels(appContext).forEach { handle ->
+            found.add(handle.fileName)
         }
         return found.toList()
     }
 
+    internal fun isChatModelCandidate(
+        fileName: String,
+        excludeSubstring: String? = null,
+        preferredName: String = MarkConfig.DEFAULT_CHAT_MODEL
+    ): Boolean {
+        if (!fileName.endsWith(".litertlm", ignoreCase = true)) return false
+        if (fileName.contains("embed", ignoreCase = true)) return false
+        if (fileName.contains("kokoro", ignoreCase = true) ||
+            fileName.contains("phonon", ignoreCase = true) ||
+            fileName.contains("pocket", ignoreCase = true) ||
+            fileName.contains("tts", ignoreCase = true)
+        ) return false
+        if (excludeSubstring != null && fileName.contains(excludeSubstring, ignoreCase = true)) return false
+        return fileName.equals(preferredName, ignoreCase = true) ||
+            fileName.contains("gemma", ignoreCase = true) ||
+            fileName.contains("qwen", ignoreCase = true)
+    }
+
+    internal fun shouldPreferNpuForEmbeddingFile(fileName: String): Boolean {
+        val lower = fileName.lowercase(Locale.US)
+        return lower.contains("_qualcomm_") ||
+            lower.contains(".qualcomm.") ||
+            lower.contains("_sm8") ||
+            lower.contains("_mediatek_") ||
+            lower.contains(".mediatek.") ||
+            lower.contains("_mt6") ||
+            lower.contains("_google_tensor_") ||
+            lower.contains("_npu")
+    }
+
     private fun resolveModelFile(preferredName: String, excludeSubstring: String? = null): File? {
-        val candidateDirs = listOf(
-            MarkConfig.MODELS_DIR,
-            File(MarkConfig.VAULT_ROOT, "10_System/models"),
-            File("/sdcard/Download")
-        )
+        val candidateDirs = MarkConfig.canonicalModelSearchDirs() + File("/sdcard/Download")
         for (dir in candidateDirs) {
             if (!dir.exists()) continue
             val exact = File(dir, preferredName)
-            if (exact.exists()) return exact
+            if (exact.isFile && exact.exists() && isChatModelCandidate(exact.name, excludeSubstring, preferredName)) {
+                return exact
+            }
             val match = dir.listFiles()?.firstOrNull {
-                it.isFile &&
-                        it.name.endsWith(".litertlm", ignoreCase = true) &&
-                        (excludeSubstring == null || !it.name.contains(excludeSubstring, ignoreCase = true)) &&
-                        (it.name.equals(preferredName, ignoreCase = true) ||
-                                it.name.contains("gemma", ignoreCase = true) ||
-                                it.name.contains("qwen", ignoreCase = true))
+                it.isFile && isChatModelCandidate(it.name, excludeSubstring, preferredName)
             }
             if (match != null) return match
         }
@@ -408,18 +685,16 @@ object LlmEngine {
     }
 
     private fun resolveFastE2bFile(primaryFile: File): File? {
-        val candidateDirs = listOf(
-            MarkConfig.MODELS_DIR,
-            File(MarkConfig.VAULT_ROOT, "10_System/models"),
-            File("/sdcard/Download")
-        )
+        val candidateDirs = MarkConfig.canonicalModelSearchDirs() + File("/sdcard/Download")
         for (dir in candidateDirs) {
             if (!dir.exists()) continue
             val match = dir.listFiles()?.firstOrNull {
                 it.isFile &&
-                        it.absolutePath != primaryFile.absolutePath &&
-                        it.name.endsWith(".litertlm", ignoreCase = true) &&
-                        it.name.contains("e2b", ignoreCase = true)
+                    it.absolutePath != primaryFile.absolutePath &&
+                    it.name.endsWith(".litertlm", ignoreCase = true) &&
+                    it.name.contains("e2b", ignoreCase = true) &&
+                    !it.name.contains("embed", ignoreCase = true) &&
+                    !it.name.contains("kokoro", ignoreCase = true)
             }
             if (match != null) return match
         }
@@ -452,7 +727,23 @@ object LlmEngine {
         chatModelName: String = MarkConfig.DEFAULT_CHAT_MODEL,
         embedModelName: String = _activeEmbedModelName.value
     ): Boolean {
-        if (isChatModelLoaded) return true
+        if (isChatModelLoaded) {
+            _engineState.value = ModelEngineState.READY
+            return true
+        }
+        val chatHandle = if (chatModelName.contains("e2b", ignoreCase = true)) {
+            ModelStorageManager.resolveChatModelHandle(context, chatModelName)
+        } else {
+            ModelStorageManager.resolveChatModelHandle(context, chatModelName, excludeSubstring = "e2b")
+                ?: ModelStorageManager.resolveChatModelHandle(context, chatModelName)
+        }
+        val sentinelTarget = chatHandle?.fileName ?: chatModelName
+        if (quarantineModelIfSentinelExists(context.filesDir, sentinelTarget) ||
+            quarantineModelIfSentinelExists(context.filesDir, chatModelName)
+        ) {
+            Log.w(TAG, "Skipping auto-warm-up for quarantined model: $sentinelTarget")
+            return false
+        }
         if (!priorityCoordinator.isIdle()) return false
         if (RuntimeHygieneMonitor.shouldDeferNonInteractive() || RuntimeHygieneMonitor.shouldPauseBackgroundJobs()) {
             return false
@@ -518,120 +809,295 @@ object LlmEngine {
         }
     }
 
+    suspend fun retryLoadModels(
+        context: Context,
+        chatModelName: String? = null,
+        embedModelName: String = _activeEmbedModelName.value
+    ) {
+        val targetChat = chatModelName
+            ?: VaultStorageManager.selectedChatModelName.value
+            ?: MarkConfig.DEFAULT_CHAT_MODEL
+        clearModelQuarantine(context, targetChat)
+        val resolvedHandle = if (targetChat.contains("e2b", ignoreCase = true)) {
+            ModelStorageManager.resolveChatModelHandle(context, targetChat)
+        } else {
+            ModelStorageManager.resolveChatModelHandle(context, targetChat, excludeSubstring = "e2b")
+                ?: ModelStorageManager.resolveChatModelHandle(context, targetChat)
+        }
+        resolvedHandle?.let { clearModelQuarantine(context, it.fileName) }
+        clearModelQuarantine(context, embedModelName)
+        ModelStorageManager.resolveEmbeddingModelHandle(context, embedModelName)?.let {
+            clearModelQuarantine(context, it.fileName)
+        }
+        _engineErrorMessage.value = null
+        loadModels(
+            context = context,
+            chatModelName = targetChat,
+            embedModelName = embedModelName,
+            forceReload = true
+        )
+    }
+
     @OptIn(ExperimentalApi::class)
     suspend fun loadModels(
         context: Context,
         chatModelName: String = MarkConfig.DEFAULT_CHAT_MODEL,
-        embedModelName: String = _activeEmbedModelName.value
+        embedModelName: String = _activeEmbedModelName.value,
+        forceReload: Boolean = false
     ) = withContext(llmDispatcher) {
         inferenceMutex.withLock {
             appContext = context.applicationContext
             _activeEmbedModelName.value = embedModelName
             isEmbedModelLoaded = true
-            switchEmbeddingModel(embedModelName)
+            switchEmbeddingModel(embedModelName, context)
 
-            if (isChatModelLoaded && chatEngine != null && _activeChatModelName.value == chatModelName) {
+            if (!forceReload && isChatModelLoaded && chatEngine != null && _activeChatModelName.value == chatModelName) {
+                _engineErrorMessage.value = null
+                _engineState.value = ModelEngineState.READY
                 return@withLock
             }
 
-            closePooledConversationLocked()
-            chatEngine?.let { runCatching { it.close() } }
-            chatEngine = null
-            isChatModelLoaded = false
-            isAudioInputSupported = false
-
-            fastEngine?.let { runCatching { it.close() } }
-            fastEngine = null
-            isFastModelLoaded = false
-            _fastChatModelName.value = null
-
-            _backendStatus.value = "Locating $chatModelName..."
-            val chatFile = resolveModelFile(chatModelName, excludeSubstring = "e2b")
-                ?: resolveModelFile(chatModelName)
-            if (chatFile == null || !chatFile.exists()) {
-                Log.e(TAG, "No .litertlm model found in ${MarkConfig.MODELS_DIR.absolutePath}")
-                _backendStatus.value = "Model Offline (Missing .litertlm)"
-                return@withLock
-            }
-
-            _backendStatus.value = "Verifying ${chatFile.nameWithoutExtension}..."
-            val verify = ModelIntegrityVerifier.verifyOrPinModel(chatFile)
-            if (!verify.ok) {
-                Log.e(TAG, "Model integrity check failed: ${verify.status}")
-                _backendStatus.value = "Integrity Error: ${verify.status}"
-                return@withLock
-            }
-
-            _activeChatModelName.value = chatFile.name
-            val cachePath = context.cacheDir.path
-            val initStartMs = System.currentTimeMillis()
-
-            // Disable MTP speculative decoding on GPU to prevent Gemma 4 tool-call delimiter drops
-            ExperimentalFlags.enableSpeculativeDecoding = false
-
+            warmUpInProgress.set(true)
             try {
-                _backendStatus.value = "Mounting GPU + Audio..."
-                val config = EngineConfig(
-                    modelPath = chatFile.absolutePath,
-                    backend = Backend.GPU(),
-                    audioBackend = Backend.CPU(),
-                    maxNumTokens = ENGINE_MAX_NUM_TOKENS,
-                    cacheDir = cachePath
+                _engineErrorMessage.value = null
+                closePooledConversationLocked()
+                chatEngine?.let { runCatching { it.close() } }
+                chatEngine = null
+                isChatModelLoaded = false
+                isAudioInputSupported = false
+
+                fastEngine?.let { runCatching { it.close() } }
+                fastEngine = null
+                isFastModelLoaded = false
+                _fastChatModelName.value = null
+
+                _backendStatus.value = "Locating ${ModelDownloadManager.formatHumanModelName(chatModelName)}..."
+                val chatHandle = if (chatModelName.contains("e2b", ignoreCase = true)) {
+                    ModelStorageManager.resolveChatModelHandle(context, chatModelName)
+                } else {
+                    ModelStorageManager.resolveChatModelHandle(context, chatModelName, excludeSubstring = "e2b")
+                        ?: ModelStorageManager.resolveChatModelHandle(context, chatModelName)
+                }
+                if (chatHandle == null) {
+                    Log.e(TAG, "No .litertlm model found in ${VaultStorageManager.currentModelsLocationLabel()}")
+                    _engineErrorMessage.value = null
+                    _engineState.value = ModelEngineState.NO_MODEL_INSTALLED
+                    _backendStatus.value = "No local model installed"
+                    return@withLock
+                }
+
+                if (forceReload) {
+                    clearModelQuarantine(context, chatHandle.fileName)
+                    clearModelQuarantine(context, chatModelName)
+                } else if (
+                    quarantineModelIfSentinelExists(context.filesDir, chatHandle.fileName) ||
+                    quarantineModelIfSentinelExists(context.filesDir, chatModelName)
+                ) {
+                    Log.w(TAG, "Quarantined chat model ${chatHandle.fileName} due to pre-init crash sentinel")
+                    return@withLock
+                }
+
+                val humanName = ModelDownloadManager.formatHumanModelName(chatHandle.fileName)
+                _activeChatModelName.value = chatHandle.fileName
+                _engineState.value = ModelEngineState.WARMING_UP
+                _backendStatus.value = "Preparing $humanName..."
+
+                // Step 1: Resolve POSIX-readable file path FIRST (staging SAF files cleanly once)
+                val initialResolution = ModelStorageManager.resolveReadablePathDetailed(
+                    context = context,
+                    handle = chatHandle,
+                    keepActiveFileNames = setOfNotNull(_fastChatModelName.value),
+                    forceStageToCache = false,
+                    onStatusUpdate = { _backendStatus.value = it }
                 )
-                val engine = Engine(config)
-                engine.initialize()
-                chatEngine = engine
-                isChatModelLoaded = true
-                isAudioInputSupported = true
-                lastInitDurationMs = System.currentTimeMillis() - initStartMs
-                setBaseBackendStatus("GPU+Audio (${lastInitDurationMs}ms) • ${chatFile.nameWithoutExtension}")
-            } catch (audioErr: Exception) {
-                Log.w(TAG, "GPU+Audio init failed (${audioErr.message}), retrying GPU text-only...")
-                try {
-                    val textOnlyConfig = EngineConfig(
-                        modelPath = chatFile.absolutePath,
-                        backend = Backend.GPU(),
-                        maxNumTokens = ENGINE_MAX_NUM_TOKENS,
-                        cacheDir = cachePath
+                if (initialResolution is ModelPathResolution.Failure) {
+                    Log.e(TAG, "Could not prepare readable path for ${chatHandle.fileName}: ${initialResolution.technicalDetail}")
+                    transitionToError(
+                        userMessage = initialResolution.userMessage,
+                        technicalStatus = "Path error: ${initialResolution.technicalDetail.take(40)}"
                     )
-                    val engine = Engine(textOnlyConfig)
-                    engine.initialize()
-                    chatEngine = engine
-                    isChatModelLoaded = true
-                    isAudioInputSupported = false
-                    lastInitDurationMs = System.currentTimeMillis() - initStartMs
-                    setBaseBackendStatus("GPU (${lastInitDurationMs}ms) • ${chatFile.nameWithoutExtension}")
-                } catch (e: Exception) {
-                    Log.e(TAG, "GPU init failed (${e.message}), falling back to CPU...")
+                    return@withLock
+                }
+                val initialResolved = initialResolution as ModelPathResolution.Success
+                var chatFile = initialResolved.file
+                var wasStagedInCache = initialResolved.wasStagedInCache
+
+                // Step 2: Verify integrity on the local POSIX path (avoids double-reading 3.9 GB over SAF)
+                _backendStatus.value = "Checking $humanName..."
+                val verify = runCatching { ModelIntegrityVerifier.verifyOrPinModel(chatFile) }
+                    .getOrElse { err ->
+                        ModelIntegrityVerifier.VerificationResult(false, 0L, "", err.message ?: "Unreadable file")
+                    }
+                if (!verify.ok) {
+                    Log.e(TAG, "Model integrity check failed for ${chatHandle.fileName}: ${verify.status}")
+                    transitionToError(
+                        userMessage = "$humanName looks incomplete or damaged. Try re-downloading or picking the file again.",
+                        technicalStatus = "Integrity Error: ${verify.status}"
+                    )
+                    return@withLock
+                }
+
+                val cachePath = context.cacheDir.path
+                val initStartMs = System.currentTimeMillis()
+                ExperimentalFlags.enableSpeculativeDecoding = false
+
+                fun tryLoadBackends(modelFile: File, includeAudio: Boolean): Pair<Boolean, Throwable?> {
+                    var lastErr: Throwable? = null
+                    if (includeAudio) {
+                        try {
+                            _backendStatus.value = "Starting $humanName (GPU + Audio)..."
+                            val config = EngineConfig(
+                                modelPath = modelFile.absolutePath,
+                                backend = Backend.GPU(),
+                                audioBackend = Backend.CPU(),
+                                maxNumTokens = ENGINE_MAX_NUM_TOKENS,
+                                cacheDir = cachePath
+                            )
+                            val engine = initializeEngineWithTimeout(
+                                config = config,
+                                modelIdentifier = chatHandle.fileName,
+                                sentinelDir = context.filesDir
+                            )
+                            chatEngine = engine
+                            isChatModelLoaded = true
+                            isAudioInputSupported = true
+                            lastInitDurationMs = System.currentTimeMillis() - initStartMs
+                            _engineErrorMessage.value = null
+                            _engineState.value = ModelEngineState.READY
+                            setBaseBackendStatus("GPU+Audio (${lastInitDurationMs}ms) • ${modelFile.nameWithoutExtension}")
+                            return true to null
+                        } catch (t: Throwable) {
+                            lastErr = t
+                            Log.w(TAG, "GPU+Audio init failed (${t.message}), retrying GPU text-only...")
+                        }
+                    }
+
                     try {
-                        val cpuConfig = EngineConfig(
-                            modelPath = chatFile.absolutePath,
-                            backend = Backend.CPU(),
+                        _backendStatus.value = "Starting $humanName (GPU)..."
+                        val textOnlyConfig = EngineConfig(
+                            modelPath = modelFile.absolutePath,
+                            backend = Backend.GPU(),
                             maxNumTokens = ENGINE_MAX_NUM_TOKENS,
                             cacheDir = cachePath
                         )
-                        val engine = Engine(cpuConfig)
-                        engine.initialize()
+                        val engine = initializeEngineWithTimeout(
+                            config = textOnlyConfig,
+                            modelIdentifier = chatHandle.fileName,
+                            sentinelDir = context.filesDir
+                        )
                         chatEngine = engine
                         isChatModelLoaded = true
                         isAudioInputSupported = false
                         lastInitDurationMs = System.currentTimeMillis() - initStartMs
-                        setBaseBackendStatus("CPU Fallback (${lastInitDurationMs}ms) • ${chatFile.nameWithoutExtension}")
-                    } catch (inner: Exception) {
-                        Log.e(TAG, "CPU fallback failed: ${inner.message}", inner)
-                        setBaseBackendStatus("Engine Error: ${inner.message?.take(28)}")
-                        isChatModelLoaded = false
+                        _engineErrorMessage.value = null
+                        _engineState.value = ModelEngineState.READY
+                        setBaseBackendStatus("GPU (${lastInitDurationMs}ms) • ${modelFile.nameWithoutExtension}")
+                        return true to null
+                    } catch (t: Throwable) {
+                        lastErr = t
+                        Log.w(TAG, "GPU init failed (${t.message}), falling back to CPU...")
+                    }
+
+                    try {
+                        _backendStatus.value = "Starting $humanName (CPU)..."
+                        val cpuConfig = EngineConfig(
+                            modelPath = modelFile.absolutePath,
+                            backend = Backend.CPU(),
+                            maxNumTokens = ENGINE_MAX_NUM_TOKENS,
+                            cacheDir = cachePath
+                        )
+                        val engine = initializeEngineWithTimeout(
+                            config = cpuConfig,
+                            modelIdentifier = chatHandle.fileName,
+                            sentinelDir = context.filesDir
+                        )
+                        chatEngine = engine
+                        isChatModelLoaded = true
                         isAudioInputSupported = false
+                        lastInitDurationMs = System.currentTimeMillis() - initStartMs
+                        _engineErrorMessage.value = null
+                        _engineState.value = ModelEngineState.READY
+                        setBaseBackendStatus("CPU Fallback (${lastInitDurationMs}ms) • ${modelFile.nameWithoutExtension}")
+                        return true to null
+                    } catch (t: Throwable) {
+                        lastErr = t
+                        Log.e(TAG, "CPU fallback failed for ${modelFile.absolutePath}: ${t.message}", t)
+                        return false to lastErr
+                    }
+                }
+
+                var (loaded, lastError) = tryLoadBackends(chatFile, includeAudio = true)
+
+                // Step 3: If direct FUSE/SAF path failed to load, stage into app-private cache and retry once
+                if (!loaded && !wasStagedInCache && chatHandle.contentUri != null) {
+                    Log.w(TAG, "Direct path failed for SAF model ${chatHandle.fileName}; staging into app-private cache and retrying...")
+                    val staged = ModelStorageManager.resolveReadablePathDetailed(
+                        context = context,
+                        handle = chatHandle,
+                        keepActiveFileNames = setOfNotNull(_fastChatModelName.value),
+                        forceStageToCache = true,
+                        onStatusUpdate = { _backendStatus.value = it }
+                    )
+                    if (staged is ModelPathResolution.Success) {
+                        chatFile = staged.file
+                        wasStagedInCache = true
+                        val retryResult = tryLoadBackends(chatFile, includeAudio = false)
+                        loaded = retryResult.first
+                        lastError = retryResult.second ?: lastError
+                    } else if (staged is ModelPathResolution.Failure) {
+                        transitionToError(
+                            userMessage = staged.userMessage,
+                            technicalStatus = "Cache stage error: ${staged.technicalDetail.take(40)}"
+                        )
                         return@withLock
                     }
                 }
-            }
+
+                if (!loaded) {
+                    val userMsg = if (lastError is TimeoutException) {
+                        "Starting $humanName timed out. Tap Retry to try again."
+                    } else {
+                        "Mark couldn't wake up $humanName. Check storage space or pick the model again, then tap Retry."
+                    }
+                    transitionToError(
+                        userMessage = userMsg,
+                        technicalStatus = "Engine Error: ${lastError?.message?.take(48) ?: "load failed"}"
+                    )
+                    return@withLock
+                }
 
             // Optional Dual-Lane Fast Engine (Gemma 4 E2B): mounts automatically if present on device
-            val e2bFile = resolveFastE2bFile(chatFile)
-            if (e2bFile != null && isChatModelLoaded) {
-                val e2bVerify = ModelIntegrityVerifier.verifyOrPinModel(e2bFile)
-                if (e2bVerify.ok) {
+            val e2bHandle = ModelStorageManager.resolveFastE2bHandle(context, chatHandle)
+            if (e2bHandle != null && isChatModelLoaded) {
+                if (!forceReload && hasInitPendingSentinel(context.filesDir, e2bHandle.fileName)) {
+                    Log.w(TAG, "Skipping quarantined optional E2B fast lane: ${e2bHandle.fileName}")
+                } else {
+                if (forceReload) {
+                    clearModelQuarantine(context, e2bHandle.fileName)
+                }
+                val e2bVerify = when {
+                    e2bHandle.directFile != null && ModelStorageManager.canOpenPosixRead(e2bHandle.directFile) ->
+                        ModelIntegrityVerifier.verifyOrPinModel(e2bHandle.directFile)
+                    e2bHandle.contentUri != null ->
+                        ModelIntegrityVerifier.verifyOrPinUri(
+                            context = context,
+                            fileName = e2bHandle.fileName,
+                            uri = e2bHandle.contentUri,
+                            sizeBytes = e2bHandle.sizeBytes,
+                            lastModifiedMs = e2bHandle.lastModifiedMs
+                        )
+                    else -> ModelIntegrityVerifier.VerificationResult(false, 0L, "", "Unreadable")
+                }
+                val e2bFile = if (e2bVerify.ok) {
+                    ModelStorageManager.resolveReadablePathForNativeEngine(
+                        context = context,
+                        handle = e2bHandle,
+                        keepActiveFileNames = setOf(chatHandle.fileName)
+                    )
+                } else {
+                    null
+                }
+                if (e2bFile != null && e2bVerify.ok) {
                     runCatching {
                         val e2bConfig = EngineConfig(
                             modelPath = e2bFile.absolutePath,
@@ -640,10 +1106,12 @@ object LlmEngine {
                             cacheDir = cachePath
                         )
                         val e2b = Engine(e2bConfig)
+                        writeInitPendingSentinel(context.filesDir, e2bHandle.fileName)
                         e2b.initialize()
+                        deleteInitPendingSentinel(context.filesDir, e2bHandle.fileName)
                         fastEngine = e2b
                         isFastModelLoaded = true
-                        _fastChatModelName.value = e2bFile.name
+                        _fastChatModelName.value = e2bHandle.fileName
                         setBaseBackendStatus(
                             if (isAudioInputSupported) {
                                 "Dual-Lane GPU+Audio (E2B + E4B)"
@@ -655,50 +1123,51 @@ object LlmEngine {
                         Log.w(TAG, "Optional E2B fast lane skipped: ${err.message}")
                     }
                 }
+                }
+            }
+            } catch (ce: CancellationException) {
+                if (ce is TimeoutCancellationException) {
+                    transitionToError(
+                        userMessage = "Starting Mark on-device timed out. Tap Retry to try again.",
+                        technicalStatus = "Init timeout"
+                    )
+                } else {
+                    if (!isChatModelLoaded) {
+                        _engineState.value = ModelEngineState.NO_MODEL_INSTALLED
+                    }
+                    throw ce
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "Unexpected error loading models: ${t.message}", t)
+                transitionToError(
+                    userMessage = "Mark couldn't wake up on-device. Tap Retry to try again.",
+                    technicalStatus = "Engine Error: ${t.message?.take(48) ?: "load failed"}"
+                )
+            } finally {
+                warmUpInProgress.set(false)
             }
         }
     }
 
-    fun resolveEmbeddingModelFile(modelName: String): File? {
-        val candidateDirs = listOf(
-            MarkConfig.MODELS_DIR,
-            File(MarkConfig.VAULT_ROOT, "10_System/models"),
-            File("/sdcard/Download")
-        )
-        for (dir in candidateDirs) {
-            if (!dir.exists()) continue
-            val exact = File(dir, modelName)
-            if (exact.isFile && exact.exists()) return exact
-            val files = dir.listFiles() ?: continue
-            val caseInsensitiveExact = files.firstOrNull {
-                it.isFile && it.name.equals(modelName, ignoreCase = true)
-            }
-            if (caseInsensitiveExact != null) return caseInsensitiveExact
-        }
-        // Fallback pass: locate any on-device EmbeddingGemma / embedding .litertlm model
-        for (dir in candidateDirs) {
-            if (!dir.exists()) continue
-            val match = dir.listFiles()?.firstOrNull {
-                it.isFile &&
-                    it.name.endsWith(".litertlm", ignoreCase = true) &&
-                    it.name.contains("embed", ignoreCase = true)
-            }
-            if (match != null) return match
-        }
-        return null
-    }
+    fun resolveEmbeddingModelFile(modelName: String): File? =
+        ModelStorageManager.resolveEmbeddingModelHandle(appContext, modelName)?.directFile
 
-    fun switchEmbeddingModel(modelName: String) {
+    fun switchEmbeddingModel(modelName: String, context: Context? = null) {
+        if (context != null && appContext == null) {
+            appContext = context.applicationContext
+        }
         _activeEmbedModelName.value = modelName
         isEmbedModelLoaded = true
         embeddingScope.launch {
             embeddingMutex.withLock {
-                val modelFile = resolveEmbeddingModelFile(modelName)
+                val modelHandle = ModelStorageManager.resolveEmbeddingModelHandle(appContext, modelName)
+                val modelKey = modelHandle?.let {
+                    it.contentUri?.toString() ?: it.directFile?.absolutePath ?: it.fileName
+                }
                 if (
-                    modelFile != null &&
-                    modelFile.exists() &&
+                    modelHandle != null &&
                     embeddingEngine != null &&
-                    loadedEmbeddingModelPath == modelFile.absolutePath &&
+                    loadedEmbeddingModelPath == modelKey &&
                     _isNativeEmbeddingActive.value
                 ) {
                     return@withLock
@@ -710,48 +1179,163 @@ object LlmEngine {
                 _isNativeEmbeddingActive.value = false
                 embeddingFileCache.clear()
 
-                if (modelFile == null || !modelFile.exists()) {
+                if (modelHandle == null) {
                     Log.i(TAG, "Embedding model '$modelName' not found on disk; staying on hash fallback.")
                     _embeddingStatus.value = "Hash Fallback"
                     isEmbedModelLoaded = true
                     return@withLock
                 }
 
-                val cachePath = appContext?.cacheDir?.path
-                val backendsToTry = listOf(
-                    "CPU" to Backend.CPU(),
-                    "GPU" to Backend.GPU()
-                )
+                val ctx = appContext
+                if (hasInitPendingSentinel(ctx?.filesDir, modelHandle.fileName)) {
+                    Log.w(TAG, "Skipping quarantined native EmbeddingEngine: ${modelHandle.fileName}")
+                    _embeddingStatus.value = "Hash Fallback (Quarantined)"
+                    isEmbedModelLoaded = true
+                    return@withLock
+                }
+
+                val cachePath = ctx?.cacheDir?.path
+                val nativeLibDir = ctx?.applicationInfo?.nativeLibraryDir
+                val backendsToTry = buildList {
+                    if (shouldPreferNpuForEmbeddingFile(modelHandle.fileName) && !nativeLibDir.isNullOrBlank()) {
+                        add("NPU" to Backend.NPU(nativeLibDir))
+                    }
+                    add("CPU" to Backend.CPU())
+                    add("GPU" to Backend.GPU())
+                }
                 var initialized = false
                 var lastErr: Throwable? = null
-                for ((label, backend) in backendsToTry) {
-                    try {
-                        val config = EmbeddingEngineConfig(
-                            modelPath = modelFile.absolutePath,
-                            backend = backend,
-                            cacheDir = cachePath
-                        )
-                        val engine = EmbeddingEngine(config)
-                        engine.initialize()
-                        embeddingEngine = engine
-                        loadedEmbeddingModelPath = modelFile.absolutePath
-                        _activeEmbedModelName.value = modelFile.name
-                        _isNativeEmbeddingActive.value = true
-                        _embeddingStatus.value = "EmbeddingGemma ($label)"
+
+                val directReadable = modelHandle.directFile
+                    ?.takeIf { ModelStorageManager.canOpenPosixRead(it) }
+
+                if (directReadable != null) {
+                    val embedVerify = runCatching { ModelIntegrityVerifier.verifyOrPinModel(directReadable) }
+                        .getOrElse { err ->
+                            ModelIntegrityVerifier.VerificationResult(false, 0L, "", err.message ?: "Unreadable")
+                        }
+                    if (!embedVerify.ok) {
+                        Log.e(TAG, "Embedding model integrity check failed for ${modelHandle.fileName}: ${embedVerify.status}")
+                        _embeddingStatus.value = "Hash Fallback (Integrity)"
                         isEmbedModelLoaded = true
-                        initialized = true
-                        Log.i(TAG, "Initialized native EmbeddingEngine ($label): ${modelFile.name}")
-                        break
-                    } catch (err: Throwable) {
-                        lastErr = err
-                        Log.w(TAG, "EmbeddingEngine init failed on $label for ${modelFile.name}: ${err.message}")
+                        return@withLock
+                    }
+                    for ((label, backend) in backendsToTry) {
+                        try {
+                            val config = EmbeddingEngineConfig(
+                                modelPath = directReadable.absolutePath,
+                                backend = backend,
+                                cacheDir = cachePath
+                            )
+                            val engine = EmbeddingEngine(config)
+                            writeInitPendingSentinel(ctx?.filesDir, modelHandle.fileName)
+                            engine.initialize()
+                            deleteInitPendingSentinel(ctx?.filesDir, modelHandle.fileName)
+                            embeddingEngine = engine
+                            loadedEmbeddingModelPath = modelKey
+                            _activeEmbedModelName.value = modelHandle.fileName
+                            _isNativeEmbeddingActive.value = true
+                            _embeddingStatus.value = "EmbeddingGemma ($label)"
+                            isEmbedModelLoaded = true
+                            initialized = true
+                            Log.i(TAG, "Initialized native EmbeddingEngine ($label): ${modelHandle.fileName}")
+                            break
+                        } catch (err: Throwable) {
+                            lastErr = err
+                            Log.w(TAG, "EmbeddingEngine init failed on $label for ${modelHandle.fileName}: ${err.message}")
+                        }
+                    }
+                } else if (modelHandle.contentUri != null && ctx != null) {
+                    val uriVerify = runCatching {
+                        ModelIntegrityVerifier.verifyOrPinUri(
+                            context = ctx,
+                            fileName = modelHandle.fileName,
+                            uri = modelHandle.contentUri,
+                            sizeBytes = modelHandle.sizeBytes,
+                            lastModifiedMs = modelHandle.lastModifiedMs
+                        )
+                    }.getOrElse { err ->
+                        ModelIntegrityVerifier.VerificationResult(false, 0L, "", err.message ?: "Unreadable")
+                    }
+                    if (!uriVerify.ok) {
+                        Log.e(TAG, "Embedding URI integrity check failed for ${modelHandle.fileName}: ${uriVerify.status}")
+                        _embeddingStatus.value = "Hash Fallback (Integrity)"
+                        isEmbedModelLoaded = true
+                        return@withLock
+                    }
+                    // Prefer zero-copy modelFd on SAF URIs first.
+                    for ((label, backend) in backendsToTry) {
+                        val pfd = ModelStorageManager.openReadOnlyFileDescriptor(ctx, modelHandle) ?: continue
+                        try {
+                            val config = EmbeddingEngineConfig(
+                                modelFd = pfd.detachFd(),
+                                backend = backend,
+                                cacheDir = cachePath
+                            )
+                            val engine = EmbeddingEngine(config)
+                            writeInitPendingSentinel(ctx.filesDir, modelHandle.fileName)
+                            engine.initialize()
+                            deleteInitPendingSentinel(ctx.filesDir, modelHandle.fileName)
+                            embeddingEngine = engine
+                            loadedEmbeddingModelPath = modelKey
+                            _activeEmbedModelName.value = modelHandle.fileName
+                            _isNativeEmbeddingActive.value = true
+                            _embeddingStatus.value = "EmbeddingGemma ($label)"
+                            isEmbedModelLoaded = true
+                            initialized = true
+                            Log.i(TAG, "Initialized native EmbeddingEngine via FD ($label): ${modelHandle.fileName}")
+                            break
+                        } catch (err: Throwable) {
+                            lastErr = err
+                            runCatching { pfd.close() }
+                            Log.w(TAG, "EmbeddingEngine FD init failed on $label for ${modelHandle.fileName}: ${err.message}")
+                        }
+                    }
+
+                    if (!initialized) {
+                        val staged = ModelStorageManager.resolveReadablePathForNativeEngine(ctx, modelHandle)
+                        val stagedVerify = if (staged != null && staged.exists()) {
+                            runCatching { ModelIntegrityVerifier.verifyOrPinModel(staged) }
+                                .getOrElse { err ->
+                                    ModelIntegrityVerifier.VerificationResult(false, 0L, "", err.message ?: "Unreadable")
+                                }
+                        } else {
+                            ModelIntegrityVerifier.VerificationResult(false, 0L, "", "Missing staged file")
+                        }
+                        if (staged != null && staged.exists() && stagedVerify.ok) {
+                            for ((label, backend) in backendsToTry) {
+                                try {
+                                    val config = EmbeddingEngineConfig(
+                                        modelPath = staged.absolutePath,
+                                        backend = backend,
+                                        cacheDir = cachePath
+                                    )
+                                    val engine = EmbeddingEngine(config)
+                                    writeInitPendingSentinel(ctx.filesDir, modelHandle.fileName)
+                                    engine.initialize()
+                                    deleteInitPendingSentinel(ctx.filesDir, modelHandle.fileName)
+                                    embeddingEngine = engine
+                                    loadedEmbeddingModelPath = modelKey
+                                    _activeEmbedModelName.value = modelHandle.fileName
+                                    _isNativeEmbeddingActive.value = true
+                                    _embeddingStatus.value = "EmbeddingGemma ($label)"
+                                    isEmbedModelLoaded = true
+                                    initialized = true
+                                    Log.i(TAG, "Initialized native EmbeddingEngine via cache ($label): ${modelHandle.fileName}")
+                                    break
+                                } catch (err: Throwable) {
+                                    lastErr = err
+                                    Log.w(TAG, "EmbeddingEngine staged init failed on $label for ${modelHandle.fileName}: ${err.message}")
+                                }
+                            }
+                        }
                     }
                 }
 
                 if (!initialized) {
                     Log.w(
                         TAG,
-                        "Native EmbeddingEngine unavailable for ${modelFile.name} (${lastErr?.message}); using hash fallback."
+                        "Native EmbeddingEngine unavailable for ${modelHandle.fileName} (${lastErr?.message}); using hash fallback."
                     )
                     embeddingEngine = null
                     loadedEmbeddingModelPath = null
@@ -759,6 +1343,19 @@ object LlmEngine {
                     _embeddingStatus.value = "Hash Fallback"
                     isEmbedModelLoaded = true
                 }
+            }
+        }
+    }
+
+    fun unloadEmbeddingModel() {
+        embeddingScope.launch {
+            embeddingMutex.withLock {
+                runCatching { embeddingEngine?.close() }
+                embeddingEngine = null
+                loadedEmbeddingModelPath = null
+                _isNativeEmbeddingActive.value = false
+                _embeddingStatus.value = "Hash Fallback"
+                embeddingFileCache.clear()
             }
         }
     }
@@ -777,17 +1374,9 @@ object LlmEngine {
             isChatModelLoaded = false
             isAudioInputSupported = false
             _fastChatModelName.value = null
+            _engineState.value = ModelEngineState.NO_MODEL_INSTALLED
             setBaseBackendStatus("Engine Unloaded")
-            embeddingScope.launch {
-                embeddingMutex.withLock {
-                    runCatching { embeddingEngine?.close() }
-                    embeddingEngine = null
-                    loadedEmbeddingModelPath = null
-                    _isNativeEmbeddingActive.value = false
-                    _embeddingStatus.value = "Hash Fallback"
-                    embeddingFileCache.clear()
-                }
-            }
+            unloadEmbeddingModel()
         }
     }
 
@@ -948,8 +1537,10 @@ object LlmEngine {
                         val modifiedIso = isoStampFmt.format(Date(modifiedMillis))
 
                         val charLimit = if (explicitVaultLookup || hit.folder.contains("04_Library", true)) 1000 else 450
-                        appendLine("--- ${hit.folder}/${hit.title} (Last-Modified: $modifiedIso) ---")
-                        appendLine(hit.content.take(charLimit))
+                        val safeTitle = PromptBudgeter.sanitizeUntrustedText(hit.title)
+                        val safeContent = PromptBudgeter.sanitizeUntrustedText(hit.content).take(charLimit)
+                        appendLine("--- ${hit.folder}/$safeTitle (Last-Modified: $modifiedIso) ---")
+                        appendLine(safeContent)
                     }
                     appendLine("</temporally_anchored_vault_rag>")
                 }
@@ -960,6 +1551,121 @@ object LlmEngine {
         }
 
         toolTraces.joinToString("\n") to contextBlocks.joinToString("\n\n")
+    }
+
+    val isReadyForStatelessAudio: Boolean
+        get() = isChatModelLoaded && chatEngine != null
+
+    /**
+     * Stateless, lightweight single-turn helper for the voice-first `+ New Project` slideshow.
+     * Supports raw 16kHz WAV audio (<= 25s) or text without touching the pooled Ask Mark session.
+     * Returns `null` immediately when the local model is not loaded so deterministic fallback runs instantly.
+     */
+    suspend fun runStatelessProjectTurn(
+        prompt: String,
+        systemInstruction: String,
+        audioWavBytes: ByteArray? = null
+    ): String? {
+        val engine = chatEngine
+        if (!isChatModelLoaded || engine == null) return null
+        return priorityCoordinator.withLane(
+            lane = LlmExecutionLane.FOREGROUND_USER,
+            onPreemptBackground = null
+        ) { _ ->
+            withContext(llmDispatcher) {
+                inferenceMutex.withLock {
+                    val activeEngine = chatEngine
+                    if (!isChatModelLoaded || activeEngine == null) return@withLock null
+                    var conversation: Conversation? = null
+                    try {
+                        val convConfig = ConversationConfig(
+                            systemInstruction = Contents.of(systemInstruction.take(1600)),
+                            tools = emptyList(),
+                            thinkingConfig = ThinkingConfig(
+                                enableThinking = false,
+                                thinkingTokenBudget = 0
+                            ),
+                            samplerConfig = samplerForMode(enableThinking = false)
+                        )
+                        conversation = activeEngine.createConversation(convConfig)
+                        val reply = if (audioWavBytes != null && audioWavBytes.isNotEmpty()) {
+                            conversation.sendMessage(
+                                Contents.of(
+                                    Content.AudioBytes(audioWavBytes),
+                                    Content.Text(prompt.take(2400))
+                                )
+                            )
+                        } else {
+                            conversation.sendMessage(prompt.take(2400))
+                        }
+                        sanitizeVisibleOutput(reply.toString()).takeIf { it.isNotBlank() }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Stateless project turn skipped: ${e.message}", e)
+                        null
+                    } finally {
+                        runCatching { conversation?.close() }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Executes a fresh, stateless Gemma 4 E4B conversation scoped strictly to ONE [ToolProvider]
+     * for onboarding slide persistence. Never mutates [activePool].
+     * Returns true if inference completed cleanly within [timeoutMs], false otherwise.
+     */
+    suspend fun runStatelessSingleToolTurn(
+        systemInstruction: String,
+        userPrompt: String,
+        toolProvider: ToolProvider,
+        timeoutMs: Long = 12_000L
+    ): Boolean {
+        val engine = chatEngine
+        if (!isChatModelLoaded || engine == null) return false
+        return priorityCoordinator.withLane(
+            lane = LlmExecutionLane.FOREGROUND_USER
+        ) {
+            withContext(llmDispatcher) {
+                inferenceMutex.withLock {
+                    val activeEngine = chatEngine
+                    if (!isChatModelLoaded || activeEngine == null) return@withLock false
+                    var conversation: Conversation? = null
+                    try {
+                        val convConfig = ConversationConfig(
+                            systemInstruction = Contents.of(systemInstruction.take(1800)),
+                            tools = listOf(toolProvider),
+                            thinkingConfig = ThinkingConfig(
+                                enableThinking = false,
+                                thinkingTokenBudget = 0
+                            ),
+                            samplerConfig = SamplerConfig(topK = 20, topP = 0.9, temperature = 0.2)
+                        )
+                        conversation = activeEngine.createConversation(convConfig)
+                        val activeConv = conversation
+                        val completed = withTimeoutOrNull(timeoutMs) {
+                            activeConv.sendMessage(userPrompt.take(1600))
+                            true
+                        }
+                        if (completed == null) {
+                            runCatching { activeConv.cancelProcess() }
+                            false
+                        } else {
+                            true
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "Stateless onboarding tool turn skipped: ${t.message}")
+                        false
+                    } finally {
+                        runCatching { conversation?.close() }
+                    }
+                }
+            }
+        }
     }
 
     suspend fun generateBackgroundChat(
@@ -1001,7 +1707,7 @@ object LlmEngine {
                         tools.isEmpty() && isFastModelLoaded && fastEngine != null
                     val engine = if (preferFast) fastEngine else chatEngine
                     if (engine == null || (!preferFast && !isChatModelLoaded)) {
-                        return@withLock "Model offline: Drop your .litertlm model into ${MarkConfig.MODELS_DIR.absolutePath}."
+                        return@withLock "Model offline: Add your .litertlm model in ${VaultStorageManager.currentModelsLocationLabel()}."
                     }
 
                     if (activePool?.usedFastEngine == preferFast) {
@@ -1013,7 +1719,7 @@ object LlmEngine {
                         val sysText = systemInstruction.ifBlank {
                             "You are Mark, a sharp executive assistant, sous-chef, and Second Brain organizer. Speak directly to the user as 'you'."
                         }.take(3000)
-                        val safePrompt = prompt.take(6000)
+                        val safePrompt = PromptBudgeter.stripControlTokensOnly(prompt).take(6000)
 
                         val effectiveThinking = enableThinking && !preferFast
                         val convConfig = ConversationConfig(
@@ -1134,7 +1840,8 @@ object LlmEngine {
         station: MarkStation? = null,
         lane: BrigadeLane = BrigadeLane.DEEP_E4B,
         audioWavBytes: ByteArray? = null,
-        contextTier: ContextTier = ContextTier.TIER_2_INTERACTIVE_CHAT
+        contextTier: ContextTier = ContextTier.TIER_2_INTERACTIVE_CHAT,
+        toolsSignature: String = ""
     ): Flow<String> = channelFlow {
         priorityCoordinator.withLane(LlmExecutionLane.FOREGROUND_USER) { _ ->
             withContext(llmDispatcher) {
@@ -1149,7 +1856,7 @@ object LlmEngine {
                     val useFastHardware = (!hasAudio && effectiveLane == BrigadeLane.FAST_E2B && isFastModelLoaded && fastEngine != null)
                     val engine = if (useFastHardware) fastEngine else chatEngine
                     if (engine == null || (!useFastHardware && !isChatModelLoaded)) {
-                        send("Model offline: Place your `.litertlm` file in `${MarkConfig.MODELS_DIR.absolutePath}`.")
+                        send("Model offline: Place your `.litertlm` file in `${VaultStorageManager.currentModelsLocationLabel()}`.")
                         return@withLock
                     }
 
@@ -1186,6 +1893,7 @@ object LlmEngine {
                         existingPool.lane != lane -> "lane_mismatch"
                         existingPool.enableThinking != effectiveThinking -> "think_mismatch"
                         existingPool.usedFastEngine != useFastHardware -> "engine_mismatch"
+                        existingPool.toolsSignature != toolsSignature -> "tools_mismatch"
                         existingPool.turnCount >= MAX_WARM_TURNS -> "turn_cap(${existingPool.turnCount})"
                         existingPool.estimatedTokens >= MAX_WARM_TOKENS -> "token_cap(${existingPool.estimatedTokens})"
                         else -> ""
@@ -1207,17 +1915,19 @@ object LlmEngine {
                         if (isWarmHit && existingPool != null) {
                             activeConversation = existingPool.conversation
                             val liveCtxChanged = trimmedLiveCtx.isNotBlank() && liveCtxHash != existingPool.lastLiveContextHash
+                            val safeRag = PromptBudgeter.sanitizeUntrustedText(ragAndWebContext)
+                            val safePrompt = PromptBudgeter.sanitizeUntrustedText(prompt)
                             payloadToSend = buildString {
                                 if (liveCtxChanged) {
-                                    appendLine(trimmedLiveCtx.take(2200))
+                                    appendLine(PromptBudgeter.stripControlTokensOnly(trimmedLiveCtx).take(2200))
                                     appendLine()
                                 }
-                                if (ragAndWebContext.isNotBlank()) {
+                                if (safeRag.isNotBlank()) {
                                     appendLine("## Retrieved Vault Context")
-                                    appendLine(ragAndWebContext.trim().take(1200))
+                                    appendLine(safeRag.take(1200))
                                     appendLine()
                                 }
-                                append("User: ${prompt.trim().take(2400)}")
+                                append("User: ${safePrompt.take(2400)}")
                             }
                             if (liveCtxChanged) existingPool.lastLiveContextHash = liveCtxHash
                             inputTokensEstimate = (payloadToSend.length / 4).coerceAtLeast(1)
@@ -1242,6 +1952,7 @@ object LlmEngine {
                                     enableThinking = effectiveThinking,
                                     usedFastEngine = useFastHardware,
                                     conversation = activeConversation,
+                                    toolsSignature = toolsSignature,
                                     turnCount = 0,
                                     estimatedTokens = budgeted.estimatedInputTokens,
                                     lastLiveContextHash = liveCtxHash

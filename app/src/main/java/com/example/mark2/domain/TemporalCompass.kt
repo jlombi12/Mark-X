@@ -6,11 +6,7 @@ import android.location.Geocoder
 import android.location.Location
 import android.location.LocationManager
 import com.example.mark2.core.MarkConfig
-import com.example.mark2.data.VaultFileStore
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
-import java.io.File
 import java.text.SimpleDateFormat
 import java.util.*
 import kotlin.math.roundToInt
@@ -20,7 +16,7 @@ data class ContextZone(
     val tag: String,               // e.g. "Home", "Work", "Gym", "Favorite Cafe"
     val lat: Double = 0.0,
     val lng: Double = 0.0,
-    val radiusMeters: Float = 220f,
+    val radiusMeters: Float = 250f,
     val addressHint: String = "",
     val notes: String = ""
 )
@@ -41,117 +37,110 @@ data class TemporalSnapshot(
 
 object TemporalCompass {
 
-    private val json = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
-    private val zonesFile: File get() = MarkConfig.CONTEXT_ZONES_JSON
-
-    fun loadSavedZones(): List<ContextZone> {
-        if (!zonesFile.exists()) return emptyList()
-        return runCatching {
-            val raw = VaultFileStore.readTextSafe(zonesFile)
-            if (raw.isBlank()) return emptyList()
-            val loaded: List<ContextZone> = json.decodeFromString(raw)
-            loaded
-        }.getOrDefault(emptyList())
-    }
+    fun loadSavedZones(): List<ContextZone> =
+        SavedPlacesManager.loadPlaces().map { it.toLegacyContextZone() }
 
     fun saveZone(zone: ContextZone) {
-        val current = loadSavedZones().filterNot { it.tag.equals(zone.tag, ignoreCase = true) }
-        runCatching {
-            zonesFile.parentFile?.mkdirs()
-            zonesFile.writeText(json.encodeToString(current + zone))
-        }
+        SavedPlacesManager.savePlace(
+            SavedPlace(
+                name = zone.tag.trim(),
+                latitude = zone.lat,
+                longitude = zone.lng,
+                radiusMeters = zone.radiusMeters.toInt().takeIf {
+                    it in SavedPlacesManager.MIN_RADIUS_METERS..SavedPlacesManager.MAX_RADIUS_METERS
+                } ?: SavedPlacesManager.DEFAULT_RADIUS_METERS,
+                addressHint = zone.addressHint,
+                notes = zone.notes
+            )
+        )
     }
 
-    fun deleteZone(tag: String): Boolean {
-        val current = loadSavedZones()
-        val kept = current.filterNot { it.tag.equals(tag.trim(), ignoreCase = true) }
-        if (kept.size == current.size) return false
-        runCatching {
-            zonesFile.parentFile?.mkdirs()
-            zonesFile.writeText(json.encodeToString(kept))
-        }
-        return true
-    }
+    fun deleteZone(tag: String): Boolean = SavedPlacesManager.deletePlace(tag)
 
     fun saveNamedPlace(tag: String, addressHint: String, notes: String = ""): String {
-        val cleanTag = tag.trim().replaceFirstChar { it.titlecase(Locale.getDefault()) }
+        val cleanTag = SavedPlacesManager.formatPlaceTitle(tag)
         if (cleanTag.isBlank()) return "Skipped blank zone name."
-        saveZone(
-            ContextZone(
-                tag = cleanTag,
-                lat = 0.0,
-                lng = 0.0,
-                radiusMeters = 220f,
+        val saved = SavedPlacesManager.savePlace(
+            SavedPlace(
+                name = cleanTag,
+                latitude = 0.0,
+                longitude = 0.0,
+                radiusMeters = SavedPlacesManager.DEFAULT_RADIUS_METERS,
                 addressHint = addressHint.trim(),
                 notes = notes.trim()
             )
         )
-        return "Saved place '$cleanTag' (${addressHint.trim().ifBlank { "no address" }})"
+        return "Saved place '${saved.name}' (${addressHint.trim().ifBlank { "no address" }})"
     }
 
-    fun pinCurrentLocationAsZone(context: Context, tag: String, notes: String = ""): String {
-        val (loc, area) = readPassiveDeviceLocation(context)
-        if (loc == null) {
-            return "Could not read device location to pin '$tag' (check location permissions)."
-        }
-        val cleanTag = tag.trim().replaceFirstChar { it.titlecase(Locale.getDefault()) }
-        saveZone(
-            ContextZone(
-                tag = cleanTag,
-                lat = loc.latitude,
-                lng = loc.longitude,
-                radiusMeters = 220f,
-                addressHint = area,
-                notes = notes.trim()
-            )
+    fun pinCurrentLocationAsZone(
+        context: Context,
+        tag: String,
+        notes: String = "",
+        radiusMeters: Int = SavedPlacesManager.DEFAULT_RADIUS_METERS
+    ): String {
+        val result = SavedPlacesManager.pinCurrentSpot(
+            context = context,
+            name = tag,
+            radiusMeters = radiusMeters,
+            notes = notes
         )
-        return "Pinned '$cleanTag' zone at $area (${String.format(Locale.US, "%.4f, %.4f", loc.latitude, loc.longitude)})"
+        val place = result.place
+        return if (result.success && result.usedGpsCoordinates && place != null) {
+            "Pinned '${place.name}' at ${place.addressHint.ifBlank { "current spot" }} (${String.format(Locale.US, "%.4f, %.4f", place.latitude, place.longitude)})"
+        } else {
+            "Could not read device location to pin '$tag' (check location permissions)."
+        }
     }
 
     /**
-     * Compact, retrievable location block injected into StationContextBuilder so Mark
-     * actually sees the user's live zone AND every saved place in context_zones.json.
+     * Pure helper returning only coarse zone status (`"At [Home]"` or `"Away"`) with zero
+     * street addresses, GPS coordinates, or raw URLs.
      */
-    fun buildCompactLocationSummary(context: Context): String {
-        val savedZones = loadSavedZones()
-        val (deviceLoc, areaHint) = readPassiveDeviceLocation(context)
+    fun formatCoarseZoneStatus(matchedZoneTag: String?): String {
+        val cleanTag = matchedZoneTag?.trim().orEmpty()
+        return if (cleanTag.isNotBlank()) "At [$cleanTag]" else "Away"
+    }
 
-        val liveStatus = if (deviceLoc != null) {
+    /**
+     * Resolves coarse live zone status (`"At [Home]"` or `"Away"`) without leaking street
+     * addresses or GPS coordinates into LLM context.
+     */
+    fun buildCoarseZoneStatus(context: Context): String {
+        val savedZones = loadSavedZones()
+        val (deviceLoc, _) = readPassiveDeviceLocation(context)
+        val matchedTag = if (deviceLoc != null) {
             val withCoords = savedZones.filter { it.lat != 0.0 || it.lng != 0.0 }
             val nearest = withCoords.map { zone ->
                 val dist = FloatArray(1)
                 Location.distanceBetween(deviceLoc.latitude, deviceLoc.longitude, zone.lat, zone.lng, dist)
                 zone to dist[0]
             }.minByOrNull { it.second }
-
-            when {
-                nearest != null && nearest.second <= nearest.first.radiusMeters ->
-                    "Currently at saved zone [${nearest.first.tag}] (${nearest.first.addressHint.ifBlank { areaHint }})"
-                nearest != null -> {
-                    val distStr = if (nearest.second >= 1000f) {
-                        String.format(Locale.US, "%.1f km", nearest.second / 1000f)
-                    } else {
-                        "${nearest.second.roundToInt()} m"
-                    }
-                    "Near $areaHint ($distStr from [${nearest.first.tag}])"
-                }
-                else -> "Near $areaHint"
+            if (nearest != null && nearest.second <= nearest.first.radiusMeters) {
+                nearest.first.tag
+            } else {
+                null
             }
         } else {
-            "Live GPS unavailable"
+            null
         }
+        return formatCoarseZoneStatus(matchedTag)
+    }
 
+    /**
+     * Compact, privacy-safe location summary injected into LLM context: exposes ONLY coarse
+     * zone status (`"At [Home]"` or `"Away"`) and saved zone tag names (no street addresses or GPS URLs).
+     */
+    fun buildCompactLocationSummary(context: Context): String {
+        val savedZones = loadSavedZones()
+        val liveStatus = buildCoarseZoneStatus(context)
         val zonesText = if (savedZones.isEmpty()) {
             "None saved yet"
         } else {
-            savedZones.joinToString("; ") { z ->
-                val addr = z.addressHint.ifBlank { "no address" }
-                val note = if (z.notes.isNotBlank()) " — ${z.notes}" else ""
-                "${z.tag} ($addr$note)"
-            }
+            savedZones.joinToString("; ") { it.tag }
         }
 
-        return "- Location Now: $liveStatus\n- Saved Zones (context_zones.json): $zonesText"
+        return "- Location Now: $liveStatus\n- Saved Zones: $zonesText"
     }
 
     fun buildTemporalCompassPrompt(
@@ -215,11 +204,16 @@ object TemporalCompass {
                 nowMinutes <= (yesterdayWindow.second + 120)
 
         val effectiveDayCode = if (isOvernightCarryover) yesterdayCode else calDayCode
+        val hasSchedule = StationContextBuilder.hasConfiguredSchedule(workSchedule, scheduleOverrides)
         val todayRawShift = if (isOvernightCarryover) yesterdayRaw else (scheduleOverrides[todayIso] ?: workSchedule[calDayCode] ?: "Off")
         val shiftWindow = parseShiftMinutes(todayRawShift)
 
-        var phaseName = "REST_BLOCK"
-        var phaseDetail = "Scheduled off / open block ($todayRawShift)."
+        var phaseName = if (hasSchedule) "REST_BLOCK" else "OPEN_DAY"
+        var phaseDetail = if (hasSchedule) {
+            "Scheduled off / open block ($todayRawShift)."
+        } else {
+            "Flexible schedule (no fixed work hours configured)."
+        }
 
         if (shiftWindow != null) {
             val (startMin, endMinRaw) = shiftWindow
@@ -251,19 +245,21 @@ object TemporalCompass {
             }
         }
 
-        var nextRestWindow = "Check Work_Schedule.md"
-        for (offset in 0..7) {
-            val c = (nowCal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, offset) }
-            val dCode = SimpleDateFormat("EEE", Locale.US).format(c.time)
-            val dIso = isoFmt.format(c.time)
-            val s = scheduleOverrides[dIso] ?: workSchedule[dCode] ?: "Off"
-            if (parseShiftMinutes(s) == null) {
-                nextRestWindow = when (offset) {
-                    0 -> "Today ($dCode is Off)"
-                    1 -> "Tomorrow ($dCode is Off)"
-                    else -> "In $offset days ($dCode is Off)"
+        var nextRestWindow = if (hasSchedule) "Check Work_Schedule.md" else "Flexible (no fixed work hours configured)"
+        if (hasSchedule) {
+            for (offset in 0..7) {
+                val c = (nowCal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, offset) }
+                val dCode = SimpleDateFormat("EEE", Locale.US).format(c.time)
+                val dIso = isoFmt.format(c.time)
+                val s = scheduleOverrides[dIso] ?: workSchedule[dCode] ?: "Off"
+                if (parseShiftMinutes(s) == null) {
+                    nextRestWindow = when (offset) {
+                        0 -> "Today ($dCode is Off)"
+                        1 -> "Tomorrow ($dCode is Off)"
+                        else -> "In $offset days ($dCode is Off)"
+                    }
+                    break
                 }
-                break
             }
         }
 
@@ -307,7 +303,13 @@ object TemporalCompass {
 
     fun parseShiftMinutes(shiftRaw: String): Pair<Int, Int>? {
         val clean = shiftRaw.trim()
-        if (clean.isEmpty() || clean.equals("off", true) || clean.equals("none", true) || clean.equals("free", true)) {
+        if (clean.isEmpty() ||
+            clean.equals("off", true) ||
+            clean.equals("none", true) ||
+            clean.equals("free", true) ||
+            clean.equals("open", true) ||
+            clean.equals("flexible", true)
+        ) {
             return null
         }
         val regex = Regex(

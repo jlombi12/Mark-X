@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<journey name="Mark-X First 60 Seconds and Contextual Permissions Verification">
+    <description>
+        End-to-end verification of Mark-X zero-friction first launch, contextual permissions,
+        5-step animated consumer onboarding (Meet Mark, Mark Needs a Place to Operate, Give Mark His Brain,
+        Booting Up trapezoidal mascot explainer with single Skip escape hatch, and 7 full-screen editorial slides
+        with auto-detected recurring calendar work-shift pills and neutral location spot prompt),
+        3-tab bottom bar (Today, Ask Mark, Library), Mark's Brain screen, full-screen 4-group Settings,
+        and Developer &amp; Diagnostics separation.
+    </description>
+
+    <actions>
+        <action>Launch the Mark-X app fresh with cleared app data so onboarding starts from the beginning.</action>
+        <action>Verify there is no MANAGE_EXTERNAL_STORAGE / All Files Access redirect and no launch-time location or notification permission volley.</action>
+        <action>Verify Step 1 ("Meet Mark.") appears with dimmed trapezoidal sleeping Mark mascot, warm fade-in lines, and "Tap to Continue", then tap "Tap to Continue".</action>
+        <action>Verify Step 2 ("Mark Needs a Place to Operate") appears with "Choose or Create Folder" and "Use App Storage for now", tap "Choose or Create Folder" to verify the system Scoped Storage folder picker (ACTION_OPEN_DOCUMENT_TREE) opens rather than All Files Access settings, cancel back to Step 2, and tap "Use App Storage for now".</action>
+        <action>Verify Step 3 ("Give Mark His Brain") shows human-readable names ("Gemma 4 E4B", "Memory Indexer", "Mark's Voice") with zero raw ".litertlm" filenames in the primary card or secondary link ("Already have the model on your phone? Pick from storage"), then tap "Skip download for now".</action>
+        <action>Verify Step 4 ("Booting Up") shows the trapezoidal Mark mascot animation with NO duplicate "Background" label or "Continue Setup" button and only a single quiet "Skip setup for now" link at the bottom, then tap "Skip setup for now".</action>
+        <action>Verify Step 5 shows 7 focused full-screen editorial slides with 1-line explainers (no chat bubbles and no grocery slide): enter a name on "What's your name?" and confirm the processing spinner transitions to the green checkmark "Information saved to User_Information.md", then step through Work, Calendar &amp; Work Shifts (auto-detected pills when synced), Habits, Goals, Chores, and Location ("Share location for arrival reminders?" with "Are you somewhere you'd like to save right now?" after granting), tapping "Not now" or "Skip" to enter Today.</action>
+        <action>Verify the Today screen loads cleanly inside its rounded translucent window pane with the Settings gear icon top-left (no "MK-IX" badge), the "Saved Places" location bubble top-right (no "Out" text), an instant "DAILY BRIEF" card with "↻ Refresh" and no raw "/storage/emulated" path, the 3-tab bottom bar ("Today", "Ask Mark", "Library"), and the circular "Quick Add" orb beside the bottom bar.</action>
+        <action>Tap the "Quick Add" orb and verify the menu shows "Brain Dump", "Task", "Note", "Take Photo", and "Choose Photo", then tap outside or "Close Quick Add" to dismiss it cleanly.</action>
+        <action>Open the Today overflow menu and tap "Add a Habit", create the 'reading' habit, and verify it is normalized to Title Case ('Reading').</action>
+        <action>Tap the "Ask Mark" tab, tap Mark's avatar top-left to verify "Mark's Brain" opens with human-readable model status, "Manage Model", "MARK'S VOICE", and "SCHEDULE SOURCE", then tap Back.</action>
+        <action>Tap the Settings gear icon and verify full-screen Settings shows the 4 clean groups ("APPEARANCE", "CONNECTIONS &amp; STORAGE", "WORKSPACE PACKS", and "PRIVACY &amp; HELP") with no static privacy info card, and developer telemetry, raw model filenames, and API keys isolated inside "Developer &amp; Diagnostics".</action>
+    </actions>
+</journey>

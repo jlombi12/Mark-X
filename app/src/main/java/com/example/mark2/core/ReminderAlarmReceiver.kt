@@ -20,9 +20,9 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
             return
         }
 
-        val station = MarkStation.fromId(intent.getStringExtra(EXTRA_STATION_ID))
-        val sessionId = intent.getStringExtra(EXTRA_SESSION_ID)
-            ?.takeIf { it.isNotBlank() } ?: station.sessionFileName
+        // Single-voice Chief-of-Staff routing: all reminder alerts deliver through Mark.
+        val station = MarkStation.MAIN
+        val sessionId = MarkStation.MAIN.sessionFileName
 
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {

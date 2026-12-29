@@ -1,7 +1,6 @@
 package com.example.mark2.ui.dashboard
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -10,6 +9,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -20,28 +21,27 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.example.mark2.data.MarkPreferences
 import com.example.mark2.data.StationVoiceProfile
 import com.example.mark2.data.VaultRepository
 import com.example.mark2.domain.MarkStation
 import com.example.mark2.llm.MarkVoiceEngine
+import com.example.mark2.ui.components.MarkGlassDialog
+import com.example.mark2.ui.theme.LocalMarkColors
 import java.util.Locale
 
-private val StudioPanelDark = Color(0xFF1A1130)
-private val StudioInputDark = Color(0xFF241842)
-private val StudioDeepBg = Color(0xFF0E091C)
-private val StudioBorder = Color(0xFF382861)
-private val StudioPurple = Color(0xFFC084FC)
-private val StudioCyan = Color(0xFF38BDF8)
-private val StudioGold = Color(0xFFFBBF24)
-private val StudioEmerald = Color(0xFF34D399)
-private val StudioCoral = Color(0xFFF87171)
-private val StudioDarkPill = Color(0xFF1E293B)
-private val StudioWhite = Color(0xFFF8FAFC)
-private val StudioSoftWhite = Color.White.copy(alpha = 0.82f)
-private val StudioMuted = Color.White.copy(alpha = 0.62f)
+private val StudioPanelDark: Color @Composable get() = LocalMarkColors.current.glassCard
+private val StudioInputDark: Color @Composable get() = LocalMarkColors.current.glassInput
+private val StudioBorder: Color @Composable get() = LocalMarkColors.current.borderSubtle
+private val StudioPurple: Color @Composable get() = LocalMarkColors.current.accentPrimary
+private val StudioCyan: Color @Composable get() = LocalMarkColors.current.accentCyan
+private val StudioGold: Color @Composable get() = LocalMarkColors.current.accentAmber
+private val StudioEmerald: Color @Composable get() = LocalMarkColors.current.accentEmerald
+private val StudioCoral: Color @Composable get() = LocalMarkColors.current.accentCoral
+private val StudioDarkPill: Color @Composable get() = LocalMarkColors.current.activePillInk
+private val StudioWhite: Color @Composable get() = LocalMarkColors.current.inkPrimary
+private val StudioSoftWhite: Color @Composable get() = LocalMarkColors.current.inkSecondary
+private val StudioMuted: Color @Composable get() = LocalMarkColors.current.inkMuted
 
 @Composable
 fun VoiceStudioModal(
@@ -62,25 +62,17 @@ fun VoiceStudioModal(
         MarkVoiceEngine.initialize(context, preferences.ttsModelName)
     }
 
-    Dialog(
+    MarkGlassDialog(
         onDismissRequest = {
             MarkVoiceEngine.stopSpeaking()
             onDismiss()
         },
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        cornerRadius = 22.dp,
+        contentPadding = PaddingValues(16.dp),
+        modifier = Modifier.fillMaxHeight(0.88f)
     ) {
-        Surface(
-            color = StudioDeepBg.copy(alpha = 0.96f),
-            shape = RoundedCornerShape(22.dp),
-            border = BorderStroke(1.5.dp, StudioCyan.copy(alpha = 0.6f)),
-            modifier = Modifier
-                .fillMaxWidth(0.95f)
-                .fillMaxHeight(0.88f)
-        ) {
             Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(16.dp),
+                modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 // Header
@@ -91,7 +83,7 @@ fun VoiceStudioModal(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "${com.example.mark2.core.MarkConfig.APP_VERSION_LABEL} VOICE STUDIO",
+                            text = "VOICE STUDIO",
                             color = StudioCyan,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.ExtraBold
@@ -117,7 +109,7 @@ fun VoiceStudioModal(
                                 modifier = Modifier.clickable { MarkVoiceEngine.stopSpeaking() }
                             ) {
                                 Text(
-                                    text = "⏹ Stop",
+                                    text = "Stop",
                                     color = StudioCoral,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
@@ -196,7 +188,6 @@ fun VoiceStudioModal(
                     }
                 }
             }
-        }
     }
 }
 
@@ -368,12 +359,11 @@ private fun VoicesCatalogTab(
                                 )
                             }
                         ) {
-                            Text(
-                                text = "▶",
-                                color = StudioWhite,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = "Preview",
+                                tint = StudioWhite,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp).size(16.dp)
                             )
                         }
                     }
@@ -414,7 +404,7 @@ private fun AgentMixerTab(
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "Applies each agent's speed & pitch shift to your base voice. All Odysseus subagents share one unified profile.",
+                            text = "Applies each area's speed & pitch variation to your base voice. Research tools share one unified profile.",
                             color = StudioMuted,
                             fontSize = 10.sp
                         )
@@ -486,13 +476,24 @@ private fun AgentMixerTab(
                                 )
                             }
                         ) {
-                            Text(
-                                text = "▶ Preview",
-                                color = StudioWhite,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                            )
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PlayArrow,
+                                    contentDescription = null,
+                                    tint = StudioWhite,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Text(
+                                    text = "Preview",
+                                    color = StudioWhite,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                     }
 
@@ -694,7 +695,7 @@ private fun VoiceTuningTab(
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("KOKORO HARDWARE ACCELERATION", color = StudioMuted, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("GPU" to "⚡ GPU (FP16 Fast)", "CPU" to "🧊 CPU (Low VRAM)").forEach { (key, label) ->
+                    listOf("GPU" to "GPU (FP16 Fast)", "CPU" to "CPU (Low VRAM)").forEach { (key, label) ->
                         val active = preferences.ttsDelegate.equals(key, true)
                         Surface(
                             color = if (active) StudioGold else StudioInputDark,
@@ -795,7 +796,13 @@ private fun VoiceTuningTab(
                     },
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("▶ Speak With Current Settings")
+                    Icon(
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Speak With Current Settings")
                 }
             }
         }

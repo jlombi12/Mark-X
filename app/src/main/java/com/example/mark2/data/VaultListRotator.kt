@@ -364,12 +364,6 @@ object VaultListRotator {
     }
 
     private fun writeAtomically(target: File, content: String) {
-        target.parentFile?.mkdirs()
-        val tmp = File(target.parentFile, "${target.name}.tmp")
-        tmp.writeText(content)
-        if (!tmp.renameTo(target)) {
-            target.writeText(content)
-            tmp.delete()
-        }
+        VaultFileStore.atomicWriteText(target, content, allowShrinkToEmpty = true)
     }
 }

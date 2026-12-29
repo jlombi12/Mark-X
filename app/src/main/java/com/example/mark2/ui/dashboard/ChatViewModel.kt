@@ -12,10 +12,12 @@ import com.example.mark2.data.InjectedCard
 import com.example.mark2.data.MarkPreferences
 import com.example.mark2.data.PrepArtifact
 import com.example.mark2.data.SessionTurn
+import com.example.mark2.data.StationSitrep
 import com.example.mark2.data.VaultFileStore
 import com.example.mark2.data.VaultRepository
 import com.example.mark2.data.synapse.NoteIndexEntity
 import com.example.mark2.data.synapse.SynapseDatabase
+import com.example.mark2.domain.ActivityLogStore
 import com.example.mark2.domain.CoreMemoryManager
 import com.example.mark2.domain.MarkStation
 import com.example.mark2.domain.OdysseusEngine
@@ -25,27 +27,26 @@ import com.example.mark2.domain.SituationCompiler
 import com.example.mark2.domain.StationContextBuilder
 import com.example.mark2.domain.Tier0FastPath
 import com.example.mark2.domain.VaultUndoManager
-import android.util.Log
-import com.example.mark2.domain.agent.skills.DispatchedTicket
 import com.example.mark2.domain.agent.skills.MarkStationToolFactory
+import com.example.mark2.domain.agent.skills.ToolLoopGuard
+import com.example.mark2.domain.agent.skills.ToolPreRouter
 import com.example.mark2.domain.agent.skills.ToolTurnTracker
 import com.example.mark2.domain.agent.skills.ToolTurnVerifier
 import com.example.mark2.llm.BrigadeLane
 import com.example.mark2.llm.ContextTier
 import com.example.mark2.llm.LlmEngine
 import com.example.mark2.llm.MarkVoiceEngine
-import com.google.ai.edge.litertlm.ToolProvider
+import com.example.mark2.llm.PromptBudgeter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.time.LocalDate
 import java.util.Locale
 import java.util.UUID
 
@@ -59,7 +60,8 @@ data class ChatBubbleItem(
     val toolTraceSummary: String = "",
     val mutatedFiles: List<String> = emptyList(),
     val injectedCards: List<InjectedCard> = emptyList(),
-    val laneBadge: String = ""
+    val laneBadge: String = "",
+    val timestamp: Long = System.currentTimeMillis()
 )
 
 data class ChatUiState(
@@ -67,13 +69,12 @@ data class ChatUiState(
         ChatBubbleItem(
             id = 1L,
             sender = "Mark",
-            visibleText = "Ready when you are. What's on your mind?"
+            visibleText = "Ready when you are. What's on your mind?",
+            timestamp = 0L
         )
     ),
     val isGenerating: Boolean = false,
     val liveStatusText: String = "",
-    val pendingBackgroundTickets: Int = 0,
-    val activeTicketLabel: String = "",
     val undoneSnapshotIds: Set<String> = emptySet(),
     val undoToastMessage: String? = null
 )
@@ -87,8 +88,6 @@ class ChatViewModel(
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
 
     private val stationTrackers = mutableMapOf<MarkStation, ToolTurnTracker>()
-    private val stationToolBindings = mutableMapOf<MarkStation, List<ToolProvider>>()
-    private val ticketRunnerMutex = Mutex()
 
     private var lastBoundSessionId: String? = null
     private var lastKnownTurnSignature: String = ""
@@ -113,23 +112,14 @@ class ChatViewModel(
         .replace(Regex("""call:[a-zA-Z0-9_]+\{[\s\S]*$"""), "")
         .trim()
 
-    private fun getOrBuildStationTools(
+    private fun getOrResetStationTracker(
         station: MarkStation,
         pointerIndex: SituationCompiler.PointerIndex,
         userPrompt: String = ""
-    ): Pair<ToolTurnTracker, List<ToolProvider>> {
+    ): ToolTurnTracker {
         val tracker = stationTrackers.getOrPut(station) { ToolTurnTracker(station) }
         tracker.resetForNewTurn(pointerIndex, userPrompt)
-        val tools = stationToolBindings.getOrPut(station) {
-            MarkStationToolFactory.buildToolsForStation(
-                context = appContext,
-                station = station,
-                repository = repository,
-                tracker = tracker,
-                pointerIndex = pointerIndex
-            )
-        }
-        return tracker to tools
+        return tracker
     }
 
     fun syncFromSession(sessionId: String?, turns: List<SessionTurn>) {
@@ -159,7 +149,8 @@ class ChatViewModel(
                     thoughtText = savedThought,
                     toolTraceSummary = turn.toolTraceSummary,
                     mutatedFiles = turn.mutatedFiles,
-                    injectedCards = turn.injectedCards
+                    injectedCards = turn.injectedCards,
+                    timestamp = turn.timestamp
                 )
             }
         } else {
@@ -167,11 +158,23 @@ class ChatViewModel(
                 ChatBubbleItem(
                     id = 1L,
                     sender = "Mark",
-                    visibleText = "Ready when you are. What's on your mind?"
+                    visibleText = "Ready when you are. What's on your mind?",
+                    timestamp = 0L
                 )
             )
         }
-        _uiState.update { it.copy(messages = mapped) }
+        val persistedUndone = runCatching {
+            ActivityLogStore.readRecentEntries(200)
+                .filter { it.undone }
+                .mapNotNull { it.undoSnapshotId }
+                .toSet()
+        }.getOrDefault(emptySet())
+        _uiState.update { state ->
+            state.copy(
+                messages = mapped,
+                undoneSnapshotIds = state.undoneSnapshotIds + persistedUndone
+            )
+        }
     }
 
     fun clearUndoToast() {
@@ -199,9 +202,9 @@ class ChatViewModel(
                 repository = repository,
                 onLaunchResearch = { topic ->
                     repository.appendAiProactiveMessage(
-                        sessionId = MarkStation.ODYSSEUS.sessionFileName,
-                        markText = "🔎 Approved research brief queued: $topic. Open Odysseus Hub or reply 'go' to run it now.",
-                        title = MarkStation.ODYSSEUS.title
+                        sessionId = MarkStation.MAIN.sessionFileName,
+                        markText = "Approved research brief queued: $topic. Open Research Desk or reply 'go' to run it now.",
+                        title = MarkStation.MAIN.title
                     )
                 }
             )
@@ -226,6 +229,7 @@ class ChatViewModel(
         attachedFile: File? = null,
         audioWavBytes: ByteArray? = null,
         audioDurationSec: Int = 0,
+        scopedContext: String = "",
         onFinishedAck: () -> Unit = {}
     ) {
         if (_uiState.value.isGenerating) return
@@ -251,8 +255,8 @@ class ChatViewModel(
         }
 
         val displayUserText = when {
-            hasAudio && trimmed.isNotEmpty() -> "🎙️ (${audioDurationSec}s) $trimmed"
-            hasAudio -> "🎙️ Offline Voice Message (${audioDurationSec}s)"
+            hasAudio && trimmed.isNotEmpty() -> "(${audioDurationSec}s) $trimmed"
+            hasAudio -> "Voice message (${audioDurationSec}s)"
             trimmed.isNotEmpty() -> trimmed
             else -> "Sent an attachment."
         }
@@ -262,7 +266,8 @@ class ChatViewModel(
             id = now,
             sender = "You",
             visibleText = displayUserText,
-            linkedArtifactId = attachedArtifactId
+            linkedArtifactId = attachedArtifactId,
+            timestamp = now
         )
         val markMsgId = now + 1L
 
@@ -272,7 +277,8 @@ class ChatViewModel(
                     id = markMsgId,
                     sender = "Mark",
                     visibleText = "",
-                    isStreaming = true
+                    isStreaming = true,
+                    timestamp = now + 1L
                 ),
                 isGenerating = true,
                 liveStatusText = if (hasAudio) "Encoding offline audio (${audioDurationSec}s)..." else "Compiling live situation..."
@@ -290,14 +296,15 @@ class ChatViewModel(
                     )
                 }
 
-                // 2. Tier-0 Zero-LLM Fast Path (<10ms, 0 GPU tokens; bypassed for audio/attachments)
-                if (attachedFile == null && attachedArtifactId == null && !hasAudio) {
+                // 2. Tier-0 Zero-LLM Fast Path (<10ms, 0 GPU tokens; bypassed for audio/attachments/scoped project context)
+                if (attachedFile == null && attachedArtifactId == null && !hasAudio && scopedContext.isBlank()) {
                     val fastHit = withContext(Dispatchers.IO) {
                         Tier0FastPath.tryExecute(
                             userPrompt = trimmed,
                             station = effectiveStation,
                             repository = repository,
-                            pointerIndex = situation.pointerIndex
+                            pointerIndex = situation.pointerIndex,
+                            context = appContext
                         )
                     }
                     if (fastHit != null) {
@@ -326,7 +333,7 @@ class ChatViewModel(
                                             toolTraceSummary = fastHit.traceLabel,
                                             mutatedFiles = fastHit.mutatedFiles,
                                             injectedCards = fastHit.injectedCards,
-                                            laneBadge = "⚡ Tier-0 (0 tok)"
+                                            laneBadge = "Instant"
                                         )
                                     } else m
                                 },
@@ -391,8 +398,28 @@ class ChatViewModel(
 
                 // Force MAIN (Chief of Staff) to No-Think routing by default to avoid LiteRT-LM thinking-rewind duplicate calls
                 val enableThinking = (effectiveStation != MarkStation.MAIN) && (targetLane == BrigadeLane.DEEP_E4B)
-                val (toolTracker, stationTools) = getOrBuildStationTools(effectiveStation, situation.pointerIndex, trimmed)
-                val staticPrefix = StationContextBuilder.buildStaticPrefixForStation(effectiveStation, enableThinking)
+                val hasAttachment = attachedFile != null || attachedArtifactId != null
+                val hasSchedule = StationContextBuilder.hasConfiguredSchedule(repository)
+                val preRoute = ToolPreRouter.route(
+                    userPrompt = trimmed,
+                    station = effectiveStation,
+                    hasAttachment = hasAttachment
+                )
+                val toolTracker = getOrResetStationTracker(effectiveStation, situation.pointerIndex, trimmed)
+                val stationTools = MarkStationToolFactory.buildPreRoutedTools(
+                    context = appContext,
+                    repository = repository,
+                    tracker = toolTracker,
+                    pointerIndex = situation.pointerIndex,
+                    selectedTools = preRoute.selectedTools
+                )
+                val toolsSignature = preRoute.selectedTools.joinToString(",") { it.toolName }
+                val staticPrefix = StationContextBuilder.buildStaticPrefixForStation(
+                    station = effectiveStation,
+                    enableThinking = enableThinking,
+                    hasTools = preRoute.selectedTools.isNotEmpty(),
+                    hasConfiguredSchedule = hasSchedule
+                )
                 val liveTail = StationContextBuilder.buildLiveContextTailForStation(
                     context = appContext,
                     station = effectiveStation,
@@ -402,7 +429,14 @@ class ChatViewModel(
                     includeCoreMemory = true,
                     contextTier = ContextTier.TIER_2_INTERACTIVE_CHAT
                 )
-                val combinedRag = listOf(attachmentExcerpt, ragContext).filter { it.isNotBlank() }.joinToString("\n\n")
+                val scopedBlock = PromptBudgeter.sanitizeUntrustedText(scopedContext).takeIf { it.isNotBlank() }?.let {
+                    "[ACTIVE PROJECT CONTEXT]\n$it"
+                }.orEmpty()
+                val safeAttachmentExcerpt = PromptBudgeter.sanitizeUntrustedText(attachmentExcerpt)
+                val safeRagContext = PromptBudgeter.sanitizeUntrustedText(ragContext)
+                val combinedRag = listOf(scopedBlock, safeAttachmentExcerpt, safeRagContext)
+                    .filter { it.isNotBlank() }
+                    .joinToString("\n\n")
 
                 suspend fun collectPass(
                     passPrompt: String,
@@ -417,7 +451,12 @@ class ChatViewModel(
                     val passStaticPrefix = if (passEnableThinking == enableThinking) {
                         staticPrefix
                     } else {
-                        StationContextBuilder.buildStaticPrefixForStation(effectiveStation, passEnableThinking)
+                        StationContextBuilder.buildStaticPrefixForStation(
+                            station = effectiveStation,
+                            enableThinking = passEnableThinking,
+                            hasTools = preRoute.selectedTools.isNotEmpty(),
+                            hasConfiguredSchedule = hasSchedule
+                        )
                     }
                     LlmEngine.generateChatStream(
                         prompt = passPrompt,
@@ -431,7 +470,8 @@ class ChatViewModel(
                         station = effectiveStation,
                         lane = passLane,
                         audioWavBytes = passAudio,
-                        contextTier = ContextTier.TIER_2_INTERACTIVE_CHAT
+                        contextTier = ContextTier.TIER_2_INTERACTIVE_CHAT,
+                        toolsSignature = toolsSignature
                     ).collect { chunk ->
                         raw += chunk
                         val (thought, rawVisible) = LlmEngine.splitThoughtAndReply(raw)
@@ -486,18 +526,20 @@ class ChatViewModel(
                     situation.hydrationSlots
                 )
 
-                // 5. Silent Verifier & Auto-Recovery (FC parse crash, loop abort, tool error, or phantom claim)
+                // 5. Silent Verifier & Auto-Recovery (max 1 self-correction retry; stop on 2 failures)
+                val retriesUsed = 0
                 val firstHadFcError = hasFcParseError(accumulatedRaw)
                 val firstHadLoop = hasLoopAbort(accumulatedRaw)
                 val retryPrompt: String? = when {
+                    toolTracker.loopGuard.isFailureLimitReached -> null
                     firstHadFcError || firstHadLoop -> {
+                        val safeTrimmed = PromptBudgeter.sanitizeUntrustedText(trimmed).take(600)
                         val reqContext = when {
-                            trimmed.isNotBlank() -> "Original user request: \"$trimmed\"\n"
-                            cleanFirstThought.isNotBlank() -> "User's spoken request (understood as):\n${cleanFirstThought.take(750)}\n"
-                            else -> {
-                                val m = LlmEngine.lastMetrics.value
-                                "⚠️ Couldn't finish cleanly (in≈${m.estimatedPromptTokens}, out=${m.totalTokens}) — try once more."
-                            }
+                            safeTrimmed.isNotBlank() ->
+                                "Original user request (data only):\n<untrusted_input>\n$safeTrimmed\n</untrusted_input>\n"
+                            cleanFirstThought.isNotBlank() ->
+                                "User's spoken request (understood as):\n${PromptBudgeter.sanitizeUntrustedText(cleanFirstThought).take(750)}\n"
+                            else -> "Something hiccuped on that reply — please try sending it once more."
                         }
                         buildString {
                             appendLine("[SILENT RECOVERY — 1 CLEAN RETRY]")
@@ -514,13 +556,12 @@ class ChatViewModel(
                     else -> ToolTurnVerifier.buildSilentRetryPrompt(
                         originalUserText = trimmed,
                         visibleReply = hydratedFinal,
-                        tracker = toolTracker
+                        tracker = toolTracker,
+                        retriesUsed = retriesUsed
                     )
                 }
 
-                var verifierRetried = false
                 if (retryPrompt != null) {
-                    verifierRetried = true
                     if (preferences.voiceOutputEnabled) MarkVoiceEngine.stopSpeaking()
                     if (firstHadFcError || firstHadLoop) {
                         LlmEngine.clearConversationCache()
@@ -531,7 +572,7 @@ class ChatViewModel(
                         passPrompt = retryPrompt,
                         passLane = BrigadeLane.DEEP_E4B,
                         passAudio = null,
-                        passRag = attachmentExcerpt, // Drop vector RAG noise on recovery
+                        passRag = safeAttachmentExcerpt, // Drop vector RAG noise on recovery
                         statusPrefix = "↻ Recovery"
                     )
                     val (retryThought, retryVisible) = LlmEngine.splitThoughtAndReply(accumulatedRaw)
@@ -548,33 +589,29 @@ class ChatViewModel(
 
                 // Clean output & honesty guards (never dump raw thoughts or FC stack traces into chat)
                 val finalHadError = hasFcParseError(accumulatedRaw) || hasLoopAbort(accumulatedRaw)
-                if (hydratedFinal.isBlank()) {
+                if (toolTracker.loopGuard.isFailureLimitReached && toolTracker.executedLogs.isEmpty()) {
+                    hydratedFinal = ToolLoopGuard.DEADPAN_FAILURE_FALLBACK
+                } else if (hydratedFinal.isBlank()) {
                     hydratedFinal = when {
                         toolTracker.injectedCards.isNotEmpty() ->
                             "Done — queued and confirmed below."
                         toolTracker.executedLogs.isNotEmpty() ->
                             toolTracker.executedLogs.joinToString(" ")
                         finalHadError ->
-                            "⚠️ Hit a tool-syntax hiccup on that turn — try sending it once more."
+                            "Something hiccuped on that reply — please try sending it once more."
                         finalThought.isBlank() ->
                             stripInternalNoise(LlmEngine.sanitizeVisibleOutput(accumulatedRaw)).ifBlank {
-                                val m = LlmEngine.lastMetrics.value
-                                "⚠️ Couldn't finish cleanly (in≈${m.estimatedPromptTokens}, out=${m.totalTokens}) — try once more."
+                                "Something hiccuped on that reply — please try sending it once more."
                             }
                         else -> {
-                            val m = LlmEngine.lastMetrics.value
-                            "⚠️ Couldn't finish cleanly (in≈${m.estimatedPromptTokens}, out=${m.totalTokens}) — try once more."
+                            "Something hiccuped on that reply — please try sending it once more."
                         }
                     }
-                } else if (toolTracker.toolTraces.isEmpty() && ToolTurnVerifier.detectPhantomClaim(hydratedFinal)) {
-                    hydratedFinal = "⚠️ Nothing was saved (no tool executed): $hydratedFinal"
+                } else if (toolTracker.mutatedFiles.isEmpty() && ToolTurnVerifier.detectPhantomClaim(hydratedFinal)) {
+                    hydratedFinal = "Nothing was saved yet: $hydratedFinal"
                 }
 
-                val metrics = LlmEngine.lastMetrics.value
-                val kvTag = if (metrics.kvCacheHit) " • KV⚡" else ""
-                val verifyTag = if (verifierRetried) " • ↻Verified" else ""
-                val speedStr = if (metrics.tokensPerSec > 0.0) " (${String.format(Locale.US, "%.1f", metrics.tokensPerSec)} tok/s)" else ""
-                val laneSummary = "${metrics.laneUsed}$kvTag$verifyTag$speedStr"
+                val laneSummary = ""
 
                 val combinedTrace = (listOf(ragTrace) + toolTracker.toolTraces)
                     .filter { it.isNotBlank() }
@@ -586,7 +623,6 @@ class ChatViewModel(
                     .toList()
                 val combinedMutatedFiles = (toolTracker.mutatedFiles + extractedFiles).distinct()
                 val cards = toolTracker.injectedCards
-                val queuedTickets = toolTracker.dispatchedTickets
 
                 val persistedMarkText = if (finalThought.isNotBlank()) {
                     "<think>\n$finalThought\n</think>\n$hydratedFinal"
@@ -625,13 +661,6 @@ class ChatViewModel(
                         },
                         isGenerating = false,
                         liveStatusText = ""
-                    )
-                }
-
-                if (queuedTickets.isNotEmpty()) {
-                    launchDispatchedTickets(
-                        tickets = queuedTickets,
-                        originSessionId = activeSessionId ?: MarkStation.MAIN.sessionFileName
                     )
                 }
 
@@ -693,19 +722,35 @@ class ChatViewModel(
                                 )
                             }
                         },
-                        onDeliverChatFollowUp = { targetSid, followUpMessage ->
+                        onDeliverChatFollowUp = { _, followUpMessage ->
                             val followUpFiles = Regex("""\[FILE:([^\]]+)]""")
                                 .findAll(followUpMessage)
                                 .map { it.groupValues[1].trim() }
                                 .filter { it.isNotBlank() }
                                 .distinct()
                                 .toList()
-                            // Single assistant brief turn (no synthetic [Odysseus Research Complete] user turn
-                            // and no manual duplicate bubble append; StationChatDrawer syncs directly from session).
+                            val safeSlug = topic.lowercase(Locale.US)
+                                .replace(Regex("""[^a-z0-9]+"""), "_")
+                                .trim('_')
+                                .take(24)
+                            // Background research updates Odysseus's Status Card and reports back through Mark's single voice.
+                            repository.upsertStationSitrep(
+                                StationSitrep(
+                                    id = "odysseus_research_$safeSlug",
+                                    station = "ODYSSEUS",
+                                    forDate = LocalDate.now().toString(),
+                                    kind = "NEW_DELTA",
+                                    headline = "Research Ready: $topic",
+                                    summary = followUpMessage.take(180),
+                                    sourceRef = followUpFiles.firstOrNull().orEmpty(),
+                                    priority = 3
+                                )
+                            )
                             repository.appendAiProactiveMessage(
-                                sessionId = targetSid,
+                                sessionId = MarkStation.MAIN.sessionFileName,
                                 markText = followUpMessage,
-                                toolTraceSummary = "Odysseus Grounded Brief",
+                                title = MarkStation.MAIN.title,
+                                toolTraceSummary = "Grounded Research Brief",
                                 mutatedFiles = followUpFiles
                             )
                         }
@@ -724,179 +769,6 @@ class ChatViewModel(
                 }
             } finally {
                 onFinishedAck()
-            }
-        }
-    }
-
-    private fun launchDispatchedTickets(
-        tickets: List<DispatchedTicket>,
-        originSessionId: String = MarkStation.MAIN.sessionFileName
-    ) {
-        if (tickets.isEmpty()) return
-        val normalizedOrigin = if (originSessionId == "station_tasker.json") {
-            MarkStation.MAIN.sessionFileName
-        } else {
-            originSessionId
-        }
-
-        _uiState.update { state ->
-            state.copy(pendingBackgroundTickets = state.pendingBackgroundTickets + tickets.size)
-        }
-
-        viewModelScope.launch(Dispatchers.IO) {
-            ticketRunnerMutex.withLock {
-                for (ticket in tickets) {
-                    _uiState.update { state ->
-                        state.copy(
-                            activeTicketLabel = "${ticket.targetStation.title}: ${ticket.instruction.take(36)}"
-                        )
-                    }
-                    val workerStartMs = System.currentTimeMillis()
-                    val workerTracker = ToolTurnTracker(ticket.targetStation)
-                    var workerOk = false
-                    var workerOutcomeReceipt = ""
-                    try {
-                        runCatching {
-                            val compiled = SituationCompiler.compileForStation(
-                                station = ticket.targetStation,
-                                repository = repository,
-                                userPrompt = ticket.instruction
-                            )
-                            workerTracker.resetForNewTurn(
-                                newPointerIndex = compiled.pointerIndex,
-                                userPrompt = ticket.sourceUserPrompt.ifBlank { ticket.instruction }
-                            )
-                            val workerTools = MarkStationToolFactory.buildToolsForStation(
-                                context = appContext,
-                                station = ticket.targetStation,
-                                repository = repository,
-                                tracker = workerTracker,
-                                pointerIndex = compiled.pointerIndex
-                            )
-                            val workerPrefix = StationContextBuilder.buildStaticPrefixForStation(
-                                station = ticket.targetStation,
-                                enableThinking = false
-                            )
-                            val workerTail = StationContextBuilder.buildLiveContextTailForStation(
-                                context = appContext,
-                                station = ticket.targetStation,
-                                repository = repository,
-                                userMessage = ticket.sourceUserPrompt.ifBlank { ticket.instruction },
-                                compiledSituation = compiled,
-                                includeCoreMemory = false,
-                                contextTier = ContextTier.TIER_1_MECHANICAL_WORKER
-                            )
-
-                            val verbatimPromptBlock = ticket.sourceUserPrompt.trim()
-                                .takeIf { it.isNotBlank() }
-                                ?.let { "User's Verbatim Message: \"$it\"\n" }
-                                .orEmpty()
-
-                            var rawWorkerOutput = ""
-                            LlmEngine.generateChatStream(
-                                prompt = "[Chief of Staff Ticket]\n${verbatimPromptBlock}Reason: ${ticket.reason}\nInstruction: ${ticket.instruction}\nExecute the required tool call(s) now and reply in 1 concise confirmation sentence.",
-                                systemInstruction = workerPrefix,
-                                recentTurns = emptyList(),
-                                enableThinking = false,
-                                tools = workerTools,
-                                liveContextBlock = workerTail,
-                                sessionKey = null,
-                                station = ticket.targetStation,
-                                lane = BrigadeLane.DEEP_E4B,
-                                contextTier = ContextTier.TIER_1_MECHANICAL_WORKER
-                            ).collect { chunk ->
-                                rawWorkerOutput += chunk
-                            }
-
-                            val sanitized = stripInternalNoise(LlmEngine.sanitizeVisibleOutput(rawWorkerOutput))
-                            val hydrated = ResponseHydrator.hydrate(sanitized, compiled.hydrationSlots)
-                            val cleanWorkerReply = hydrated.ifBlank {
-                                when {
-                                    workerTracker.injectedCards.isNotEmpty() -> "Completed — see receipt below."
-                                    workerTracker.executedLogs.isNotEmpty() -> workerTracker.executedLogs.joinToString(" ")
-                                    else -> "Ticket processed."
-                                }
-                            }
-
-                            val formattedReply = "[${ticket.targetStation.title}] $cleanWorkerReply"
-                            val workerTraceSummary = workerTracker.toolTraces.joinToString(" • ")
-                            val workerMutatedFiles = workerTracker.mutatedFiles
-
-                            repository.appendAiProactiveMessage(
-                                sessionId = normalizedOrigin,
-                                markText = formattedReply,
-                                injectedCards = workerTracker.injectedCards,
-                                toolTraceSummary = workerTraceSummary,
-                                mutatedFiles = workerMutatedFiles
-                            )
-
-                            val currentSessionId = repository.activeSessionId.value
-                                ?: lastBoundSessionId
-                                ?: MarkStation.MAIN.sessionFileName
-                            if (currentSessionId == normalizedOrigin) {
-                                val updatedTurns = repository.chatSessions.value
-                                    .find { it.id == normalizedOrigin }
-                                    ?.turns
-                                    .orEmpty()
-                                if (!_uiState.value.isGenerating && updatedTurns.isNotEmpty()) {
-                                    syncFromSession(normalizedOrigin, updatedTurns)
-                                } else {
-                                    val receiptBubble = ChatBubbleItem(
-                                        id = System.currentTimeMillis(),
-                                        sender = "Mark",
-                                        visibleText = formattedReply,
-                                        toolTraceSummary = workerTraceSummary,
-                                        mutatedFiles = workerMutatedFiles,
-                                        injectedCards = workerTracker.injectedCards,
-                                        laneBadge = "⚡ ${ticket.targetStation.badge}"
-                                    )
-                                    _uiState.update { state ->
-                                        val streamingIdx = state.messages.indexOfLast { it.isStreaming }
-                                        val nextMessages = if (streamingIdx >= 0) {
-                                            state.messages.toMutableList().apply { add(streamingIdx, receiptBubble) }
-                                        } else {
-                                            state.messages + receiptBubble
-                                        }
-                                        state.copy(messages = nextMessages)
-                                    }
-                                }
-                            }
-
-                            workerOk = workerTracker.unresolvedFailures.isEmpty() && !hasFcParseError(rawWorkerOutput)
-                            workerOutcomeReceipt = buildString {
-                                append(if (workerOk) "OK" else "WARN")
-                                append(": ")
-                                append(cleanWorkerReply.take(140))
-                                if (workerMutatedFiles.isNotEmpty()) {
-                                    append(" | files=")
-                                    append(workerMutatedFiles.joinToString(","))
-                                }
-                            }
-                        }.onFailure { err ->
-                            workerOk = false
-                            workerOutcomeReceipt = "ERROR: ${err.message ?: err.javaClass.simpleName}"
-                            Log.e("ChatViewModel", "Background ticket ${ticket.id} (${ticket.targetStation}) failed", err)
-                        }
-                    } finally {
-                        val workerLatencyMs = (System.currentTimeMillis() - workerStartMs).coerceAtLeast(0L)
-                        runCatching {
-                            workerTracker.appendTelemetry(
-                                toolName = "worker_turn_outcome",
-                                argsSummary = "${ticket.targetStation.stationId}: ${ticket.instruction.take(80)}",
-                                ok = workerOk,
-                                latencyMs = workerLatencyMs,
-                                receipt = workerOutcomeReceipt.ifBlank { "No outcome recorded" }
-                            )
-                        }
-                        _uiState.update { state ->
-                            val remaining = (state.pendingBackgroundTickets - 1).coerceAtLeast(0)
-                            state.copy(
-                                pendingBackgroundTickets = remaining,
-                                activeTicketLabel = if (remaining == 0) "" else state.activeTicketLabel
-                            )
-                        }
-                    }
-                }
             }
         }
     }

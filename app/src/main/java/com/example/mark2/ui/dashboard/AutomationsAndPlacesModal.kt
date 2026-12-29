@@ -1,6 +1,11 @@
 package com.example.mark2.ui.dashboard
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -11,7 +16,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Place
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.*
+import com.example.mark2.ui.theme.MarkIcons
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -22,21 +32,24 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.example.mark2.core.CronJobItem
 import com.example.mark2.core.MarkConfig
 import com.example.mark2.core.MarkCronScheduler
+import com.example.mark2.core.ScheduleTimeFormatter
 import com.example.mark2.data.ProposalItem
 import com.example.mark2.data.VaultRepository
 import com.example.mark2.domain.ActivityLogEntry
 import com.example.mark2.domain.ActivityLogStore
-import com.example.mark2.domain.ContextZone
 import com.example.mark2.domain.CoreMemoryManager
+import com.example.mark2.domain.GeocodedPlaceCandidate
 import com.example.mark2.domain.MarkStation
+import com.example.mark2.domain.PlaceRadiusPreset
 import com.example.mark2.domain.ProposalEngine
-import com.example.mark2.domain.TemporalCompass
+import com.example.mark2.domain.SavedPlace
+import com.example.mark2.domain.SavedPlacesManager
 import com.example.mark2.domain.VaultUndoManager
+import com.example.mark2.ui.components.MarkGlassDialog
+import com.example.mark2.ui.theme.LocalMarkColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -44,21 +57,21 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val ModalBg = Color(0xFF140D28)
-private val CardBg = Color(0xFF1F163A)
-private val InputBg = Color(0xFF281C49)
-private val AccentCyan = Color(0xFF38BDF8)
-private val AccentGold = Color(0xFFFBBF24)
-private val AccentEmerald = Color(0xFF34D399)
-private val AccentCoral = Color(0xFFF87171)
-private val AccentPurple = Color(0xFFC084FC)
-private val TextWhite = Color(0xFFF8FAFC)
-private val TextSoft = Color.White.copy(alpha = 0.78f)
-private val BorderSubtle = Color.White.copy(alpha = 0.2f)
+private val ModalBg: Color @Composable get() = LocalMarkColors.current.modalBg
+private val CardBg: Color @Composable get() = LocalMarkColors.current.glassCard
+private val InputBg: Color @Composable get() = LocalMarkColors.current.glassInput
+private val AccentCyan: Color @Composable get() = LocalMarkColors.current.accentCyan
+private val AccentGold: Color @Composable get() = LocalMarkColors.current.accentAmber
+private val AccentEmerald: Color @Composable get() = LocalMarkColors.current.accentEmerald
+private val AccentCoral: Color @Composable get() = LocalMarkColors.current.accentCoral
+private val AccentPurple: Color @Composable get() = LocalMarkColors.current.accentPrimary
+private val TextWhite: Color @Composable get() = LocalMarkColors.current.inkPrimary
+private val TextSoft: Color @Composable get() = LocalMarkColors.current.inkSecondary
+private val BorderSubtle: Color @Composable get() = LocalMarkColors.current.borderSubtle
 
 private data class AutomationsInitialSnapshot(
     val jobs: List<CronJobItem>,
-    val zones: List<ContextZone>,
+    val places: List<SavedPlace>,
     val activities: List<ActivityLogEntry>,
     val availableUndoIds: Set<String>,
     val activityFileExists: Boolean,
@@ -69,6 +82,8 @@ private data class AutomationsInitialSnapshot(
 @Composable
 fun AutomationsAndPlacesModal(
     repository: VaultRepository,
+    initialTab: Int = 0,
+    showTelemetryTab: Boolean = false,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -77,9 +92,11 @@ fun AutomationsAndPlacesModal(
     val scheduleOverrides by repository.scheduleOverrides.collectAsState()
     val proposals by repository.proposals.collectAsState()
 
-    var selectedTab by remember { mutableIntStateOf(0) } // 0 = Cron, 1 = Proposals, 2 = Places, 3 = Activity, 4 = Telemetry
+    var selectedTab by remember(initialTab, showTelemetryTab) {
+        mutableIntStateOf(if (!showTelemetryTab && initialTab == 4) 0 else initialTab)
+    } // 0 = Cron, 1 = Proposals, 2 = Places, 3 = Activity, 4 = Telemetry
     var jobs by remember { mutableStateOf<List<CronJobItem>>(emptyList()) }
-    var zones by remember { mutableStateOf<List<ContextZone>>(emptyList()) }
+    var places by remember { mutableStateOf<List<SavedPlace>>(emptyList()) }
     var activities by remember { mutableStateOf<List<ActivityLogEntry>>(emptyList()) }
     var availableUndoIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var activityFileExists by remember { mutableStateOf(false) }
@@ -112,7 +129,7 @@ fun AutomationsAndPlacesModal(
     LaunchedEffect(Unit) {
         val snapshot = withContext(Dispatchers.IO) {
             val loadedJobs = MarkCronScheduler.loadJobs()
-            val loadedZones = TemporalCompass.loadSavedZones()
+            val loadedPlaces = SavedPlacesManager.loadPlaces()
             val loadedActivities = ActivityLogStore.readRecentEntries(40)
             val undoIds = loadedActivities.asSequence()
                 .filter { !it.undone }
@@ -122,7 +139,7 @@ fun AutomationsAndPlacesModal(
             val loadedTelemetry = CoreMemoryManager.readRecentToolTelemetry(15)
             AutomationsInitialSnapshot(
                 jobs = loadedJobs,
-                zones = loadedZones,
+                places = loadedPlaces,
                 activities = loadedActivities,
                 availableUndoIds = undoIds,
                 activityFileExists = MarkConfig.ACTIVITY_LOG_JSONL.exists(),
@@ -131,7 +148,7 @@ fun AutomationsAndPlacesModal(
             )
         }
         jobs = snapshot.jobs
-        zones = snapshot.zones
+        places = snapshot.places
         activities = snapshot.activities
         availableUndoIds = snapshot.availableUndoIds
         activityFileExists = snapshot.activityFileExists
@@ -149,10 +166,56 @@ fun AutomationsAndPlacesModal(
     var newJobGate by remember { mutableStateOf("ALWAYS") }
     var newJobPayload by remember { mutableStateOf("") }
 
-    // Quick-pin GPS zone state
+    // Quick-pin GPS place + one-shot address search state
     var newZoneTag by remember { mutableStateOf("") }
     var newZoneNote by remember { mutableStateOf("") }
+    var selectedRadiusPreset by remember { mutableStateOf(PlaceRadiusPreset.MEDIUM) }
     var isPinning by remember { mutableStateOf(false) }
+    var pendingPinAfterPerm by remember { mutableStateOf(false) }
+    var addressQuery by remember { mutableStateOf("") }
+    var isSearchingAddress by remember { mutableStateOf(false) }
+    var addressResults by remember { mutableStateOf<List<GeocodedPlaceCandidate>>(emptyList()) }
+    var addressSearchRan by remember { mutableStateOf(false) }
+
+    fun executePinCurrentGps() {
+        val tag = newZoneTag.trim()
+        if (tag.isBlank()) {
+            Toast.makeText(context, "Enter a place name first (e.g. Home)", Toast.LENGTH_SHORT).show()
+            return
+        }
+        isPinning = true
+        scope.launch {
+            val (msg, reloadedPlaces) = withContext(Dispatchers.IO) {
+                val res = SavedPlacesManager.pinCurrentSpot(
+                    context = context,
+                    name = tag,
+                    radiusMeters = selectedRadiusPreset.meters,
+                    notes = newZoneNote.trim(),
+                    repository = repository
+                )
+                res.message to SavedPlacesManager.loadPlaces()
+            }
+            places = reloadedPlaces
+            newZoneTag = ""
+            newZoneNote = ""
+            isPinning = false
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val granted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        val shouldPin = pendingPinAfterPerm
+        pendingPinAfterPerm = false
+        if (granted && shouldPin) {
+            executePinCurrentGps()
+        } else if (!granted) {
+            Toast.makeText(context, "Location access is needed to pin this place.", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     val pendingProposalCount = remember(proposals) {
         proposals.count { it.status.equals("PENDING", ignoreCase = true) }
@@ -161,22 +224,14 @@ fun AutomationsAndPlacesModal(
     val timeFmt = remember { SimpleDateFormat("EEE h:mm a", Locale.US) }
     val logTimeFmt = remember { SimpleDateFormat("MM/dd HH:mm:ss", Locale.US) }
 
-    Dialog(
+    MarkGlassDialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        cornerRadius = 22.dp,
+        contentPadding = PaddingValues(16.dp),
+        modifier = Modifier.fillMaxHeight(0.86f)
     ) {
-        Surface(
-            color = ModalBg,
-            shape = RoundedCornerShape(22.dp),
-            border = BorderStroke(1.2.dp, AccentCyan.copy(alpha = 0.55f)),
-            modifier = Modifier
-                .fillMaxWidth(0.94f)
-                .fillMaxHeight(0.86f)
-        ) {
             Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(16.dp),
+                modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 // Header
@@ -193,19 +248,19 @@ fun AutomationsAndPlacesModal(
                             fontWeight = FontWeight.ExtraBold
                         )
                         Text(
-                            text = "cron_jobs.json • proposals.json • context_zones.json",
+                            text = "Scheduled routines, suggestions & saved places",
                             color = TextSoft,
                             fontSize = 10.sp
                         )
                     }
-                    Text(
-                        text = "✕",
-                        color = TextSoft,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Close",
+                        tint = TextSoft,
                         modifier = Modifier
                             .clickable { onDismiss() }
                             .padding(6.dp)
+                            .size(18.dp)
                     )
                 }
 
@@ -216,13 +271,16 @@ fun AutomationsAndPlacesModal(
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    listOf(
-                        "⏱️ Cron (${jobs.size})",
-                        "💡 Proposals ($pendingProposalCount)",
-                        "📍 Places (${zones.size})",
-                        "🧾 Activity (${activities.size})",
-                        "📊 Telemetry (${telemetry.size})"
-                    ).forEachIndexed { idx, label ->
+                    val tabItems = buildList {
+                        add("Routines (${jobs.size})")
+                        add("Suggestions ($pendingProposalCount)")
+                        add("Places (${places.size})")
+                        add("Activity (${activities.size})")
+                        if (showTelemetryTab) {
+                            add("Logs (${telemetry.size})")
+                        }
+                    }
+                    tabItems.forEachIndexed { idx, label ->
                         val active = selectedTab == idx
                         Surface(
                             color = if (active) AccentCyan else CardBg,
@@ -233,7 +291,7 @@ fun AutomationsAndPlacesModal(
                                 scope.launch {
                                     when (idx) {
                                         0 -> jobs = withContext(Dispatchers.IO) { MarkCronScheduler.loadJobs() }
-                                        2 -> zones = withContext(Dispatchers.IO) { TemporalCompass.loadSavedZones() }
+                                        2 -> places = withContext(Dispatchers.IO) { SavedPlacesManager.loadPlaces() }
                                         3 -> refreshActivitiesOnIo()
                                         4 -> refreshTelemetryOnIo()
                                     }
@@ -366,7 +424,7 @@ fun AutomationsAndPlacesModal(
                                             onLaunchResearch = { topic ->
                                                 repository.appendAiProactiveMessage(
                                                     sessionId = MarkStation.ODYSSEUS.sessionFileName,
-                                                    markText = "🔎 Approved research brief queued: $topic. Open Odysseus Hub or reply 'go' to run it now.",
+                                                    markText = "Research brief queued: $topic. Open The Desk or reply 'go' to run it now.",
                                                     title = MarkStation.ODYSSEUS.title
                                                 )
                                             }
@@ -387,36 +445,88 @@ fun AutomationsAndPlacesModal(
                         )
 
                         2 -> PlacesTab(
-                            zones = zones,
+                            places = places,
                             newZoneTag = newZoneTag,
                             onTagChange = { newZoneTag = it },
                             newZoneNote = newZoneNote,
                             onNoteChange = { newZoneNote = it },
+                            selectedRadiusPreset = selectedRadiusPreset,
+                            onRadiusPresetChange = { selectedRadiusPreset = it },
                             isPinning = isPinning,
                             onPinCurrentGps = {
                                 val tag = newZoneTag.trim()
                                 if (tag.isBlank()) {
-                                    Toast.makeText(context, "Enter a zone name first (e.g. Home)", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, "Enter a place name first (e.g. Home)", Toast.LENGTH_SHORT).show()
                                 } else {
-                                    isPinning = true
-                                    scope.launch {
-                                        val (msg, reloadedZones) = withContext(Dispatchers.IO) {
-                                            val pinMsg = TemporalCompass.pinCurrentLocationAsZone(context, tag, newZoneNote.trim())
-                                            pinMsg to TemporalCompass.loadSavedZones()
-                                        }
-                                        zones = reloadedZones
-                                        newZoneTag = ""
-                                        newZoneNote = ""
-                                        isPinning = false
-                                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                    val hasFine = ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.ACCESS_FINE_LOCATION
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    val hasCoarse = ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.ACCESS_COARSE_LOCATION
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    if (hasFine || hasCoarse) {
+                                        executePinCurrentGps()
+                                    } else {
+                                        pendingPinAfterPerm = true
+                                        locationPermissionLauncher.launch(
+                                            arrayOf(
+                                                Manifest.permission.ACCESS_FINE_LOCATION,
+                                                Manifest.permission.ACCESS_COARSE_LOCATION
+                                            )
+                                        )
                                     }
                                 }
                             },
-                            onDeleteZone = { zone ->
+                            addressQuery = addressQuery,
+                            onAddressQueryChange = { addressQuery = it },
+                            isSearchingAddress = isSearchingAddress,
+                            addressSearchRan = addressSearchRan,
+                            addressResults = addressResults,
+                            onSubmitAddressSearch = {
+                                val q = addressQuery.trim()
+                                if (q.isNotBlank() && !isSearchingAddress) {
+                                    isSearchingAddress = true
+                                    scope.launch {
+                                        val found = withContext(Dispatchers.IO) {
+                                            SavedPlacesManager.searchAddressOneShot(context, q)
+                                        }
+                                        addressResults = found
+                                        addressSearchRan = true
+                                        isSearchingAddress = false
+                                    }
+                                }
+                            },
+                            onSaveGeocodedCandidate = { candidate ->
                                 scope.launch {
-                                    zones = withContext(Dispatchers.IO) {
-                                        TemporalCompass.deleteZone(zone.tag)
-                                        TemporalCompass.loadSavedZones()
+                                    val (saved, reloaded) = withContext(Dispatchers.IO) {
+                                        val customTitle = newZoneTag.trim().ifBlank { candidate.displayName }
+                                        val s = SavedPlacesManager.savePlace(
+                                            place = SavedPlace(
+                                                name = SavedPlacesManager.formatPlaceTitle(customTitle),
+                                                latitude = candidate.latitude,
+                                                longitude = candidate.longitude,
+                                                radiusMeters = selectedRadiusPreset.meters,
+                                                addressHint = candidate.addressLine,
+                                                notes = newZoneNote.trim()
+                                            ),
+                                            repository = repository
+                                        )
+                                        s to SavedPlacesManager.loadPlaces()
+                                    }
+                                    places = reloaded
+                                    addressResults = emptyList()
+                                    addressQuery = ""
+                                    addressSearchRan = false
+                                    Toast.makeText(context, "Saved ${saved.name} (${saved.radiusMeters}m)", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onDeletePlace = { place ->
+                                scope.launch {
+                                    places = withContext(Dispatchers.IO) {
+                                        SavedPlacesManager.deletePlace(place.id, repository)
+                                        SavedPlacesManager.loadPlaces()
                                     }
                                 }
                             }
@@ -442,18 +552,19 @@ fun AutomationsAndPlacesModal(
                             }
                         )
 
-                        4 -> TelemetryTab(
-                            entries = telemetry,
-                            fileExists = telemetryFileExists,
-                            logTimeFmt = logTimeFmt,
-                            onRefresh = {
-                                scope.launch { refreshTelemetryOnIo() }
-                            }
-                        )
+                        4 -> if (showTelemetryTab) {
+                            TelemetryTab(
+                                entries = telemetry,
+                                fileExists = telemetryFileExists,
+                                logTimeFmt = logTimeFmt,
+                                onRefresh = {
+                                    scope.launch { refreshTelemetryOnIo() }
+                                }
+                            )
+                        }
                     }
                 }
             }
-        }
     }
 }
 
@@ -486,20 +597,31 @@ private fun ProposalsTab(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = MarkIcons.Spark,
+                                contentDescription = null,
+                                tint = AccentGold,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = "Run Daily Check Now",
+                                color = AccentGold,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
                         Text(
-                            text = "⚡ Run Chief of Staff Sweep Now",
-                            color = AccentGold,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.ExtraBold
-                        )
-                        Text(
-                            text = "0-token scan for shift collisions, benched tasks & empty meal plans",
+                            text = "Quick scan for schedule conflicts, paused tasks, and meal-plan gaps",
                             color = TextSoft,
                             fontSize = 10.sp
                         )
                     }
                     Text(
-                        text = "Scan ▸",
+                        text = "Scan",
                         color = AccentGold,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.ExtraBold
@@ -511,7 +633,7 @@ private fun ProposalsTab(
         if (pending.isEmpty()) {
             item {
                 Text(
-                    text = "No pending Chief of Staff proposals. Ask Chief of Staff Mark to pitch a cron job or tap Scan above.",
+                    text = "No pending suggestions yet. Tap Scan above to check your schedule and lists.",
                     color = TextSoft,
                     fontSize = 12.sp,
                     modifier = Modifier.padding(8.dp)
@@ -691,7 +813,7 @@ private fun CronJobsTab(
                     OutlinedTextField(
                         value = newJobTitle,
                         onValueChange = onTitleChange,
-                        placeholder = { Text("Job title (e.g. Post-Shift Wind-Down)", color = TextSoft, fontSize = 12.sp) },
+                        placeholder = { Text("Routine title (e.g. Evening Wind-Down)", color = TextSoft, fontSize = 12.sp) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                         colors = OutlinedTextFieldDefaults.colors(
@@ -703,12 +825,18 @@ private fun CronJobsTab(
                     )
 
                     // Station selector
-                    Text("STATION", color = TextSoft, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                    Text("AREA", color = TextSoft, fontSize = 9.sp, fontWeight = FontWeight.Bold)
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        listOf("MAIN", "TASKER", "SOUS_CHEF", "COACH", "ODYSSEUS").forEach { st ->
+                        listOf(
+                            "MAIN" to "Mark",
+                            "TASKER" to "Tasks",
+                            "SOUS_CHEF" to "Kitchen",
+                            "COACH" to "Wellness",
+                            "ODYSSEUS" to "Research"
+                        ).forEach { (st, label) ->
                             val sel = newJobStation == st
                             Surface(
                                 color = if (sel) AccentPurple else InputBg,
@@ -716,7 +844,7 @@ private fun CronJobsTab(
                                 modifier = Modifier.clickable { onStationChange(st) }
                             ) {
                                 Text(
-                                    text = st,
+                                    text = label,
                                     color = if (sel) ModalBg else TextWhite,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
@@ -774,8 +902,8 @@ private fun CronJobsTab(
                         }
                     }
 
-                    // Zero-token condition gate selector
-                    Text("0-TOKEN CONDITION GATE", color = TextSoft, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                    // Condition selector
+                    Text("CONDITION", color = TextSoft, fontSize = 9.sp, fontWeight = FontWeight.Bold)
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -783,10 +911,10 @@ private fun CronJobsTab(
                         listOf(
                             "ALWAYS" to "Always",
                             "ONLY_IF_MEAL_PLAN_EMPTY" to "Meal Plan < 3",
-                            "ONLY_IF_SHIFT_COLLISION" to "Shift Collision",
-                            "ONLY_IF_OFF_DAY" to "Off-Day",
-                            "ONLY_IF_OFF_DAY_TOMORROW" to "Off Tomorrow",
-                            "ONLY_IF_WORKDAY" to "Workday",
+                            "ONLY_IF_SHIFT_COLLISION" to "Schedule Conflict",
+                            "ONLY_IF_OFF_DAY" to "Open Day",
+                            "ONLY_IF_OFF_DAY_TOMORROW" to "Open Tomorrow",
+                            "ONLY_IF_WORKDAY" to "Scheduled Day",
                             "ONLY_IF_GROCERIES_OPEN" to "Groceries Open"
                         ).forEach { (code, label) ->
                             val sel = newJobGate == code
@@ -850,30 +978,74 @@ private fun CronJobsTab(
                         )
                     }
 
+                    val context = LocalContext.current
+                    val is24Hour = remember(context) { ScheduleTimeFormatter.isDevice24Hour(context) }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        OutlinedTextField(
-                            value = newJobTime,
-                            onValueChange = onTimeChange,
-                            placeholder = {
-                                Text(
-                                    if (needsOffsetTime) "Offset mins (e.g. 60)" else "HH:mm (e.g. 08:30)",
-                                    color = TextSoft,
-                                    fontSize = 11.sp
+                        if (needsOffsetTime) {
+                            OutlinedTextField(
+                                value = newJobTime,
+                                onValueChange = onTimeChange,
+                                placeholder = {
+                                    Text(
+                                        "Offset mins (e.g. 60)",
+                                        color = TextSoft,
+                                        fontSize = 11.sp
+                                    )
+                                },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedTextColor = TextWhite,
+                                    unfocusedTextColor = TextWhite,
+                                    focusedContainerColor = InputBg,
+                                    unfocusedContainerColor = InputBg
                                 )
-                            },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedTextColor = TextWhite,
-                                unfocusedTextColor = TextWhite,
-                                focusedContainerColor = InputBg,
-                                unfocusedContainerColor = InputBg
                             )
-                        )
+                        } else {
+                            Surface(
+                                color = InputBg,
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, BorderSubtle),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable {
+                                        val parsed = ScheduleTimeFormatter.parseTimeString(newJobTime)
+                                        showNativeTimePicker(
+                                            context = context,
+                                            isDark = true,
+                                            initialHour = parsed?.first ?: 9,
+                                            initialMinute = parsed?.second ?: 0
+                                        ) { h, m ->
+                                            onTimeChange(ScheduleTimeFormatter.formatCanonical24h(h, m))
+                                        }
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 14.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "⏰ ${ScheduleTimeFormatter.formatTimeStringForDisplay(newJobTime.ifBlank { "09:00" }, is24Hour)}",
+                                        color = TextWhite,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "Pick",
+                                        color = AccentCyan,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
                         Button(
                             onClick = onAddJob,
                             colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = ModalBg)
@@ -915,7 +1087,7 @@ private fun CronJobsTab(
                                 text = buildString {
                                     append("Next: $nextStr")
                                     if (job.conditionGate.isNotBlank() && job.conditionGate != "ALWAYS") {
-                                        append(" • 🔒 ${job.conditionGate}")
+                                        append(" • ${job.conditionGate}")
                                     }
                                 },
                                 color = TextSoft,
@@ -943,13 +1115,24 @@ private fun CronJobsTab(
                             border = BorderStroke(1.dp, AccentEmerald),
                             modifier = Modifier.clickable { onRunNow(job) }
                         ) {
-                            Text(
-                                text = "▶ Run Now",
-                                color = AccentEmerald,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.ExtraBold,
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                            )
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PlayArrow,
+                                    contentDescription = null,
+                                    tint = AccentEmerald,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = "Run Now",
+                                    color = AccentEmerald,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.ExtraBold
+                                )
+                            }
                         }
                         if (job.createdBy != "system") {
                             Surface(
@@ -976,14 +1159,23 @@ private fun CronJobsTab(
 
 @Composable
 private fun PlacesTab(
-    zones: List<ContextZone>,
+    places: List<SavedPlace>,
     newZoneTag: String,
     onTagChange: (String) -> Unit,
     newZoneNote: String,
     onNoteChange: (String) -> Unit,
+    selectedRadiusPreset: PlaceRadiusPreset,
+    onRadiusPresetChange: (PlaceRadiusPreset) -> Unit,
     isPinning: Boolean,
     onPinCurrentGps: () -> Unit,
-    onDeleteZone: (ContextZone) -> Unit
+    addressQuery: String,
+    onAddressQueryChange: (String) -> Unit,
+    isSearchingAddress: Boolean,
+    addressSearchRan: Boolean,
+    addressResults: List<GeocodedPlaceCandidate>,
+    onSubmitAddressSearch: () -> Unit,
+    onSaveGeocodedCandidate: (GeocodedPlaceCandidate) -> Unit,
+    onDeletePlace: (SavedPlace) -> Unit
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -997,11 +1189,11 @@ private fun PlacesTab(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("PIN CURRENT GPS LOCATION", color = AccentEmerald, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                    Text("SAVE THIS SPOT (100% OFFLINE)", color = AccentEmerald, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
                     OutlinedTextField(
                         value = newZoneTag,
                         onValueChange = onTagChange,
-                        placeholder = { Text("Zone tag (e.g. Home, Work, Whole Foods)", color = TextSoft, fontSize = 12.sp) },
+                        placeholder = { Text("Place name (e.g. Home, Work, Trader Joe's)", color = TextSoft, fontSize = 12.sp) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                         colors = OutlinedTextFieldDefaults.colors(
@@ -1014,7 +1206,7 @@ private fun PlacesTab(
                     OutlinedTextField(
                         value = newZoneNote,
                         onValueChange = onNoteChange,
-                        placeholder = { Text("Optional note (e.g. 20% discount store)", color = TextSoft, fontSize = 12.sp) },
+                        placeholder = { Text("Optional note (e.g. grab produce here)", color = TextSoft, fontSize = 12.sp) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                         colors = OutlinedTextFieldDefaults.colors(
@@ -1024,33 +1216,141 @@ private fun PlacesTab(
                             unfocusedContainerColor = InputBg
                         )
                     )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        PlaceRadiusPreset.entries.forEach { preset ->
+                            val selected = selectedRadiusPreset == preset
+                            Surface(
+                                color = if (selected) AccentEmerald.copy(alpha = 0.22f) else InputBg,
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(1.dp, if (selected) AccentEmerald else BorderSubtle),
+                                modifier = Modifier.clickable { onRadiusPresetChange(preset) }
+                            ) {
+                                Text(
+                                    text = "${preset.label} ${preset.meters}m",
+                                    color = if (selected) TextWhite else TextSoft,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                    }
                     Button(
                         onClick = onPinCurrentGps,
                         enabled = !isPinning,
                         colors = ButtonDefaults.buttonColors(containerColor = AccentEmerald, contentColor = ModalBg),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = if (isPinning) "Reading GPS..." else "📍 Pin Current GPS to context_zones.json",
-                            fontWeight = FontWeight.ExtraBold,
-                            fontSize = 12.sp
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Place,
+                                contentDescription = null,
+                                tint = ModalBg,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = if (isPinning) "Reading GPS..." else "Save This Spot",
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 12.sp
+                            )
+                        }
                     }
                 }
             }
         }
 
-        if (zones.isEmpty()) {
+        item {
+            Surface(
+                color = CardBg,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, BorderSubtle),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("OPTIONAL ADDRESS / PLACE SEARCH", color = AccentCyan, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                    Text(
+                        text = "Mark stays offline by default and only knows places you save.",
+                        color = TextSoft,
+                        fontSize = 11.sp
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = addressQuery,
+                            onValueChange = onAddressQueryChange,
+                            placeholder = { Text("Search an address or store once...", color = TextSoft, fontSize = 12.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedTextColor = TextWhite,
+                                unfocusedTextColor = TextWhite,
+                                focusedContainerColor = InputBg,
+                                unfocusedContainerColor = InputBg
+                            )
+                        )
+                        Button(
+                            onClick = onSubmitAddressSearch,
+                            enabled = addressQuery.isNotBlank() && !isSearchingAddress,
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentCyan, contentColor = ModalBg)
+                        ) {
+                            Text(if (isSearchingAddress) "..." else "Find", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                    }
+                    if (addressResults.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            addressResults.forEach { cand ->
+                                Surface(
+                                    color = InputBg,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, AccentEmerald.copy(alpha = 0.4f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onSaveGeocodedCandidate(cand) }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(10.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                            Text(cand.displayName, color = TextWhite, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                            Text(cand.addressLine, color = TextSoft, fontSize = 10.5.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                        }
+                                        Text("Save", color = AccentEmerald, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+                                    }
+                                }
+                            }
+                        }
+                    } else if (addressSearchRan && !isSearchingAddress) {
+                        Text("No matching address found on this device.", color = TextSoft, fontSize = 11.sp)
+                    }
+                }
+            }
+        }
+
+        if (places.isEmpty()) {
             item {
                 Text(
-                    text = "No zones saved yet. Pin Home, Work, or your favorite stores above so Mark can use them.",
+                    text = "No places saved yet. Pin your current spot, share from Google Maps, or search once above.",
                     color = TextSoft,
                     fontSize = 12.sp,
                     modifier = Modifier.padding(8.dp)
                 )
             }
         } else {
-            items(zones, key = { it.tag }) { zone ->
+            items(places, key = { it.id }) { place ->
                 Surface(
                     color = CardBg,
                     shape = RoundedCornerShape(12.dp),
@@ -1064,27 +1364,63 @@ private fun PlacesTab(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                            Text(text = "📍 ${zone.tag}", color = TextWhite, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Place,
+                                    contentDescription = null,
+                                    tint = AccentEmerald,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(text = place.name, color = TextWhite, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                Text(
+                                    text = "${place.radiusMeters}m",
+                                    color = TextSoft,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                             Text(
-                                text = zone.addressHint.ifBlank {
-                                    String.format(Locale.US, "%.4f, %.4f", zone.lat, zone.lng)
+                                text = place.addressHint.ifBlank {
+                                    if (place.hasValidCoordinates()) {
+                                        String.format(Locale.US, "%.4f, %.4f", place.latitude, place.longitude)
+                                    } else {
+                                        "Saved by name (no GPS pin yet)"
+                                    }
                                 },
                                 color = AccentCyan,
-                                fontSize = 11.sp
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
-                            if (zone.notes.isNotBlank()) {
-                                Text(text = zone.notes, color = TextSoft, fontSize = 11.sp)
+                            val linkedSummary = buildList {
+                                if (place.linkedListPaths.isNotEmpty()) add("${place.linkedListPaths.size} list(s)")
+                                if (place.linkedNotePaths.isNotEmpty()) add("${place.linkedNotePaths.size} note(s)")
+                                if (place.linkedTaskTitles.isNotEmpty()) add("${place.linkedTaskTitles.size} task(s)")
+                            }.joinToString(" • ")
+                            if (linkedSummary.isNotBlank()) {
+                                Text(
+                                    text = "Auto-linked: $linkedSummary",
+                                    color = AccentEmerald,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                            if (place.notes.isNotBlank()) {
+                                Text(text = place.notes, color = TextSoft, fontSize = 11.sp)
                             }
                         }
-                        Text(
-                            text = "✕",
-                            color = AccentCoral,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold,
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Delete place",
+                            tint = AccentCoral,
                             modifier = Modifier
-                                .clickable { onDeleteZone(zone) }
+                                .clickable { onDeletePlace(place) }
                                 .padding(6.dp)
+                                .size(16.dp)
                         )
                     }
                 }
@@ -1208,7 +1544,7 @@ private fun RecentActivityTab(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = if (fileExists) "Ledger: 10_System/state/activity_log.jsonl" else "No activity recorded yet",
+                text = if (fileExists) "Recent activity history" else "No activity recorded yet",
                 color = if (fileExists) AccentEmerald else AccentGold,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold

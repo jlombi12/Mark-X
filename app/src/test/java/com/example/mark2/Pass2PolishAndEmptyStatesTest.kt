@@ -3,7 +3,6 @@ package com.example.mark2
 import com.example.mark2.data.DeskPillarsData
 import com.example.mark2.data.VaultRepository
 import com.example.mark2.data.VaultSatelliteStateStore
-import com.example.mark2.data.WorkspaceUiStateData
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -44,23 +43,23 @@ class Pass2PolishAndEmptyStatesTest {
     }
 
     @Test
-    fun freshWorkspaceUiStateDefaultsKitchenToListFirstAndFridgeOff() = runBlocking {
+    fun freshWorkspaceUiStateDefaultsKitchenToListFirst() = runBlocking {
         val stateDir = File(tempFolder.root, "10_System/state").apply { mkdirs() }
         val uiStateFile = File(stateDir, "workspace_ui_state.json")
 
         val fresh = VaultRepository.loadWorkspaceUiStateFromFile(uiStateFile)
-        assertFalse("Experimental Fridge should default to OFF", fresh.experimentalFridgeEnabled)
-        assertTrue("Kitchen should default to List view", fresh.isKitchenListView())
+        assertTrue("Kitchen should always use List view", fresh.isKitchenListView())
         assertTrue(fresh.isPageListView("KITCHEN"))
         assertFalse("Other workspaces preserve default bento mode", fresh.isPageListView("HEALTH"))
 
-        // Legacy workspace_ui_state.json without experimental_fridge_enabled migrates cleanly to Fridge OFF
+        // Legacy workspace_ui_state.json (with or without experimental_fridge_enabled) migrates cleanly
         uiStateFile.writeText(
             """
             {
               "schema_version": 1,
               "updated_at": 1700000000000,
               "data": {
+                "experimental_fridge_enabled": true,
                 "page_list_view": {
                   "HEALTH": true
                 }
@@ -69,15 +68,9 @@ class Pass2PolishAndEmptyStatesTest {
             """.trimIndent()
         )
         val migrated = VaultRepository.loadWorkspaceUiStateFromFile(uiStateFile)
-        assertFalse(migrated.experimentalFridgeEnabled)
         assertTrue(migrated.isKitchenListView())
+        assertTrue(migrated.isPageListView("KITCHEN"))
         assertTrue(migrated.isPageListView("HEALTH"))
-
-        // Opting in flips Kitchen out of list mode cleanly
-        val optedIn = migrated.copy(experimentalFridgeEnabled = true)
-        assertTrue(optedIn.experimentalFridgeEnabled)
-        assertFalse(optedIn.isKitchenListView())
-        assertFalse(optedIn.isPageListView("KITCHEN"))
     }
 
     @Test

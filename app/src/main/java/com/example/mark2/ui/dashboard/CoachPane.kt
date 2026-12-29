@@ -59,6 +59,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.mark2.core.ScheduleTimeFormatter
 import com.example.mark2.data.ActiveMemoryItem
 import com.example.mark2.data.CoachResearchSuggestion
 import com.example.mark2.data.CoachTelemetrySnapshot
@@ -67,6 +68,7 @@ import com.example.mark2.data.HabitItem
 import com.example.mark2.data.HealthConnectBridge
 import com.example.mark2.data.HealthSnapshot
 import com.example.mark2.data.VaultRepository
+import com.example.mark2.data.normalizeHabitName
 import com.example.mark2.domain.MarkStation
 import com.example.mark2.domain.OdysseusEngine
 import com.example.mark2.domain.SchedulePhaseResolver
@@ -74,6 +76,7 @@ import com.example.mark2.domain.SituationCompiler
 import com.example.mark2.domain.TemporalCompass
 import com.example.mark2.domain.agent.skills.CoachResearchLauncher
 import com.example.mark2.ui.theme.LocalMarkColors
+import com.example.mark2.ui.theme.MarkGlyphIcon
 import com.example.mark2.ui.theme.MarkMotionTokens
 import com.example.mark2.ui.theme.markBlur
 import com.example.mark2.ui.theme.rememberReducedMotionEnabled
@@ -275,7 +278,7 @@ fun CoachPane(
             topic = handoffTopic,
             angle = handoffReason
         )
-        Toast.makeText(context, "Queued for Odysseus at The Desk tonight", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, "Queued for The Desk tonight", Toast.LENGTH_SHORT).show()
     }
 
     fun triggerCoachOdysseusInsights() {
@@ -286,7 +289,7 @@ fun CoachPane(
             topic = handoffTopic,
             reason = handoffReason
         )
-        Toast.makeText(context, "Odysseus researching: $handoffTopic", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, "Researching: $handoffTopic", Toast.LENGTH_SHORT).show()
     }
 
     val effHeight = if (healthSnapshot.heightInches > 0.0) healthSnapshot.heightInches else coachTelemetry.manualHeightInches
@@ -294,9 +297,9 @@ fun CoachPane(
     val syncTimeFmt = remember { SimpleDateFormat("MMM d, h:mm a", Locale.US) }
 
     val shiftChipLabel = when {
-        isOffDay && isOverride -> "Off day · Override"
-        isOffDay -> "Off day · ${phaseState.logicalDayShort}"
-        else -> "Shift · $todayShift"
+        isOffDay && isOverride -> "Open day · Updated"
+        isOffDay -> "Open day · ${phaseState.logicalDayShort}"
+        else -> "Schedule · $todayShift"
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -447,11 +450,20 @@ fun CoachPane(
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             repository.toggleHabitDay(habitName, dayCode)
                         },
-                        onAddHabit = { name, target ->
-                            val clean = name.trim()
-                            if (clean.isNotBlank() && habits.none { it.name.equals(clean, ignoreCase = true) }) {
-                                repository.saveHabits(habits + HabitItem(name = clean, target = target.coerceIn(1, 7)))
-                            }
+                        onAddHabit = { name, target, reminderTime ->
+                            repository.addHabit(
+                                name = name,
+                                target = target,
+                                reminderTime = reminderTime
+                            )
+                        },
+                        onUpdateHabitSchedule = { originalName, newName, target, reminderTime ->
+                            repository.updateHabitSchedule(
+                                originalName = originalName,
+                                newName = newName,
+                                target = target,
+                                reminderTime = reminderTime
+                            )
                         },
                         onQueueForDesk = { queueTopicForDeskTonight() },
                         onOpenCoachChat = { onOpenStationChat(MarkStation.COACH) },
@@ -466,7 +478,7 @@ fun CoachPane(
                                 source = "coach_odysseus",
                                 importance = 2
                             )
-                            Toast.makeText(context, "Saved insight for Coach", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "Saved insight to Health", Toast.LENGTH_SHORT).show()
                         },
                         onDismissSuggestion = { suggestion ->
                             repository.updateCoachSuggestionStatus(suggestion.id, "DISMISSED")
@@ -517,11 +529,20 @@ fun CoachPane(
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             repository.toggleHabitDay(habitName, dayCode)
                         },
-                        onAddHabit = { name, target ->
-                            val clean = name.trim()
-                            if (clean.isNotBlank() && habits.none { it.name.equals(clean, ignoreCase = true) }) {
-                                repository.saveHabits(habits + HabitItem(name = clean, target = target.coerceIn(1, 7)))
-                            }
+                        onAddHabit = { name, target, reminderTime ->
+                            repository.addHabit(
+                                name = name,
+                                target = target,
+                                reminderTime = reminderTime
+                            )
+                        },
+                        onUpdateHabitSchedule = { originalName, newName, target, reminderTime ->
+                            repository.updateHabitSchedule(
+                                originalName = originalName,
+                                newName = newName,
+                                target = target,
+                                reminderTime = reminderTime
+                            )
                         },
                         onQueueForDesk = { queueTopicForDeskTonight() },
                         onOpenCoachChat = { onOpenStationChat(MarkStation.COACH) },
@@ -536,7 +557,7 @@ fun CoachPane(
                                 source = "coach_odysseus",
                                 importance = 2
                             )
-                            Toast.makeText(context, "Saved insight for Coach", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "Saved insight to Health", Toast.LENGTH_SHORT).show()
                         },
                         onDismissSuggestion = { suggestion ->
                             repository.updateCoachSuggestionStatus(suggestion.id, "DISMISSED")
@@ -617,7 +638,7 @@ fun CoachPane(
                                             HealthDetailOverlay.SLEEP -> "SLEEP & RECOVERY"
                                             HealthDetailOverlay.BODY -> "BODY & BASELINE"
                                             HealthDetailOverlay.FUELING -> "MEALS ON DECK"
-                                            HealthDetailOverlay.INSIGHTS -> "COACH × ODYSSEUS INSIGHTS"
+                                            HealthDetailOverlay.INSIGHTS -> "WELLNESS INSIGHTS"
                                             HealthDetailOverlay.ENERGY_NOTE -> "DAILY CHECK-IN NOTE"
                                         },
                                         color = colors.inkPrimary,
@@ -912,7 +933,7 @@ fun CoachPane(
                                                     value = if (coachTelemetry.avgSleepHours7d > 0.0) {
                                                         "${String.format(Locale.US, "%.1f", coachTelemetry.avgSleepHours7d)}h"
                                                     } else "—",
-                                                    sub = "${coachTelemetry.workShiftsInWindow} shifts this week",
+                                                    sub = "${coachTelemetry.workShiftsInWindow} busy days this week",
                                                     modifier = Modifier.weight(1f)
                                                 )
                                             }
@@ -923,7 +944,7 @@ fun CoachPane(
                                                 modifier = Modifier.fillMaxWidth()
                                             ) {
                                                 Text(
-                                                    text = "Today: ${if (isOffDay) "Off day" else todayShift} · Weekly habits at ${coachTelemetry.habitCompletionPct7d}%.",
+                                                    text = "Today: ${if (isOffDay) "Open day" else todayShift} · Weekly habits at ${coachTelemetry.habitCompletionPct7d}%.",
                                                     color = colors.inkSecondary,
                                                     fontSize = 12.sp,
                                                     modifier = Modifier.padding(12.dp)
@@ -1115,7 +1136,7 @@ fun CoachPane(
                                                     }
                                             ) {
                                                 Text(
-                                                    text = "Ask Sous Chef ↗",
+                                                    text = "Ask Mark about meals",
                                                     color = colors.activePillInk,
                                                     fontSize = 11.5.sp,
                                                     fontWeight = FontWeight.Bold,
@@ -1185,7 +1206,7 @@ fun CoachPane(
                                                                 }
                                                         ) {
                                                             Text(
-                                                                text = if (researchStatus != null) "Researching…" else "Ask Odysseus now",
+                                                                text = if (researchStatus != null) "Researching…" else "Research now",
                                                                 color = colors.accentCyan,
                                                                 fontSize = 11.sp,
                                                                 fontWeight = FontWeight.Bold,
@@ -1219,7 +1240,7 @@ fun CoachPane(
                                                                 source = "coach_odysseus",
                                                                 importance = 2
                                                             )
-                                                            Toast.makeText(context, "Saved insight for Coach", Toast.LENGTH_SHORT).show()
+                                                            Toast.makeText(context, "Saved insight to Health", Toast.LENGTH_SHORT).show()
                                                         },
                                                         onDismiss = { s ->
                                                             repository.updateCoachSuggestionStatus(s.id, "DISMISSED")
@@ -1282,7 +1303,8 @@ private fun HealthBentoGridContent(
     onOpenMindfulness: () -> Unit,
     onOpenOverlay: (HealthDetailOverlay) -> Unit,
     onToggleHabitDay: (String, String) -> Unit,
-    onAddHabit: (String, Int) -> Unit,
+    onAddHabit: (String, Int, String) -> Unit,
+    onUpdateHabitSchedule: (String, String, Int, String) -> Unit,
     onQueueForDesk: () -> Unit,
     onOpenCoachChat: () -> Unit,
     onReadBrief: (String) -> Unit,
@@ -1405,7 +1427,7 @@ private fun HealthBentoGridContent(
                 } else if (healthGranted) "no data" else "offline",
                 accentColor = colors.accentViolet,
                 detail1 = if (hasSleep) "Rest tracked via Health" else "Connect Health to sync",
-                detail2 = "${coachTelemetry.workShiftsInWindow} shifts in 7d window",
+                detail2 = "${coachTelemetry.workShiftsInWindow} busy days in 7d window",
                 onClick = { onOpenOverlay(HealthDetailOverlay.SLEEP) },
                 modifier = Modifier.height(136.dp)
             )
@@ -1455,7 +1477,8 @@ private fun HealthBentoGridContent(
                 todayShort = todayShort,
                 reducedMotion = reducedMotion,
                 onToggleDay = onToggleHabitDay,
-                onAddHabit = onAddHabit
+                onAddHabit = onAddHabit,
+                onUpdateHabitSchedule = onUpdateHabitSchedule
             )
         }
 
@@ -1506,7 +1529,8 @@ private fun HealthListViewContent(
     onOpenMindfulness: () -> Unit,
     onOpenOverlay: (HealthDetailOverlay) -> Unit,
     onToggleHabitDay: (String, String) -> Unit,
-    onAddHabit: (String, Int) -> Unit,
+    onAddHabit: (String, Int, String) -> Unit,
+    onUpdateHabitSchedule: (String, String, Int, String) -> Unit,
     onQueueForDesk: () -> Unit,
     onOpenCoachChat: () -> Unit,
     onReadBrief: (String) -> Unit,
@@ -1693,7 +1717,8 @@ private fun HealthListViewContent(
                 todayShort = todayShort,
                 reducedMotion = reducedMotion,
                 onToggleDay = onToggleHabitDay,
-                onAddHabit = onAddHabit
+                onAddHabit = onAddHabit,
+                onUpdateHabitSchedule = onUpdateHabitSchedule
             )
         }
 
@@ -1716,7 +1741,7 @@ private fun HealthListViewContent(
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                         Text(
-                            text = "COACH → THE DESK",
+                            text = "HEALTH → THE DESK",
                             color = colors.accentCyan,
                             fontSize = 9.5.sp,
                             fontWeight = FontWeight.ExtraBold,
@@ -2654,13 +2679,19 @@ private fun HealthRecoveryAndNotesCard(
                         .tactilePressScale()
                         .clickable { onOpenCoachChat() }
                 ) {
-                    Text(
-                        text = "Ask Coach ↗",
-                        color = colors.accentAmber,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                         modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
-                    )
+                    ) {
+                        MarkGlyphIcon(tint = colors.accentAmber, modifier = Modifier.size(11.dp))
+                        Text(
+                            text = "Ask Mark",
+                            color = colors.accentAmber,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
             }
         }
@@ -2712,13 +2743,19 @@ private fun HealthRecoveryAndNotesCard(
                         .tactilePressScale()
                         .clickable { onOpenCoachChat() }
                 ) {
-                    Text(
-                        text = "Ask Coach ↗",
-                        color = colors.accentAmber,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                         modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                    )
+                    ) {
+                        MarkGlyphIcon(tint = colors.accentAmber, modifier = Modifier.size(11.dp))
+                        Text(
+                            text = "Ask Mark",
+                            color = colors.accentAmber,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
             }
         }
@@ -2956,76 +2993,36 @@ private fun CoachWeeklyHabitsBento(
     todayShort: String,
     reducedMotion: Boolean,
     onToggleDay: (String, String) -> Unit,
-    onAddHabit: (String, Int) -> Unit = { _, _ -> }
+    onAddHabit: (String, Int, String) -> Unit = { _, _, _ -> },
+    onUpdateHabitSchedule: (String, String, Int, String) -> Unit = { _, _, _, _ -> }
 ) {
+    val context = LocalContext.current
     val colors = LocalMarkColors.current
-    var showAddHabitDialog by remember { mutableStateOf(false) }
+    val is24Hour = remember(context) { ScheduleTimeFormatter.isDevice24Hour(context) }
+    var showHabitDialog by remember { mutableStateOf(false) }
+    var editingHabit by remember { mutableStateOf<HabitItem?>(null) }
     val dayCodes = listOf(
         "Mon" to "M", "Tue" to "T", "Wed" to "W",
         "Thu" to "T", "Fri" to "F", "Sat" to "S", "Sun" to "S"
     )
     val dur = if (reducedMotion) 0 else 160
 
-    if (showAddHabitDialog) {
-        var habitName by remember { mutableStateOf("") }
-        var habitTarget by remember { mutableIntStateOf(5) }
-        AlertDialog(
-            onDismissRequest = { showAddHabitDialog = false },
-            containerColor = colors.modalBg,
-            titleContentColor = colors.inkPrimary,
-            textContentColor = colors.inkSecondary,
-            title = { Text("Add Weekly Habit", fontWeight = FontWeight.Bold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = habitName,
-                        onValueChange = { habitName = it },
-                        label = { Text("Habit Name") },
-                        placeholder = { Text("e.g., Running, Mobility, Reading") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Days / week", color = colors.inkSecondary, fontSize = 12.sp)
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf(3, 4, 5, 7).forEach { target ->
-                                val selected = habitTarget == target
-                                Surface(
-                                    color = if (selected) colors.activePillBg else colors.glassRow,
-                                    shape = RoundedCornerShape(50),
-                                    border = BorderStroke(1.dp, if (selected) colors.activePillBg else colors.borderSubtle),
-                                    modifier = Modifier.clickable { habitTarget = target }
-                                ) {
-                                    Text(
-                                        text = "${target}x",
-                                        color = if (selected) colors.activePillInk else colors.inkSecondary,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
+    if (showHabitDialog) {
+        HabitScheduleDialog(
+            existingHabit = editingHabit,
+            onDismiss = {
+                showHabitDialog = false
+                editingHabit = null
             },
-            confirmButton = {
-                TextButton(
-                    enabled = habitName.isNotBlank(),
-                    onClick = {
-                        onAddHabit(habitName.trim(), habitTarget)
-                        showAddHabitDialog = false
-                    }
-                ) { Text("Add Habit") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showAddHabitDialog = false }) {
-                    Text("Cancel", color = colors.inkMuted)
+            onSave = { name, target, reminderTime ->
+                val currentEditing = editingHabit
+                if (currentEditing == null) {
+                    onAddHabit(name, target, reminderTime)
+                } else {
+                    onUpdateHabitSchedule(currentEditing.name, name, target, reminderTime)
                 }
+                showHabitDialog = false
+                editingHabit = null
             }
         )
     }
@@ -3067,7 +3064,10 @@ private fun CoachWeeklyHabitsBento(
                 border = BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.50f)),
                 modifier = Modifier
                     .tactilePressScale()
-                    .clickable { showAddHabitDialog = true }
+                    .clickable {
+                        editingHabit = null
+                        showHabitDialog = true
+                    }
             ) {
                 Text(
                     text = "+ Add Habit",
@@ -3121,7 +3121,10 @@ private fun CoachWeeklyHabitsBento(
                     border = BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.45f)),
                     modifier = Modifier
                         .tactilePressScale()
-                        .clickable { showAddHabitDialog = true }
+                        .clickable {
+                            editingHabit = null
+                            showHabitDialog = true
+                        }
                 ) {
                     Text(
                         text = "+ Add",
@@ -3135,6 +3138,12 @@ private fun CoachWeeklyHabitsBento(
         }
 
         habits.forEach { habit ->
+            val displayName = normalizeHabitName(habit.name)
+            val scheduleLabel = if (habit.reminderTime.isNotBlank()) {
+                "⏰ ${ScheduleTimeFormatter.formatTimeStringForDisplay(habit.reminderTime, is24Hour)}"
+            } else {
+                "⏰ Schedule"
+            }
             Surface(
                 color = colors.glassRow,
                 shape = RoundedCornerShape(12.dp),
@@ -3151,7 +3160,7 @@ private fun CoachWeeklyHabitsBento(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = habit.name,
+                            text = displayName,
                             color = colors.inkPrimary,
                             fontSize = 12.5.sp,
                             fontWeight = FontWeight.Bold,
@@ -3159,13 +3168,40 @@ private fun CoachWeeklyHabitsBento(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f).padding(end = 8.dp)
                         )
-                        val metTarget = habit.daysLogged.size >= habit.target
-                        Text(
-                            text = "${habit.daysLogged.size}/${habit.target}x",
-                            color = if (metTarget) colors.accentEmerald else colors.inkSecondary,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.ExtraBold
-                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Surface(
+                                color = colors.glassInput,
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (habit.reminderTime.isNotBlank()) colors.accentCyan.copy(alpha = 0.45f) else colors.borderSubtle
+                                ),
+                                modifier = Modifier
+                                    .tactilePressScale()
+                                    .clickable {
+                                        editingHabit = habit
+                                        showHabitDialog = true
+                                    }
+                            ) {
+                                Text(
+                                    text = scheduleLabel,
+                                    color = if (habit.reminderTime.isNotBlank()) colors.accentCyan else colors.inkMuted,
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                )
+                            }
+                            val metTarget = habit.daysLogged.size >= habit.target
+                            Text(
+                                text = "${habit.daysLogged.size}/${habit.target}x",
+                                color = if (metTarget) colors.accentEmerald else colors.inkSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
                     }
 
                     Row(
@@ -3262,9 +3298,9 @@ private fun synthesizeDailySignal(
             "Open window for movement & reset"
         }
         val guidance = when {
-            isOverride -> "Off day (override) — good space for a quality run, strength block, or unhurried recovery."
+            isOverride -> "Open day (updated) — good space for movement, strength, or unhurried recovery."
             checkIn.mindfulnessDone && checkIn.hydrationCount >= 4 -> "Check-ins are flowing nicely — enjoy a steady session or easy recovery work."
-            else -> "No shift on $dayShort — green light for a solid workout, stretch, and steady meals."
+            else -> "Open schedule on $dayShort — a great day for movement, stretching, and steady meals."
         }
         return DailySignalSynthesis(
             badge = "OPEN WINDOW",
@@ -3274,19 +3310,19 @@ private fun synthesizeDailySignal(
         )
     }
 
-    // 4. Work shift day
+    // 4. Scheduled day
     val mealsCount = listOf(checkIn.breakfast, checkIn.lunch, checkIn.dinner).count { it }
     val guidance = when {
         mealsCount == 0 && checkIn.hydrationCount == 0 ->
-            "Shift day ($todayShift) — keep movement crisp and anchor your meals and water."
+            "Scheduled day ($todayShift) — keep movement light and stay hydrated."
         telemetry.lastNightSleepHours >= 7.0 ->
-            "Solid sleep behind you for $todayShift — a short mobility or easy zone-2 session fits well."
+            "Solid sleep behind you for $todayShift — a short mobility or easy session fits well."
         else ->
-            "Working $todayShift — favor light movement, hydration, and a brief breath reset between blocks."
+            "Busy schedule ($todayShift) — favor light movement, hydration, and a brief breathing break."
     }
     return DailySignalSynthesis(
-        badge = "STEADY SHIFT RHYTHM",
-        headline = "Protect energy across your shift",
+        badge = "STEADY DAILY RHYTHM",
+        headline = "Keep a steady pace today",
         guidance = guidance,
         tone = DailySignalTone.TERRACOTTA
     )
@@ -3315,7 +3351,7 @@ private fun inferRoutineInsightTopic(
                 "Recent workout notes mention soreness or tightness"
         }
         else -> {
-            "sustainable endurance running and strength balance around shift work" to
+            "sustainable endurance, strength, and recovery balance for busy weeks" to
                 "Goal-aligned routine insights from your Health workspace"
         }
     }

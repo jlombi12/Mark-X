@@ -1,7 +1,6 @@
 package com.example.mark2.data.synapse
 
 import android.content.Context
-import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
@@ -50,6 +49,9 @@ interface SynapseDao {
 
     @Query("DELETE FROM notes_index WHERE path = :path")
     suspend fun deleteNote(path: String): Int
+
+    @Query("DELETE FROM notes_index")
+    suspend fun clearAllNotes(): Int
 
     @Query("SELECT * FROM notes_index")
     suspend fun getAllNotes(): List<NoteIndexEntity>

@@ -1,9 +1,12 @@
 package com.example.mark2.data
 
+import com.example.mark2.core.MarkConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 object VaultFileStore {
 
@@ -38,8 +41,26 @@ object VaultFileStore {
     }
 
     /**
+     * Returns the `/`-separated relative path when [file] resides inside [MarkConfig.VAULT_ROOT],
+     * or `null` otherwise (e.g., JVM unit tests using TemporaryFolder).
+     */
+    fun relativePathWithinVault(file: File): String? {
+        return runCatching {
+            val rootPath = MarkConfig.VAULT_ROOT.canonicalFile.toPath()
+            val filePath = file.canonicalFile.toPath()
+            if (filePath.startsWith(rootPath) && filePath != rootPath) {
+                rootPath.relativize(filePath).toString().replace('\\', '/')
+            } else {
+                null
+            }
+        }.getOrNull()
+    }
+
+    /**
      * Writes to a sibling hidden `.tmp` file, flushes & fsyncs to disk, then atomically renames
      * over [file] (with safe copy+sync+delete fallback if rename fails across storage mounts).
+     * When [file] is inside [MarkConfig.VAULT_ROOT] and a SAF folder URI is persisted, mirrors
+     * the write to the user-selected folder via DocumentFile/ContentResolver.
      * If [allowShrinkToEmpty] is false, refuses to wipe a non-empty file with blank/[]/{} data.
      */
     fun atomicWriteText(
@@ -51,7 +72,14 @@ object VaultFileStore {
             if (!allowShrinkToEmpty && content.trim().let { it.isEmpty() || it == "[]" || it == "{}" }) {
                 if (file.exists() && file.length() > 4L) return@withBlockingFileLock false
             }
-            writeAtomicallyUnlocked(file, content)
+            val writtenLocally = writeAtomicallyUnlocked(file, content)
+            if (writtenLocally) {
+                val relPath = relativePathWithinVault(file)
+                if (relPath != null && VaultStorageManager.hasVaultAccess()) {
+                    VaultStorageManager.writeSafText(relPath, content)
+                }
+            }
+            writtenLocally
         }
     }
 
@@ -69,7 +97,16 @@ object VaultFileStore {
         return VaultFileLockManager.withBlockingFileLock(file) {
             runCatching {
                 file.parentFile?.mkdirs()
-                val existing = if (file.exists() && file.canRead()) file.readText(Charsets.UTF_8) else ""
+                val existing = if (file.exists() && file.canRead()) {
+                    file.readText(Charsets.UTF_8)
+                } else {
+                    val relPath = relativePathWithinVault(file)
+                    if (relPath != null && VaultStorageManager.hasVaultAccess()) {
+                        VaultStorageManager.readSafText(relPath).orEmpty()
+                    } else {
+                        ""
+                    }
+                }
                 val needsLeadingNewline = existing.isNotEmpty() && !existing.endsWith("\n")
                 val updated = buildString {
                     append(existing)
@@ -77,7 +114,14 @@ object VaultFileStore {
                     append(line.trimEnd('\r', '\n'))
                     append('\n')
                 }
-                writeAtomicallyUnlocked(file, updated)
+                val writtenLocally = writeAtomicallyUnlocked(file, updated)
+                if (writtenLocally) {
+                    val relPath = relativePathWithinVault(file)
+                    if (relPath != null && VaultStorageManager.hasVaultAccess()) {
+                        VaultStorageManager.writeSafText(relPath, updated)
+                    }
+                }
+                writtenLocally
             }.getOrDefault(false)
         }
     }
@@ -91,6 +135,11 @@ object VaultFileStore {
 
     fun readTextSafe(file: File): String {
         return VaultFileLockManager.withBlockingFileLock(file) {
+            val relPath = relativePathWithinVault(file)
+            if (relPath != null && VaultStorageManager.hasVaultAccess()) {
+                val safText = VaultStorageManager.readSafText(relPath)
+                if (safText != null) return@withBlockingFileLock safText
+            }
             if (file.exists() && file.canRead()) {
                 runCatching { file.readText(Charsets.UTF_8) }.getOrDefault("")
             } else {
@@ -118,7 +167,21 @@ object VaultFileStore {
                 fos.flush()
                 runCatching { fos.fd.sync() }
             }
-            if (!tmp.renameTo(file)) {
+            val moved = runCatching {
+                Files.move(
+                    tmp.toPath(),
+                    file.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE
+                )
+                true
+            }.getOrElse {
+                runCatching {
+                    Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                    true
+                }.getOrDefault(false)
+            } || tmp.renameTo(file)
+            if (!moved) {
                 // Safe fallback when cross-mount or FUSE storage prevents atomic rename
                 FileOutputStream(file).use { fos ->
                     fos.write(bytes)

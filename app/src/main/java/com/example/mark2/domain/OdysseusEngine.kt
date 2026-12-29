@@ -161,14 +161,14 @@ object OdysseusEngine {
         }.getOrNull()
 
         try {
-            // Hard Gate 1: Offline Hard-Gate
-            if (repository.preferences.value.offlineHardGate) {
+            // Hard Gate 1: Offline lock or Web lookup disabled
+            if (repository.preferences.value.offlineHardGate || !repository.preferences.value.allowWebLookup) {
                 appendAuditEntry("ABORT_OFFLINE_GATE", spec?.topic ?: "auto", "Blocked", WebSearchClient.OFFLINE_GATE_BLOCK_MSG)
                 if (!isBackground) {
                     repository.appendAiProactiveMessage(
-                        sessionId = MarkStation.ODYSSEUS.sessionFileName,
-                        markText = "Odysseus paused — **Offline Hard-Gate** is enabled, so outbound web searches are blocked.",
-                        title = MarkStation.ODYSSEUS.title
+                        sessionId = MarkStation.MAIN.sessionFileName,
+                        markText = "Web lookup is turned off in Settings. Turn on 'Allow web lookup for current facts' to run live web research.",
+                        title = MarkStation.MAIN.title
                     )
                 }
                 return@withContext null
@@ -180,25 +180,25 @@ object OdysseusEngine {
                 withTimeoutOrNull(15_000L) { LlmEngine.loadModels(context) }
                 if (!LlmEngine.isChatModelLoaded) {
                     repository.appendAiProactiveMessage(
-                        sessionId = MarkStation.ODYSSEUS.sessionFileName,
-                        markText = "Odysseus couldn't start yet — the local chat model is offline.",
-                        title = MarkStation.ODYSSEUS.title
+                        sessionId = MarkStation.MAIN.sessionFileName,
+                        markText = "Research brief paused — Mark's on-device brain is still loading.",
+                        title = MarkStation.MAIN.title
                     )
                     return@withContext null
                 }
             }
 
             // STEP 1: Hard Anti-Loop Topic Selection (NEVER mines 04_Library/Odysseus_*.md)
-            _activeResearchStatus.value = "Odysseus: Selecting editorial brief..."
+            _activeResearchStatus.value = "Selecting research brief..."
             val resolved = selectBriefSpec(repository, spec)
             if (resolved == null) {
-                val msg = "Odysseus has no pillars, active projects, or queued topics yet. Add a Beat, Project, or Queue item in the Odysseus workspace to run briefs."
+                val msg = "No research topics, projects, or pillars set up yet. Add one in The Desk to run briefs."
                 appendAuditEntry("ABORT_EMPTY_PROFILE", "none", "None", msg)
                 if (!isBackground) {
                     repository.appendAiProactiveMessage(
-                        sessionId = MarkStation.ODYSSEUS.sessionFileName,
+                        sessionId = MarkStation.MAIN.sessionFileName,
                         markText = msg,
-                        title = MarkStation.ODYSSEUS.title
+                        title = MarkStation.MAIN.title
                     )
                 }
                 return@withContext null
@@ -274,9 +274,9 @@ object OdysseusEngine {
                     repository.saveOdysseusCheckpoint(null)
                     if (!isBackground) {
                         repository.appendAiProactiveMessage(
-                            sessionId = MarkStation.ODYSSEUS.sessionFileName,
-                            markText = "Odysseus found 0 fresh unseen web sources for **${briefSpec.topic}** right now, so no brief was generated.",
-                            title = MarkStation.ODYSSEUS.title
+                            sessionId = MarkStation.MAIN.sessionFileName,
+                            markText = "Research found 0 fresh unseen web sources for **${briefSpec.topic}** right now, so no brief was generated.",
+                            title = MarkStation.MAIN.title
                         )
                     }
                     return@withContext null
@@ -461,7 +461,34 @@ object OdysseusEngine {
             val libraryDir = MarkConfig.FOLDER_LIBRARY.apply { mkdirs() }
             val finalFile = File(libraryDir, fileName)
 
+            val matchedProjectForTag = repository.odysseusProfile.value.projects.firstOrNull { proj ->
+                (briefSpec.projectId.isNotBlank() && proj.id == briefSpec.projectId) ||
+                    (briefSpec.projectTitle.isNotBlank() && proj.title.equals(briefSpec.projectTitle, ignoreCase = true))
+            }
+            val matchedPillarForTag = repository.deskPillars.value.firstOrNull { pil ->
+                (briefSpec.pillarId.isNotBlank() && pil.id == briefSpec.pillarId) ||
+                    (matchedProjectForTag?.pillarId?.isNotBlank() == true && pil.id == matchedProjectForTag.pillarId)
+            }
+            val effectivePillarTitle = matchedPillarForTag?.title?.ifBlank { briefSpec.pillarTitle }.orEmpty()
+                .ifBlank { briefSpec.pillarTitle }
+
             val fullMarkdown = buildString {
+                appendLine("---")
+                appendLine("topic: ${briefSpec.topic.replace("\n", " ").trim()}")
+                if (matchedProjectForTag != null) {
+                    appendLine("project_ids: [${matchedProjectForTag.id}]")
+                    appendLine("project_titles: [${matchedProjectForTag.title.replace(",", " ")}]")
+                } else if (briefSpec.projectTitle.isNotBlank()) {
+                    appendLine("project_titles: [${briefSpec.projectTitle.replace(",", " ")}]")
+                }
+                if (matchedPillarForTag != null) {
+                    appendLine("pillar_ids: [${matchedPillarForTag.id}]")
+                }
+                if (effectivePillarTitle.isNotBlank()) {
+                    appendLine("pillar_titles: [${effectivePillarTitle.replace(",", " ")}]")
+                }
+                appendLine("tags: [odysseus, brief, $safeSlug]")
+                appendLine("---")
                 appendLine("# Odysseus Brief: ${briefSpec.topic}")
                 val projectMeta = if (briefSpec.projectTitle.isNotBlank()) " | Project: ${briefSpec.projectTitle}" else ""
                 appendLine("*Compiled: $timestamp | Sources: ${completedNotes.size} ($providerUsed)$projectMeta | Tags: #odysseus #brief #$safeSlug*")
@@ -495,13 +522,8 @@ object OdysseusEngine {
             repository.saveOdysseusCheckpoint(null)
 
             // Link brief to matching OdysseusProject if applicable
-            if (briefSpec.projectTitle.isNotBlank()) {
-                val matchedProject = repository.odysseusProfile.value.projects.firstOrNull {
-                    it.title.equals(briefSpec.projectTitle, ignoreCase = true)
-                }
-                if (matchedProject != null) {
-                    repository.linkBriefToOdysseusProject(matchedProject.id, relPath)
-                }
+            if (matchedProjectForTag != null) {
+                repository.linkBriefToOdysseusProject(matchedProjectForTag.id, relPath)
             }
 
             repository.reloadOdysseusBriefs()
@@ -545,16 +567,19 @@ object OdysseusEngine {
                 append("Saved brief: [FILE:$relPath] • ${completedNotes.size} verified source(s)")
             }
             repository.appendAiProactiveMessage(
-                sessionId = MarkStation.ODYSSEUS.sessionFileName,
+                sessionId = MarkStation.MAIN.sessionFileName,
                 markText = chatSummary,
-                title = MarkStation.ODYSSEUS.title
+                title = MarkStation.MAIN.title
             )
             if (!isBackground) {
-                MarkNotificationHelper.notifyUnreadChat(
+                MarkNotificationHelper.notifyAgentMessage(
                     context = context,
-                    sessionId = MarkStation.ODYSSEUS.sessionFileName,
-                    title = "Odysseus: ${briefSpec.topic.take(36)}",
-                    messagePreview = bottomLineSummary.take(110)
+                    station = MarkStation.MAIN,
+                    sessionId = MarkStation.MAIN.sessionFileName,
+                    latestMessage = com.example.mark2.core.MarkFriendVoice.formatResearchReady(
+                        topic = briefSpec.topic,
+                        summary = bottomLineSummary
+                    )
                 )
             }
 
@@ -677,9 +702,9 @@ object OdysseusEngine {
         return queries.distinct().take(3)
     }
 
-    private fun isSafeHttpUrl(url: String): Boolean {
+    internal fun isSafeHttpUrl(url: String): Boolean {
         val lower = url.trim().lowercase(Locale.US)
-        return lower.startsWith("https://") || lower.startsWith("http://")
+        return lower.startsWith("https://")
     }
 
     private fun normalizeUrl(url: String): String =

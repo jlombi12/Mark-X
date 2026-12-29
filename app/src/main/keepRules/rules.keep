@@ -10,3 +10,23 @@
 #-keepclassmembers class fqcn.of.javascript.interface.for.webview {
 #   public *;
 #}
+
+# Kotlinx Serialization keep rules (defensive guard if isMinifyEnabled is enabled)
+-keepattributes *Annotation*, InnerClasses
+-dontnote kotlinx.serialization.AnnotationsKt
+
+-keepclassmembers class kotlinx.serialization.json.** {
+    *** Companion;
+}
+-keepclasseswithmembers class kotlinx.serialization.json.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+
+-keep,includedescriptorclasses class com.example.mark2.**$$serializer { *; }
+-keepclassmembers class com.example.mark2.** {
+    *** Companion;
+}
+-keepclasseswithmembers class com.example.mark2.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-keep @kotlinx.serialization.Serializable class com.example.mark2.** { *; }
