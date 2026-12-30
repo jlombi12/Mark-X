@@ -7,7 +7,7 @@
 ![100% Local Vault](https://img.shields.io/badge/Storage-100%25%20Local%20Vault-111111?style=flat-square)
 ![Release v1.1.1](https://img.shields.io/badge/Release-v1.1.1-D97706?style=flat-square)
 
-> **[Watch the 3-Minute Demo →](LINK_HERE)**
+> **[Watch the 3-Minute Demo →](https://www.loom.com/share/14413b563b6845fc89958b7f7d68b649)**
 
 ---
 
