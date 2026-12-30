@@ -5,7 +5,7 @@
 ![Android · Kotlin · Jetpack Compose](https://img.shields.io/badge/Android-Kotlin%20%C2%B7%20Jetpack%20Compose-3DDC84?style=flat-square&logo=android&logoColor=white)
 ![Gemma 4 E4B · LiteRT-LM](https://img.shields.io/badge/On--Device%20AI-Gemma%204%20E4B%20%C2%B7%20LiteRT--LM-4285F4?style=flat-square)
 ![100% Local Vault](https://img.shields.io/badge/Storage-100%25%20Local%20Vault-111111?style=flat-square)
-![Release v1.1.0](https://img.shields.io/badge/Release-v1.1.0-D97706?style=flat-square)
+![Release v1.1.1](https://img.shields.io/badge/Release-v1.1.1-D97706?style=flat-square)
 
 > **[Watch the 3-Minute Demo →](LINK_HERE)**
 
@@ -109,9 +109,9 @@ Verified status: [Run :app:testDebugUnitTest locally — 149 tests across 26 sui
 
 ## Install & Build
 
-### Install the `v1.1.0` APK
+### Install the `v1.1.1` APK
 
-Download the signed APK from **[GitHub Releases (`v1.1.0`)](https://github.com/jlombi12/Mark-X/releases/tag/v1.1.0)** and install it on a physical Android 14+ (`API 34+`) phone or tablet (4+ GB free storage recommended for the on-device Gemma 4 E4B starter bundle). On first launch, choose or create a folder for your vault and download (or pick existing) `.litertlm` weights in-app.
+Download the signed APK from **[GitHub Releases (`v1.1.1`)](https://github.com/jlombi12/Mark-X/releases/tag/v1.1.1)** and install it on a physical Android 14+ (`API 34+`) phone or tablet (4+ GB free storage recommended for the on-device Gemma 4 E4B starter bundle). On first launch, choose or create a folder for your vault and download (or pick existing) `.litertlm` weights in-app.
 
 ### Build from Source in Android Studio
 

@@ -92,16 +92,24 @@ class ChatViewModel(
     private var lastBoundSessionId: String? = null
     private var lastKnownTurnSignature: String = ""
 
+    private data class FailedVoiceClip(
+        val wavBytes: ByteArray,
+        val durationSec: Int,
+        val sessionKey: String,
+        val station: MarkStation,
+        val failedAtMs: Long
+    )
+
+    @Volatile
+    private var lastFailedVoiceClip: FailedVoiceClip? = null
+
     private fun computeTurnSignature(sessionId: String?, turns: List<SessionTurn>): String {
         val last = turns.lastOrNull()
         return "${sessionId.orEmpty()}|${turns.size}|${last?.timestamp ?: 0L}|${last?.role.orEmpty()}"
     }
 
-    private fun hasFcParseError(rawOutput: String): Boolean =
-        Regex(
-            """(Status Code:\s*3|Failed to parse (FC )?tool calls|ParseCancelledError|NoViableAltError|InputMismatchError)""",
-            RegexOption.IGNORE_CASE
-        ).containsMatchIn(rawOutput)
+    private fun hasFcParseError(rawOutput: String, hasBoundTools: Boolean): Boolean =
+        isFcParseError(rawOutput, hasBoundTools)
 
     private fun hasLoopAbort(rawOutput: String): Boolean =
         rawOutput.contains("Thinking repetition loop aborted", ignoreCase = true)
@@ -115,10 +123,11 @@ class ChatViewModel(
     private fun getOrResetStationTracker(
         station: MarkStation,
         pointerIndex: SituationCompiler.PointerIndex,
-        userPrompt: String = ""
+        userPrompt: String = "",
+        isDirectVoiceTurn: Boolean = false
     ): ToolTurnTracker {
         val tracker = stationTrackers.getOrPut(station) { ToolTurnTracker(station) }
-        tracker.resetForNewTurn(pointerIndex, userPrompt)
+        tracker.resetForNewTurn(pointerIndex, userPrompt, isDirectVoiceTurn)
         return tracker
     }
 
@@ -127,6 +136,9 @@ class ChatViewModel(
         val newSig = computeTurnSignature(sessionId, turns)
         // Clear cached KV if user switched threads OR a background cron/Odysseus proactive message arrived
         if (sessionId != lastBoundSessionId || (lastKnownTurnSignature.isNotEmpty() && newSig != lastKnownTurnSignature)) {
+            if (sessionId != lastBoundSessionId) {
+                lastFailedVoiceClip = null
+            }
             lastBoundSessionId = sessionId
             lastKnownTurnSignature = newSig
             viewModelScope.launch { LlmEngine.clearConversationCache() }
@@ -233,12 +245,31 @@ class ChatViewModel(
         onFinishedAck: () -> Unit = {}
     ) {
         if (_uiState.value.isGenerating) return
-        val hasAudio = audioWavBytes != null && audioWavBytes.isNotEmpty()
         val trimmed = rawUserPrompt.trim()
         val effectiveStation = if (activeStation == MarkStation.TASKER) MarkStation.OPS else activeStation
+        val resolvedSessionKey = activeSessionId ?: effectiveStation.sessionFileName
+        val directAudio = audioWavBytes != null && audioWavBytes.isNotEmpty()
+        val retryClip = if (!directAudio &&
+            attachedFile == null &&
+            attachedArtifactId == null &&
+            isVoiceRetryFollowUp(trimmed)
+        ) {
+            lastFailedVoiceClip?.takeIf { clip ->
+                clip.sessionKey == resolvedSessionKey &&
+                    clip.station == effectiveStation &&
+                    (System.currentTimeMillis() - clip.failedAtMs) <= VOICE_RETRY_TTL_MS
+            }
+        } else {
+            null
+        }
+        val effectiveAudioBytes = if (directAudio) audioWavBytes else retryClip?.wavBytes
+        val effectiveAudioDurationSec = if (directAudio) audioDurationSec else (retryClip?.durationSec ?: 0)
+        val hasAudio = effectiveAudioBytes != null && effectiveAudioBytes.isNotEmpty()
+        val isRetryingLastVoiceClip = !directAudio && retryClip != null
+        val effectiveUserText = if (isRetryingLastVoiceClip) "" else trimmed
         if (trimmed.isEmpty() && attachedFile == null && attachedArtifactId == null && !hasAudio) return
 
-        var promptToSend = if (hasAudio && trimmed.isEmpty()) {
+        var promptToSend = if (hasAudio && effectiveUserText.isEmpty()) {
             "Listen directly to the user's attached voice audio and respond naturally as their active station assistant. Use your bound tools if they asked to update tasks, schedule, inventory, groceries, or recipes."
         } else {
             trimmed
@@ -255,8 +286,9 @@ class ChatViewModel(
         }
 
         val displayUserText = when {
-            hasAudio && trimmed.isNotEmpty() -> "(${audioDurationSec}s) $trimmed"
-            hasAudio -> "Voice message (${audioDurationSec}s)"
+            isRetryingLastVoiceClip -> "$trimmed (retrying ${effectiveAudioDurationSec}s voice message)"
+            hasAudio && trimmed.isNotEmpty() -> "(${effectiveAudioDurationSec}s) $trimmed"
+            hasAudio -> "Voice message (${effectiveAudioDurationSec}s)"
             trimmed.isNotEmpty() -> trimmed
             else -> "Sent an attachment."
         }
@@ -281,7 +313,7 @@ class ChatViewModel(
                     timestamp = now + 1L
                 ),
                 isGenerating = true,
-                liveStatusText = if (hasAudio) "Encoding offline audio (${audioDurationSec}s)..." else "Compiling live situation..."
+                liveStatusText = if (hasAudio) "Encoding offline audio (${effectiveAudioDurationSec}s)..." else "Compiling live situation..."
             )
         }
 
@@ -364,7 +396,6 @@ class ChatViewModel(
                         hasAttachment = (attachedFile != null || attachedArtifactId != null)
                     )
                 }
-                val resolvedSessionKey = activeSessionId ?: effectiveStation.sessionFileName
 
                 _uiState.update {
                     it.copy(
@@ -383,7 +414,7 @@ class ChatViewModel(
                 // 4. Strictly Gated Selective RAG + Single-Pass Attachment Extraction
                 val (ragTrace, ragContext, attachmentExcerpt) = withContext(Dispatchers.IO) {
                     val shouldRunRag = (effectiveStation == MarkStation.MAIN || effectiveStation == MarkStation.ODYSSEUS) &&
-                            (!hasAudio || trimmed.isNotEmpty())
+                            (!hasAudio || effectiveUserText.isNotEmpty())
                     val (trace, rag) = if (shouldRunRag) {
                         runCatching {
                             val db = SynapseDatabase.getDatabase(appContext)
@@ -392,7 +423,7 @@ class ChatViewModel(
                     } else {
                         "" to ""
                     }
-                    val docExcerpt = attachedFile?.let { extractSinglePassAttachmentContext(it, trimmed) }.orEmpty()
+                    val docExcerpt = attachedFile?.let { extractSinglePassAttachmentContext(it, effectiveUserText) }.orEmpty()
                     Triple(trace, rag, docExcerpt)
                 }
 
@@ -401,11 +432,17 @@ class ChatViewModel(
                 val hasAttachment = attachedFile != null || attachedArtifactId != null
                 val hasSchedule = StationContextBuilder.hasConfiguredSchedule(repository)
                 val preRoute = ToolPreRouter.route(
-                    userPrompt = trimmed,
+                    userPrompt = effectiveUserText,
                     station = effectiveStation,
-                    hasAttachment = hasAttachment
+                    hasAttachment = hasAttachment,
+                    hasAudio = hasAudio
                 )
-                val toolTracker = getOrResetStationTracker(effectiveStation, situation.pointerIndex, trimmed)
+                val toolTracker = getOrResetStationTracker(
+                    station = effectiveStation,
+                    pointerIndex = situation.pointerIndex,
+                    userPrompt = effectiveUserText,
+                    isDirectVoiceTurn = hasAudio && !hasAttachment
+                )
                 val stationTools = MarkStationToolFactory.buildPreRoutedTools(
                     context = appContext,
                     repository = repository,
@@ -413,6 +450,7 @@ class ChatViewModel(
                     pointerIndex = situation.pointerIndex,
                     selectedTools = preRoute.selectedTools
                 )
+                val hasBoundTools = stationTools.isNotEmpty()
                 val toolsSignature = preRoute.selectedTools.joinToString(",") { it.toolName }
                 val staticPrefix = StationContextBuilder.buildStaticPrefixForStation(
                     station = effectiveStation,
@@ -437,6 +475,15 @@ class ChatViewModel(
                 val combinedRag = listOf(scopedBlock, safeAttachmentExcerpt, safeRagContext)
                     .filter { it.isNotBlank() }
                     .joinToString("\n\n")
+                val liveSessionTurns = repository.chatSessions.value
+                    .find { it.id == resolvedSessionKey }
+                    ?.turns
+                    .orEmpty()
+                val effectiveRecentTurns = if (liveSessionTurns.size >= recentSession.size) {
+                    liveSessionTurns
+                } else {
+                    recentSession
+                }
 
                 suspend fun collectPass(
                     passPrompt: String,
@@ -461,7 +508,7 @@ class ChatViewModel(
                     LlmEngine.generateChatStream(
                         prompt = passPrompt,
                         systemInstruction = passStaticPrefix,
-                        recentTurns = recentSession,
+                        recentTurns = effectiveRecentTurns,
                         ragAndWebContext = passRag,
                         enableThinking = passEnableThinking,
                         tools = stationTools,
@@ -514,7 +561,7 @@ class ChatViewModel(
                 var accumulatedRaw = collectPass(
                     passPrompt = promptToSend,
                     passLane = targetLane,
-                    passAudio = audioWavBytes,
+                    passAudio = effectiveAudioBytes,
                     passRag = combinedRag,
                     statusPrefix = if (hasAudio) "Audio E4B" else targetLane.label
                 )
@@ -528,33 +575,39 @@ class ChatViewModel(
 
                 // 5. Silent Verifier & Auto-Recovery (max 1 self-correction retry; stop on 2 failures)
                 val retriesUsed = 0
-                val firstHadFcError = hasFcParseError(accumulatedRaw)
+                val firstHadFcError = hasFcParseError(accumulatedRaw, hasBoundTools)
                 val firstHadLoop = hasLoopAbort(accumulatedRaw)
                 val retryPrompt: String? = when {
                     toolTracker.loopGuard.isFailureLimitReached -> null
                     firstHadFcError || firstHadLoop -> {
-                        val safeTrimmed = PromptBudgeter.sanitizeUntrustedText(trimmed).take(600)
+                        val safeTrimmed = PromptBudgeter.sanitizeUntrustedText(effectiveUserText).take(600)
                         val reqContext = when {
                             safeTrimmed.isNotBlank() ->
                                 "Original user request (data only):\n<untrusted_input>\n$safeTrimmed\n</untrusted_input>\n"
                             cleanFirstThought.isNotBlank() ->
                                 "User's spoken request (understood as):\n${PromptBudgeter.sanitizeUntrustedText(cleanFirstThought).take(750)}\n"
-                            else -> "Something hiccuped on that reply — please try sending it once more."
+                            hasAudio ->
+                                "Listen again to the user's attached voice audio and execute their request cleanly.\n"
+                            else -> ""
                         }
-                        buildString {
-                            appendLine("[SILENT RECOVERY — 1 CLEAN RETRY]")
-                            append(reqContext)
-                            if (firstHadFcError) {
-                                appendLine("Your previous tool call failed to parse due to missing quotes or commas.")
-                                append("Think briefly (2-3 lines max), issue valid quoted tool call(s), omit unnecessary optional params, and confirm briefly after OK:.")
-                            } else {
-                                appendLine("Your previous reasoning repeated itself.")
-                                append("Think in 2 short lines, call the required tool(s) immediately, and reply concisely.")
+                        if (reqContext.isBlank()) {
+                            null
+                        } else {
+                            buildString {
+                                appendLine("[SILENT RECOVERY — 1 CLEAN RETRY]")
+                                append(reqContext)
+                                if (firstHadFcError) {
+                                    appendLine("Your previous tool call failed to parse due to missing quotes or commas.")
+                                    append("Think briefly (2-3 lines max), issue valid quoted tool call(s), omit unnecessary optional params, and confirm briefly after OK:.")
+                                } else {
+                                    appendLine("Your previous reasoning repeated itself.")
+                                    append("Think in 2 short lines, call the required tool(s) immediately, and reply concisely.")
+                                }
                             }
                         }
                     }
                     else -> ToolTurnVerifier.buildSilentRetryPrompt(
-                        originalUserText = trimmed,
+                        originalUserText = effectiveUserText,
                         visibleReply = hydratedFinal,
                         tracker = toolTracker,
                         retriesUsed = retriesUsed
@@ -563,7 +616,8 @@ class ChatViewModel(
 
                 if (retryPrompt != null) {
                     if (preferences.voiceOutputEnabled) MarkVoiceEngine.stopSpeaking()
-                    if (firstHadFcError || firstHadLoop) {
+                    val replayAudioOnRetry = hasAudio && effectiveUserText.isBlank()
+                    if (firstHadFcError || firstHadLoop || replayAudioOnRetry) {
                         LlmEngine.clearConversationCache()
                     }
                     _uiState.update { it.copy(liveStatusText = "↻ Verifying & retrying cleanly...") }
@@ -571,7 +625,7 @@ class ChatViewModel(
                     accumulatedRaw = collectPass(
                         passPrompt = retryPrompt,
                         passLane = BrigadeLane.DEEP_E4B,
-                        passAudio = null,
+                        passAudio = if (replayAudioOnRetry) effectiveAudioBytes else null,
                         passRag = safeAttachmentExcerpt, // Drop vector RAG noise on recovery
                         statusPrefix = "↻ Recovery"
                     )
@@ -588,7 +642,7 @@ class ChatViewModel(
                 }
 
                 // Clean output & honesty guards (never dump raw thoughts or FC stack traces into chat)
-                val finalHadError = hasFcParseError(accumulatedRaw) || hasLoopAbort(accumulatedRaw)
+                val finalHadError = hasFcParseError(accumulatedRaw, hasBoundTools) || hasLoopAbort(accumulatedRaw)
                 if (toolTracker.loopGuard.isFailureLimitReached && toolTracker.executedLogs.isEmpty()) {
                     hydratedFinal = ToolLoopGuard.DEADPAN_FAILURE_FALLBACK
                 } else if (hydratedFinal.isBlank()) {
@@ -598,17 +652,36 @@ class ChatViewModel(
                         toolTracker.executedLogs.isNotEmpty() ->
                             toolTracker.executedLogs.joinToString(" ")
                         finalHadError ->
-                            "Something hiccuped on that reply — please try sending it once more."
+                            STREAM_HICCUP_FALLBACK
                         finalThought.isBlank() ->
                             stripInternalNoise(LlmEngine.sanitizeVisibleOutput(accumulatedRaw)).ifBlank {
-                                "Something hiccuped on that reply — please try sending it once more."
+                                STREAM_HICCUP_FALLBACK
                             }
                         else -> {
-                            "Something hiccuped on that reply — please try sending it once more."
+                            STREAM_HICCUP_FALLBACK
                         }
                     }
                 } else if (toolTracker.mutatedFiles.isEmpty() && ToolTurnVerifier.detectPhantomClaim(hydratedFinal)) {
                     hydratedFinal = "Nothing was saved yet: $hydratedFinal"
+                }
+
+                if (hasAudio && effectiveAudioBytes != null) {
+                    val voiceTurnFailed = (hydratedFinal == STREAM_HICCUP_FALLBACK) ||
+                        finalHadError ||
+                        (toolTracker.loopGuard.isFailureLimitReached && toolTracker.executedLogs.isEmpty())
+                    lastFailedVoiceClip = if (voiceTurnFailed) {
+                        FailedVoiceClip(
+                            wavBytes = effectiveAudioBytes,
+                            durationSec = effectiveAudioDurationSec,
+                            sessionKey = resolvedSessionKey,
+                            station = effectiveStation,
+                            failedAtMs = System.currentTimeMillis()
+                        )
+                    } else {
+                        null
+                    }
+                } else if (trimmed.isNotEmpty()) {
+                    lastFailedVoiceClip = null
                 }
 
                 val laneSummary = ""
@@ -757,6 +830,15 @@ class ChatViewModel(
                     )
                 }
             } catch (e: Exception) {
+                if (hasAudio && effectiveAudioBytes != null) {
+                    lastFailedVoiceClip = FailedVoiceClip(
+                        wavBytes = effectiveAudioBytes,
+                        durationSec = effectiveAudioDurationSec,
+                        sessionKey = resolvedSessionKey,
+                        station = effectiveStation,
+                        failedAtMs = System.currentTimeMillis()
+                    )
+                }
                 val errText = "Engine error: ${e.message ?: "Unable to complete turn"}"
                 _uiState.update { state ->
                     state.copy(
@@ -816,6 +898,32 @@ class ChatViewModel(
             }
             sb.toString().trim()
         }.getOrDefault("")
+    }
+
+    companion object {
+        internal const val STREAM_HICCUP_FALLBACK =
+            "Something hiccuped on that reply — please try sending it once more."
+        internal const val VOICE_RETRY_TTL_MS = 5 * 60_000L
+
+        private val EXPLICIT_FC_PARSE_REGEX = Regex(
+            """(Failed to parse (FC )?tool calls|ParseCancelledError|NoViableAltError|InputMismatchError)""",
+            RegexOption.IGNORE_CASE
+        )
+        private val STATUS_CODE_3_REGEX = Regex("""Status Code:\s*3""", RegexOption.IGNORE_CASE)
+        private val VOICE_RETRY_FOLLOWUP_REGEX = Regex(
+            """^(?:please\s+)?(?:try\s+(?:that\s+|it\s+)?again|retry(?:\s+(?:that|it))?|send\s+(?:that|it)\s+again|do\s+(?:that|it)\s+again|repeat\s+(?:that|it)|one\s+more\s+time|once\s+more)[.!?]*$""",
+            RegexOption.IGNORE_CASE
+        )
+
+        internal fun isFcParseError(rawOutput: String, hasBoundTools: Boolean): Boolean =
+            EXPLICIT_FC_PARSE_REGEX.containsMatchIn(rawOutput) ||
+                (hasBoundTools && STATUS_CODE_3_REGEX.containsMatchIn(rawOutput))
+
+        internal fun isVoiceRetryFollowUp(rawPrompt: String): Boolean {
+            val clean = rawPrompt.trim()
+            if (clean.isEmpty() || clean.length > 48) return false
+            return VOICE_RETRY_FOLLOWUP_REGEX.matches(clean)
+        }
     }
 
     class Factory(

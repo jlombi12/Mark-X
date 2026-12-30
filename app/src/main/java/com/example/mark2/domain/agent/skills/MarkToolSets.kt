@@ -143,10 +143,13 @@ class ToolTurnTracker(val station: MarkStation) {
     var pointerIndex: SituationCompiler.PointerIndex = SituationCompiler.PointerIndex()
     @Volatile
     var activeUserPrompt: String = ""
+    @Volatile
+    var isDirectVoiceTurn: Boolean = false
 
     fun resetForNewTurn(
         newPointerIndex: SituationCompiler.PointerIndex,
-        userPrompt: String = ""
+        userPrompt: String = "",
+        isDirectVoiceTurn: Boolean = false
     ) {
         synchronized(_logs) { _logs.clear() }
         synchronized(_mutatedFiles) { _mutatedFiles.clear() }
@@ -159,6 +162,7 @@ class ToolTurnTracker(val station: MarkStation) {
         researchTopicToLaunch = null
         pointerIndex = newPointerIndex
         activeUserPrompt = userPrompt.trim()
+        this.isDirectVoiceTurn = isDirectVoiceTurn
     }
 
     val executedLogs: List<String> get() = synchronized(_logs) { _logs.toList() }
@@ -383,6 +387,14 @@ object ToolTurnVerifier {
         """\b(updated|added|scheduled|booked|moved|rescheduled|rebalanced|deleted|removed|cleared|set|saved|staged|logged)\s+(your|the|it|that|this)\b""",
         RegexOption.IGNORE_CASE
     )
+    private val barePastMutationClaimRegex = Regex(
+        """^(?:done[\s,!—–-]+|all\s+set[\s,!—–-]+|got\s+it[\s,!—–-]+)?(updated|added|scheduled|booked|created|moved|rescheduled|rebalanced|deleted|removed|cleared|set|saved|staged|marked|logged|checked\s+off|pinned)\s+\S+(?:\s+\S+){0,8}\s+(?:to|into|in|on|onto|from|for|off)\s+(?:your|the|my)?\s*\w+""",
+        RegexOption.IGNORE_CASE
+    )
+    private val progressiveMutationClaimRegex = Regex(
+        """(?:^|\b(?:i['’]m|i\s+am|now|currently|on\s+it[\s,—–-]+|got\s+it[\s,—–-]+|sure[\s,—–-]+))\s*(?:now\s+)?(adding|updating|scheduling|booking|creating|moving|rescheduling|rebalancing|deleting|removing|clearing|setting|saving|staging|marking|logging|checking\s+off|pinning|putting)\b(?:\s+\S+){0,8}\s+(?:to|into|in|on|onto|from|for|off)\s+(?:your|the|my)?\s*\w+|\b(i['’]m|i\s+am)\s+(adding|updating|scheduling|booking|creating|moving|rescheduling|rebalancing|deleting|removing|clearing|setting|saving|staging|marking|logging|checking\s+off|pinning)\b|(?:^|\b(?:now|currently)\s+)(adding|updating|scheduling|booking|creating|moving|rescheduling|rebalancing|deleting|removing|clearing|setting|saving|staging|marking|logging|checking\s+off|pinning)\s+(?:your|the|it|that|this)\b|\b(adding|updating|scheduling|booking|creating|moving|rescheduling|rebalancing|deleting|removing|clearing|setting|saving|staging|marking|logging|checking\s+off|pinning)\b[^.!?]{0,60}\bnow\b""",
+        RegexOption.IGNORE_CASE
+    )
     private val directDestructiveIntentRegex = Regex(
         """\b(delete|remove|cancel|clear|wipe|erase|drop|trash|purge|get rid of|forget|unpin)\b""",
         RegexOption.IGNORE_CASE
@@ -411,7 +423,9 @@ object ToolTurnVerifier {
         return sentences.any { sentence ->
             if (negationOrOfferRegex.containsMatchIn(sentence)) return@any false
             firstPersonMutationClaimRegex.containsMatchIn(sentence) ||
-                directMutationClaimRegex.containsMatchIn(sentence)
+                directMutationClaimRegex.containsMatchIn(sentence) ||
+                barePastMutationClaimRegex.containsMatchIn(sentence) ||
+                progressiveMutationClaimRegex.containsMatchIn(sentence)
         }
     }
 

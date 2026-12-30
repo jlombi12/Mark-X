@@ -183,8 +183,9 @@ object ToolPreRouter {
     )
 
     private val defaultMainTools = listOf(
-        ToolId.DISPATCH_TICKET,
         ToolId.MANAGE_TASK,
+        ToolId.UPDATE_GROCERY_LIST,
+        ToolId.MANAGE_CALENDAR,
         ToolId.SET_QUICK_REMINDER,
         ToolId.SAVE_NOTE,
         ToolId.SEARCH_VAULT
@@ -223,10 +224,11 @@ object ToolPreRouter {
     fun route(
         userPrompt: String,
         station: MarkStation,
-        hasAttachment: Boolean = false
+        hasAttachment: Boolean = false,
+        hasAudio: Boolean = false
     ): PreRouteDecision {
         val effectiveStation = if (station == MarkStation.TASKER) MarkStation.OPS else station
-        if (!hasAttachment && isPurelyCasualChat(userPrompt)) {
+        if (!hasAttachment && !hasAudio && isPurelyCasualChat(userPrompt)) {
             return PreRouteDecision(
                 isCasualChat = true,
                 selectedTools = emptyList(),
@@ -251,9 +253,11 @@ object ToolPreRouter {
         if (effectiveStation != MarkStation.MAIN) {
             val chosen = LinkedHashSet<ToolId>()
             positive.take(MAX_ROUTED_TOOLS).forEach { chosen.add(it.first) }
-            // Keep tool count strictly inside 3..6
+            // Keep tool count strictly inside 3..6; for captionless voice on a specialist station,
+            // bind all station tools (4..6) so none (e.g. UPDATE_GROCERY_LIST) are silently omitted.
+            val targetFloor = if (hasAudio && positive.isEmpty()) MAX_ROUTED_TOOLS else MIN_ROUTED_TOOLS
             for ((toolId, _) in scored) {
-                if (chosen.size >= MIN_ROUTED_TOOLS) break
+                if (chosen.size >= targetFloor) break
                 chosen.add(toolId)
             }
             val finalList = chosen.take(MAX_ROUTED_TOOLS)
@@ -261,22 +265,30 @@ object ToolPreRouter {
                 isCasualChat = false,
                 selectedTools = finalList,
                 matchedDomains = listOf(effectiveStation),
-                reason = if (positive.isNotEmpty()) "station_intent" else "station_default"
+                reason = when {
+                    positive.isNotEmpty() -> "station_intent"
+                    hasAudio -> "station_voice_default"
+                    else -> "station_default"
+                }
             )
         }
 
         // On MAIN, pick the 3–6 highest-scoring direct specialist tools across matched domains
         if (positive.isEmpty()) {
-            val fallback = if (hasAttachment) {
-                listOf(ToolId.SAVE_NOTE, ToolId.SEARCH_VAULT, ToolId.MANAGE_TASK)
-            } else {
-                defaultMainTools
+            val fallback = when {
+                hasAudio -> defaultMainTools
+                hasAttachment -> listOf(ToolId.SAVE_NOTE, ToolId.SEARCH_VAULT, ToolId.MANAGE_TASK)
+                else -> defaultMainTools
             }
             return PreRouteDecision(
                 isCasualChat = false,
                 selectedTools = fallback,
                 matchedDomains = fallback.map { it.domain }.distinct(),
-                reason = if (hasAttachment) "attachment_default" else "general_default"
+                reason = when {
+                    hasAudio -> "voice_default"
+                    hasAttachment -> "attachment_default"
+                    else -> "general_default"
+                }
             )
         }
 

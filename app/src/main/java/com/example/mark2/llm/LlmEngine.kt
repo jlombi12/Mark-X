@@ -217,6 +217,23 @@ object LlmEngine {
     private const val MAX_WARM_TOKENS = 2400
     private const val THINKING_TOKEN_BUDGET = -1
     private const val ENGINE_INIT_TIMEOUT_MS = 60_000L
+    private const val AUDIO_WAV_HEADER_BYTES = 44
+    private const val AUDIO_PCM_BYTES_PER_SEC = 32_000L // 16kHz * 16-bit * mono
+    private const val AUDIO_TOKENS_PER_SEC = 25
+
+    internal fun estimateAudioTokensFromWav(wavBytes: ByteArray?): Int {
+        if (wavBytes == null || wavBytes.isEmpty()) return 0
+        val pcmBytes = (wavBytes.size - AUDIO_WAV_HEADER_BYTES).coerceAtLeast(0).toLong()
+        if (pcmBytes <= 0L) return 0
+        val estimated = ((pcmBytes * AUDIO_TOKENS_PER_SEC) + (AUDIO_PCM_BYTES_PER_SEC - 1L)) / AUDIO_PCM_BYTES_PER_SEC
+        return estimated.toInt().coerceAtLeast(1)
+    }
+
+    internal fun shouldEvictWarmPoolForTokens(
+        poolEstimatedTokens: Int,
+        incomingAudioTokens: Int,
+        maxWarmTokens: Int = MAX_WARM_TOKENS
+    ): Boolean = (poolEstimatedTokens + incomingAudioTokens.coerceAtLeast(0)) >= maxWarmTokens
 
     private class RepetitionLoopAbort : CancellationException("Thinking repetition loop aborted")
 
@@ -1883,6 +1900,8 @@ object LlmEngine {
                         tier = contextTier
                     )
 
+                    val audioTokensEstimate = if (hasAudio) estimateAudioTokensFromWav(audioWavBytes) else 0
+
                     val canPool = !sessionKey.isNullOrBlank() && station != null
                     val existingPool = activePool
                     val kvMissReason = when {
@@ -1895,10 +1914,11 @@ object LlmEngine {
                         existingPool.usedFastEngine != useFastHardware -> "engine_mismatch"
                         existingPool.toolsSignature != toolsSignature -> "tools_mismatch"
                         existingPool.turnCount >= MAX_WARM_TURNS -> "turn_cap(${existingPool.turnCount})"
-                        existingPool.estimatedTokens >= MAX_WARM_TOKENS -> "token_cap(${existingPool.estimatedTokens})"
+                        shouldEvictWarmPoolForTokens(existingPool.estimatedTokens, audioTokensEstimate) ->
+                            "token_cap(${existingPool.estimatedTokens}+audio:$audioTokensEstimate)"
                         else -> ""
                     }
-                    val isWarmHit = kvMissReason.isEmpty()
+                    var usedWarmPool = kvMissReason.isEmpty()
 
                     val trimmedLiveCtx = liveContextBlock.trim()
                     val liveCtxHash = trimmedLiveCtx.hashCode()
@@ -1906,13 +1926,43 @@ object LlmEngine {
                     val requestStartMs = System.currentTimeMillis()
                     var firstTokenMs = 0L
                     var emittedChunks = 0
-                    var inputTokensEstimate = budgeted.estimatedInputTokens
+                    var inputTokensEstimate = budgeted.estimatedInputTokens + audioTokensEstimate
+
+                    fun createFreshPooledConversation(resetReason: String): Pair<Conversation, String> {
+                        closePooledConversationLocked(resetReason)
+                        val convConfig = ConversationConfig(
+                            systemInstruction = Contents.of(budgeted.systemPrefix),
+                            tools = tools,
+                            thinkingConfig = ThinkingConfig(
+                                enableThinking = effectiveThinking,
+                                thinkingTokenBudget = if (effectiveThinking) THINKING_TOKEN_BUDGET else 0
+                            ),
+                            samplerConfig = samplerForMode(effectiveThinking)
+                        )
+                        val freshConversation = engine.createConversation(convConfig)
+                        val freshEstimate = budgeted.estimatedInputTokens + audioTokensEstimate
+                        if (canPool && sessionKey != null && station != null) {
+                            activePool = PooledConversation(
+                                sessionKey = sessionKey,
+                                station = station,
+                                lane = lane,
+                                enableThinking = effectiveThinking,
+                                usedFastEngine = useFastHardware,
+                                conversation = freshConversation,
+                                toolsSignature = toolsSignature,
+                                turnCount = 0,
+                                estimatedTokens = freshEstimate,
+                                lastLiveContextHash = liveCtxHash
+                            )
+                        }
+                        return freshConversation to budgeted.dynamicTail
+                    }
 
                     try {
-                        val activeConversation: Conversation
-                        val payloadToSend: String
+                        var activeConversation: Conversation
+                        var payloadToSend: String
 
-                        if (isWarmHit && existingPool != null) {
+                        if (usedWarmPool && existingPool != null) {
                             activeConversation = existingPool.conversation
                             val liveCtxChanged = trimmedLiveCtx.isNotBlank() && liveCtxHash != existingPool.lastLiveContextHash
                             val safeRag = PromptBudgeter.sanitizeUntrustedText(ragAndWebContext)
@@ -1930,89 +1980,89 @@ object LlmEngine {
                                 append("User: ${safePrompt.take(2400)}")
                             }
                             if (liveCtxChanged) existingPool.lastLiveContextHash = liveCtxHash
-                            inputTokensEstimate = (payloadToSend.length / 4).coerceAtLeast(1)
+                            inputTokensEstimate = (payloadToSend.length / 4).coerceAtLeast(1) + audioTokensEstimate
                         } else {
-                            closePooledConversationLocked("session_reset:$kvMissReason")
-                            val convConfig = ConversationConfig(
-                                systemInstruction = Contents.of(budgeted.systemPrefix),
-                                tools = tools,
-                                thinkingConfig = ThinkingConfig(
-                                    enableThinking = effectiveThinking,
-                                    thinkingTokenBudget = if (effectiveThinking) THINKING_TOKEN_BUDGET else 0
-                                ),
-                                samplerConfig = samplerForMode(effectiveThinking)
-                            )
-                            activeConversation = engine.createConversation(convConfig)
-                            payloadToSend = budgeted.dynamicTail
-                            if (canPool && sessionKey != null && station != null) {
-                                activePool = PooledConversation(
-                                    sessionKey = sessionKey,
-                                    station = station,
-                                    lane = lane,
-                                    enableThinking = effectiveThinking,
-                                    usedFastEngine = useFastHardware,
-                                    conversation = activeConversation,
-                                    toolsSignature = toolsSignature,
-                                    turnCount = 0,
-                                    estimatedTokens = budgeted.estimatedInputTokens,
-                                    lastLiveContextHash = liveCtxHash
-                                )
-                            }
+                            val (freshConv, freshPayload) = createFreshPooledConversation("session_reset:$kvMissReason")
+                            activeConversation = freshConv
+                            payloadToSend = freshPayload
+                            inputTokensEstimate = budgeted.estimatedInputTokens + audioTokensEstimate
                         }
 
                         var openedThought = false
                         var closedThought = false
                         val thoughtBuffer = StringBuilder()
                         var loopAborted = false
+                        var retriedWarmAudio = false
 
-                        val messageStream = if (hasAudio) {
-                            val audioContents = Contents.of(
-                                Content.AudioBytes(audioWavBytes!!),
-                                Content.Text(payloadToSend)
-                            )
-                            activeConversation.sendMessageAsync(audioContents)
-                        } else {
-                            activeConversation.sendMessageAsync(payloadToSend)
-                        }
+                        while (true) {
+                            val messageStream = if (hasAudio) {
+                                val audioContents = Contents.of(
+                                    Content.AudioBytes(audioWavBytes!!),
+                                    Content.Text(payloadToSend)
+                                )
+                                activeConversation.sendMessageAsync(audioContents)
+                            } else {
+                                activeConversation.sendMessageAsync(payloadToSend)
+                            }
 
-                        try {
-                            messageStream.collect { chunk ->
-                                val thoughtChunk = chunk.channels["thought"].orEmpty()
-                                val visibleChunk = chunk.toString()
+                            try {
+                                messageStream.collect { chunk ->
+                                    val thoughtChunk = chunk.channels["thought"].orEmpty()
+                                    val visibleChunk = chunk.toString()
 
-                                if (thoughtChunk.isNotEmpty()) {
-                                    if (!openedThought) {
-                                        send("<think>\n")
-                                        openedThought = true
+                                    if (thoughtChunk.isNotEmpty()) {
+                                        if (!openedThought) {
+                                            send("<think>\n")
+                                            openedThought = true
+                                        }
+                                        if (firstTokenMs == 0L) firstTokenMs = System.currentTimeMillis()
+                                        emittedChunks++
+                                        thoughtBuffer.append(thoughtChunk)
+                                        send(thoughtChunk)
+
+                                        if (thoughtBuffer.length >= 220 && detectThinkingLoop(thoughtBuffer.toString())) {
+                                            loopAborted = true
+                                            throw RepetitionLoopAbort()
+                                        }
                                     }
-                                    if (firstTokenMs == 0L) firstTokenMs = System.currentTimeMillis()
-                                    emittedChunks++
-                                    thoughtBuffer.append(thoughtChunk)
-                                    send(thoughtChunk)
-
-                                    if (thoughtBuffer.length >= 220 && detectThinkingLoop(thoughtBuffer.toString())) {
-                                        loopAborted = true
-                                        throw RepetitionLoopAbort()
+                                    if (visibleChunk.isNotEmpty()) {
+                                        if (openedThought && !closedThought) {
+                                            send("\n</think>\n")
+                                            closedThought = true
+                                        }
+                                        if (firstTokenMs == 0L) firstTokenMs = System.currentTimeMillis()
+                                        emittedChunks++
+                                        send(visibleChunk)
                                     }
                                 }
-                                if (visibleChunk.isNotEmpty()) {
-                                    if (openedThought && !closedThought) {
-                                        send("\n</think>\n")
-                                        closedThought = true
-                                    }
-                                    if (firstTokenMs == 0L) firstTokenMs = System.currentTimeMillis()
-                                    emittedChunks++
-                                    send(visibleChunk)
+                                break
+                            } catch (_: RepetitionLoopAbort) {
+                                loopAborted = true
+                                closePooledConversationLocked("loop_abort")
+                                if (openedThought && !closedThought) {
+                                    send("\n</think>\n")
+                                    closedThought = true
                                 }
+                                send("\n[Stream interrupted: Thinking repetition loop aborted]")
+                                break
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (e: Exception) {
+                                if (hasAudio && usedWarmPool && !retriedWarmAudio && emittedChunks == 0) {
+                                    retriedWarmAudio = true
+                                    usedWarmPool = false
+                                    Log.w(
+                                        TAG,
+                                        "Warm-pooled audio turn failed before first token (${e.message}); retrying once on fresh Conversation"
+                                    )
+                                    val (freshConv, freshPayload) = createFreshPooledConversation("audio_warm_retry")
+                                    activeConversation = freshConv
+                                    payloadToSend = freshPayload
+                                    inputTokensEstimate = budgeted.estimatedInputTokens + audioTokensEstimate
+                                    continue
+                                }
+                                throw e
                             }
-                        } catch (_: RepetitionLoopAbort) {
-                            loopAborted = true
-                            closePooledConversationLocked("loop_abort")
-                            if (openedThought && !closedThought) {
-                                send("\n</think>\n")
-                                closedThought = true
-                            }
-                            send("\n[Stream interrupted: Thinking repetition loop aborted]")
                         }
 
                         if (openedThought && !closedThought) {
@@ -2023,8 +2073,8 @@ object LlmEngine {
                             if (canPool) {
                                 activePool?.let { pool ->
                                     pool.turnCount += 1
-                                    // Turn 1 already seeded estimatedTokens with budgeted.estimatedInputTokens
-                                    pool.estimatedTokens += if (isWarmHit) {
+                                    // Fresh conversations already seeded estimatedTokens with inputTokensEstimate
+                                    pool.estimatedTokens += if (usedWarmPool) {
                                         inputTokensEstimate + emittedChunks
                                     } else {
                                         emittedChunks
@@ -2063,7 +2113,7 @@ object LlmEngine {
                             initDurationMs = lastInitDurationMs,
                             batteryTempC = tempC,
                             laneUsed = laneDisplay,
-                            kvCacheHit = isWarmHit,
+                            kvCacheHit = usedWarmPool,
                             kvMissReason = kvMissReason
                         )
                     }

@@ -5641,9 +5641,44 @@ class VaultRepository internal constructor(
         )
     }
 
-    fun createVaultList(title: String, initialGroups: List<String> = emptyList()): File? {
+    data class VaultListOpenResult(
+        val file: File,
+        val alreadyExisted: Boolean,
+        val displayTitle: String
+    )
+
+    internal fun isCanonicalGroceryListAlias(title: String): Boolean {
+        val normalized = title.trim()
+            .lowercase(Locale.US)
+            .replace(Regex("""[_-]+"""), " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+        return normalized in CANONICAL_GROCERY_LIST_ALIASES
+    }
+
+    fun createOrOpenVaultList(title: String, initialGroups: List<String> = emptyList()): VaultListOpenResult? {
         val cleanTitle = title.trim()
         if (cleanTitle.isEmpty()) return null
+
+        if (isCanonicalGroceryListAlias(cleanTitle)) {
+            val target = MarkConfig.GROCERY_FILE
+            val alreadyExisted = target.exists()
+            if (!alreadyExisted) {
+                val content = VaultMarkdownListCodec.createNewListMarkdown(
+                    title = "Grocery List",
+                    initialGroups = initialGroups
+                )
+                VaultFileStore.atomicWriteText(target, content, allowShrinkToEmpty = true)
+                recordFileMutation(target.name)
+            }
+            reloadGroceries()
+            return VaultListOpenResult(
+                file = target,
+                alreadyExisted = alreadyExisted,
+                displayTitle = "Grocery List"
+            )
+        }
+
         val slug = cleanTitle
             .replace(Regex("""[\\/:*?"<>|]+"""), "")
             .trim()
@@ -5651,16 +5686,24 @@ class VaultRepository internal constructor(
             .take(48)
             .ifBlank { "List_${System.currentTimeMillis()}" }
         val target = VaultFileStore.resolveWithinRoot(MarkConfig.VAULT_ROOT, "$slug.md") ?: return null
-        val content = VaultMarkdownListCodec.createNewListMarkdown(
-            title = cleanTitle,
-            initialGroups = initialGroups
-        )
-        if (!target.exists()) {
+        val alreadyExisted = target.exists()
+        if (!alreadyExisted) {
+            val content = VaultMarkdownListCodec.createNewListMarkdown(
+                title = cleanTitle,
+                initialGroups = initialGroups
+            )
             VaultFileStore.atomicWriteText(target, content, allowShrinkToEmpty = true)
             recordFileMutation(target.name)
         }
-        return target
+        return VaultListOpenResult(
+            file = target,
+            alreadyExisted = alreadyExisted,
+            displayTitle = cleanTitle
+        )
     }
+
+    fun createVaultList(title: String, initialGroups: List<String> = emptyList()): File? =
+        createOrOpenVaultList(title, initialGroups)?.file
 
     private fun syncAfterChecklistFileEdit(file: File) {
         val targetCanonical = runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
@@ -6108,6 +6151,13 @@ class VaultRepository internal constructor(
     }
 
     companion object {
+        private val CANONICAL_GROCERY_LIST_ALIASES = setOf(
+            "groceries",
+            "grocery",
+            "grocery list",
+            "my groceries"
+        )
+
         @Volatile
         private var INSTANCE: VaultRepository? = null
 

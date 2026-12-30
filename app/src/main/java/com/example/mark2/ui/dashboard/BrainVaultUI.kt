@@ -488,12 +488,17 @@ fun BrainVaultUI(
         CreateVaultListDialog(
             onDismiss = { showNewListDialog = false },
             onConfirm = { listTitle, groups ->
-                val created = repository.createVaultList(listTitle, groups)
-                if (created != null) {
+                val result = repository.createOrOpenVaultList(listTitle, groups)
+                if (result != null) {
                     selectedTab = "Lists"
-                    expandedListPath = created.absolutePath
+                    expandedListPath = result.file.absolutePath
                     libraryRefreshNonce++
-                    Toast.makeText(context, "Created list: $listTitle", Toast.LENGTH_SHORT).show()
+                    val toastText = if (result.alreadyExisted) {
+                        "Already exists — opening ${result.displayTitle}"
+                    } else {
+                        "Created list: ${result.displayTitle}"
+                    }
+                    Toast.makeText(context, toastText, Toast.LENGTH_SHORT).show()
                 }
                 showNewListDialog = false
             }
