@@ -85,7 +85,7 @@ Mark treats everything outside the user's direct command — pasted text, shared
 
 ## Testing & Verification
 
-The repository includes **26 JVM unit test suites (149 `@Test` cases)** in [`app/src/test/java/com/example/mark2/`](app/src/test/java/com/example/mark2/), **5 Android Journeys** in [`app/src/journeysTest/`](app/src/journeysTest/), and an on-device sandboxed evaluation harness ([`MarkEvalHarness.kt`](app/src/main/java/com/example/mark2/domain/MarkEvalHarness.kt)).
+The repository includes **26 JVM unit test suites (149 `@Test` cases)** in [`app/src/test/java/com/example/mark2/`](app/src/test/java/com/example/mark2/), **5 Android Journeys** in [`app/src/journeysTest/`](app/src/journeysTest/), and a **114-case on-device evaluation harness** ([`MarkEvalHarness.kt`](app/src/main/java/com/example/mark2/domain/MarkEvalHarness.kt)) combining **91 sandboxed deterministic checks** with **23 live Gemma 4 E4B probes**.
 
 - **Security & Privacy Regression Suites:** `FinalSecurityAuditHardeningTest.kt`, `SecurityHardeningTest.kt`, `ManifestPrivacyTest.kt`
 - **Deterministic Time, Quiet Hours & Off-Day Planning (injectable `java.time.Clock`):** `Pass8ChiefOfStaffAndClockTest.kt`, `Pass9PlacesGeofenceVoiceAndOnboardingTest.kt`, `MonthCalendarTest.kt`
@@ -97,13 +97,16 @@ The repository includes **26 JVM unit test suites (149 `@Test` cases)** in [`app
   - `onboarding_walkthrough.journey.xml` — Non-mutating Replay Intro preview walkthrough
   - `quick_note_capture.journey.xml` — Unified Brain Dump capture, Undo receipt, and Library search
   - `smoke_workspaces.journey.xml` — 3-tab shell, optional add-on packs inside Library, and Ask Mark memory sheet
+- **On-Device Eval Harness (`MarkEvalHarness.kt` — `Quick (95)` / `Full 114-Case` in Settings → Developer & Diagnostics):**
+  - **Deterministic grading (zero LLM-as-judge):** All 114 cases evaluate via strict Kotlin assertions (`boolean` checks, regex, `kvCacheHit`, and dry-run captured tool calls), writing a JSONL + Markdown scorecard to `.artifacts/` without mutating user notes
+  - **91 Sandboxed Checks** *(isolated temp `cacheDir` sandbox)* — Sous Chef recipe/pantry parsing (20), SituationCompiler/ResponseHydrator/Tier-0 routing (20), PromptBudgeter/tag-sanitization/VaultFileStore/ModelIntegrityVerifier guardrails (20), and Safety/Grounding/Undo/week-rollover/reminder contracts (31)
+  - **23 Live Gemma 4 E4B Probes** *(via `DryRunCoSToolSet`, logging cold vs. warm KV-cache TTFT, tok/s, and device thermal temp)* — KV-cache hit & shift-override grounding (4), real-world failure, phantom-mutation, offline-honesty, zero-tag-leakage & sentinel traps (16), and Chief-of-Staff multi-intent splitting, Blackboard synthesis & temporal classification (3)
 
 Run the full JVM suite in Android Studio (or via Gradle) to verify locally:
 
 ```text
 Task: :app:testDebugUnitTest
 Verified status: [Run :app:testDebugUnitTest locally — 149 tests across 26 suites]
-```
 
 ---
 
