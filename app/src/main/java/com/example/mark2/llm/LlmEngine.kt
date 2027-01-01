@@ -484,17 +484,19 @@ object LlmEngine {
             try {
                 writeInitPendingSentinel(sentinelDir, modelIdentifier)
                 engine.initialize()
-                deleteInitPendingSentinel(sentinelDir, modelIdentifier)
                 engine
             } catch (t: Throwable) {
                 runCatching { engine.close() }
                 throw t
+            } finally {
+                deleteInitPendingSentinel(sentinelDir, modelIdentifier)
             }
         }
         return try {
             future.get(timeoutMs, TimeUnit.MILLISECONDS)
         } catch (te: TimeoutException) {
             future.cancel(true)
+            deleteInitPendingSentinel(sentinelDir, modelIdentifier)
             throw te
         } catch (ee: ExecutionException) {
             throw (ee.cause ?: ee)
@@ -742,7 +744,8 @@ object LlmEngine {
     suspend fun warmUpIfIdle(
         context: Context,
         chatModelName: String = MarkConfig.DEFAULT_CHAT_MODEL,
-        embedModelName: String = _activeEmbedModelName.value
+        embedModelName: String = _activeEmbedModelName.value,
+        allowInteractiveOverride: Boolean = false
     ): Boolean {
         if (isChatModelLoaded) {
             _engineState.value = ModelEngineState.READY
@@ -762,7 +765,7 @@ object LlmEngine {
             return false
         }
         if (!priorityCoordinator.isIdle()) return false
-        if (RuntimeHygieneMonitor.shouldDeferNonInteractive() || RuntimeHygieneMonitor.shouldPauseBackgroundJobs()) {
+        if ((!allowInteractiveOverride && RuntimeHygieneMonitor.shouldDeferNonInteractive()) || RuntimeHygieneMonitor.shouldPauseBackgroundJobs()) {
             return false
         }
         if (!warmUpInProgress.compareAndSet(false, true)) return false
