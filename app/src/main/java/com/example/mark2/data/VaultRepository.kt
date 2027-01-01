@@ -2194,14 +2194,25 @@ class VaultRepository internal constructor(
     ): String {
         if (items.isEmpty()) return ""
         val existing = _followups.value.toMutableList()
+        val nowMs = clock.millis()
+        val cooldownMs = 24L * 60L * 60L * 1000L
         var addedAny = false
+        var notifyEligibleAny = false
+        val batchIndices = mutableListOf<Int>()
         for (item in items) {
             val dupIdx = if (item.source.isNotBlank()) existing.indexOfFirst { it.source == item.source } else -1
             if (dupIdx >= 0) {
-                existing[dupIdx] = item
+                val existingLastNotifiedAt = existing[dupIdx].lastNotifiedAt
+                existing[dupIdx] = item.copy(lastNotifiedAt = existingLastNotifiedAt)
+                if (nowMs - existingLastNotifiedAt >= cooldownMs) {
+                    notifyEligibleAny = true
+                    batchIndices.add(dupIdx)
+                }
             } else {
                 existing.add(item)
                 addedAny = true
+                notifyEligibleAny = true
+                batchIndices.add(existing.lastIndex)
             }
         }
         saveFollowups(existing.takeLast(50))
@@ -2213,16 +2224,20 @@ class VaultRepository internal constructor(
                 markText = digestText,
                 title = com.example.mark2.domain.MarkStation.MAIN.title
             )
-            if (notify) {
-                appContext?.let { ctx ->
-                    MarkNotificationHelper.notifyAgentMessage(
-                        context = ctx,
-                        station = com.example.mark2.domain.MarkStation.MAIN,
-                        sessionId = com.example.mark2.domain.MarkStation.MAIN.sessionFileName,
-                        latestMessage = digestText,
-                        clock = clock
-                    )
+        }
+        if (notify && digestText.isNotBlank() && notifyEligibleAny) {
+            appContext?.let { ctx ->
+                MarkNotificationHelper.notifyAgentMessage(
+                    context = ctx,
+                    station = com.example.mark2.domain.MarkStation.MAIN,
+                    sessionId = com.example.mark2.domain.MarkStation.MAIN.sessionFileName,
+                    latestMessage = digestText,
+                    clock = clock
+                )
+                for (idx in batchIndices) {
+                    existing[idx] = existing[idx].copy(lastNotifiedAt = nowMs)
                 }
+                saveFollowups(existing.takeLast(50))
             }
         }
         return digestText
