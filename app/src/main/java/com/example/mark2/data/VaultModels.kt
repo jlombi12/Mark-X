@@ -252,7 +252,8 @@ data class FollowupItem(
     @SerialName("related_task") val relatedTask: String = "",
     val kind: String = "weight_clarification",
     @SerialName("input_type") val inputType: String = "TEXT_INPUT",
-    val created: String = ""
+    val created: String = "",
+    @SerialName("last_notified_at") val lastNotifiedAt: Long = 0L
 )
 
 @Serializable
