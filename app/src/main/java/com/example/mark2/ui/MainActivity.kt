@@ -109,6 +109,7 @@ class MainActivity : ComponentActivity() {
         if (!storageInitialized) {
             storageInitialized = true
             vaultRepository.onStoragePermissionGranted()
+        }
             lifecycleScope.launch {
                 vaultRepository.awaitInitialized()
                 VaultStorageManager.isLoaded.first { it }
@@ -121,11 +122,11 @@ class MainActivity : ComponentActivity() {
                     LlmEngine.warmUpIfIdle(
                         applicationContext,
                         chatModelName = preferredChatModel,
-                        embedModelName = MarkConfig.UNIVERSAL_EMBED_MODEL
+                        embedModelName = MarkConfig.UNIVERSAL_EMBED_MODEL,
+                        allowInteractiveOverride = true
                     )
                 }
             }
-        }
     }
 
     override fun onPause() {
