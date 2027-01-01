@@ -396,7 +396,7 @@ object LibrarianRouter {
             repository.addLibrarianFollowupBatch(
                 items = pendingFollowups,
                 digestEntries = digestEntries,
-                notify = true
+                notify = false
             )
         }
 
